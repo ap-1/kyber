@@ -283,12 +283,17 @@ On the commit ring, a commit shows in snapshots once it leaves the proc array, a
 
 ### What a probe reads
 
-A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, a run's WatchLocks cover what that run read, and a probe records none.
+A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, the probe's WatchLocks go in beside its last run's.
 
 - **Taught by:**
   - On the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
   - On the commit ring, a probe registers what it read only after reading it. A commit after the batch's snapshot renamed a join partner, and the batch's catch-up read its frame before the probe ran. The probe then read that partner for the first time, at the snapshot, and no WatchLock covered the row, so the query kept the old name (be19efc8).
-- **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run. On the ring, a frame the batch read before that registration reaches the query too, where the probe's snapshot did not show it (`ring_seen_after_probe`).
+  - On the commit ring, a probe took no WatchLocks and marked each table it read beside the driving table instead, so every change to that table reached the query until its next run. With a message moving in every room, each room's query probed and marked the authors table, and every rename reached all 500 queries where logical decoding reached one (db3d9e19).
+- **Check:**
+  - Each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it reads between `KyberWatchBeginRecord` and `ring_probe_watches`, which installs its WatchLocks beside the run's, or where they find no room marks what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
+  - A scan the probe's executor began before the recording did locks nothing more on a rescan, and a TID scan locks only the rows it found: those tables are taken whole (`kyber_capture_whole_rels`, `probe_lock_rowless`).
+  - The driving rows a probe reads by key reach the query by the ring's index of its keys (`ring_delta_note_key`), and its WatchLocks leave the driving tables out: a probe of a partitioned table reads every partition (`probes_partitions`), so they would reach the query with every write to a partition its statement prunes. A secondary probe reads driving rows by a partner's values, and keeps them.
+  - On the ring, a commit the probe's snapshot does not show, which wrote before the probe's WatchLocks were installed, reaches the query too: by its frame where the batch read it (`ring_seen_after_probe`), and by the settle step where it is still to come (`ring_probe_settle`).
 
 ### A row's place past its snapshot
 
@@ -311,7 +316,7 @@ On the commit ring, a change reaches a query through the WatchLocks its last run
   - A WatchLock is on the row version its run read. A commit to that row sent the query to a run, and the next commit to the row wrote a version no lock was on. The run that showed that commit never named it (7693624d).
 - **Check:**
   - A new kind of scan, or a scan run again, says what it locks: rows, pages, the table or nothing (`kyber_capture_whole_rels`).
-  - A caller of `KyberWatchCommitRecord` handles -1, which means some locks found no room: the worker hears the run's tables whole (`ring_coarse_hits`), and `kyber.watch_exec` refuses.
+  - A caller of `KyberWatchCommitRecord` or `KyberWatchAppendRecord` handles -1, which means some locks found no room: the worker hears the run's tables whole (`ring_coarse_hits`), or the probe's (`ring_delta_note_probed`), and `kyber.watch_exec` refuses.
   - A table is compared with a run's tables (`watched_rels`) as the table, never its index.
   - A row the filter refuses keeps its key until the next run wherever the scan could have read it (`hybrid_filter_read`).
   - Until a query's next run takes WatchLocks, every change to a table its last run read names its commit to it (`ring_pending_watch`).
