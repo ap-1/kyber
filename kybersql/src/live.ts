@@ -940,7 +940,11 @@ export class LiveManager {
       const left = deadline - Date.now();
       const current = sub.started && !sub.resync;
       if (current && reached) return;
-      if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
+      if (left <= 0) {
+        // Not current, it waited on the listener, whose refusals (a server starting up, a lost connection) are the reason.
+        const why = current ? undefined : server.failed;
+        throw new LiveError(`The live query did not catch up within ${timeout} ms${why ? `: ${(why as Error).message}` : ""}`, why ? { cause: why } : undefined);
+      }
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
       if (current) {
         reached = await server.wait(target, Math.min(left, 5000), sub, nudge);
@@ -1613,6 +1617,8 @@ class Server {
   #told = 0;
   /** Whether the listener's last read reached the server: until one does again, nothing says a result is current. */
   reading = true;
+  /** What the listener's last read failed with, until one succeeds: the reason a wait that runs out meanwhile names. */
+  failed: unknown;
 
   constructor(
     link: Link,
@@ -2036,13 +2042,16 @@ class Server {
         const pending = first;
         first = undefined;
         const epoch = this.#epoch;
-        // A proof newer than the last rides on every reply. Woken for one only while it can answer an await.
-        this.#woken = this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS;
+        // A proof newer than the last rides on every reply. Woken for one only while it can answer an await, and until the
+        // first: the worker seals a subscription's first result before its first proof, so a cold read can miss it and sleep,
+        // and an await nudges only a server known to send proofs.
+        this.#woken = !this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS;
         const known = -1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n));
         // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
         const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
         const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ms), epoch, String(known)]));
         this.reading = true;
+        this.failed = undefined;
         await this.#apply(r.rows as [string, string, string][], conn, epoch);
       } catch (e) {
         if (this.#stopped) break;
@@ -2052,6 +2061,7 @@ class Server {
         }
         // A connection lost or a server restarting, not a read cancelled and asked again at once.
         if (transient(e)) this.reading = false;
+        this.failed = e;
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }

@@ -247,9 +247,10 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       }
       await live.awaitTxId(x, { timeout: 20_000 });
       assert.equal(live.data.find((r) => r.id === 7)?.title, "paused");
-      await live.close();
     } finally {
       faults.status = undefined;
+      // Open, it would keep the standby's worker for the next test's wait for it to end.
+      await live.close();
     }
   });
 

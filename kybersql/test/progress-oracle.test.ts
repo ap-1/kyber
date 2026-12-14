@@ -49,6 +49,14 @@ describe("awaitTxId's oracle", { skip }, () => {
     let fallbacks = 0;
     faults.status = () => void fallbacks++;
     let stop = false;
+    // A writer, the DDL or the restarts failing stops the rest, and the case returns only once all of them have:
+    // a writer left running would write into the next case's tables.
+    const failures: unknown[] = [];
+    const fail = (e: unknown) => {
+      failures.push(e);
+      stop = true;
+    };
+    let twoPhase: ReturnType<typeof postgres> | undefined;
     try {
       await sql.query("drop table if exists po_rows, po_side");
       await sql.query("create table po_rows(owner int, k int, v int, primary key (owner, k))");
@@ -57,23 +65,31 @@ describe("awaitTxId's oracle", { skip }, () => {
       // Costs a run about 10 ms or more: the worker defers it behind cheap ones to a later batch, and a low share puts it off.
       const heavy = "(select count(*) > -1 from generate_series(1, 20000) g where md5(g::text) <> '')";
       const shared = await sql.watch<{ owner: number; n: number; s: number }>("select owner, count(*)::int as n, coalesce(sum(v), 0)::int as s from po_rows group by owner order by owner");
+      // Catalog changes the worker must take in. A dropped column keeps its number, of the 1,600 a table may have, so
+      // most rounds set and drop a default, which invalidates the table and spends none.
       const ddl = (async () => {
-        while (!stop) {
-          await sql.query("alter table po_rows add column spare integer");
-          await sql.query("alter table po_rows drop column spare");
+        for (let round = 0; !stop; round++) {
+          if (round % 8 === 0 && round < 8 * 800) {
+            await sql.query("alter table po_rows add column spare integer");
+            await sql.query("alter table po_rows drop column spare");
+          } else {
+            await sql.query("alter table po_rows alter column v set default 0");
+            await sql.query("alter table po_rows alter column v drop default");
+          }
           await sleep(20);
         }
-      })();
+      })().catch(fail);
       // A worker that ends: every client subscribes again to the next, under a new epoch.
       const restarts = (async () => {
         while (options.restarts && !stop) {
           await sleep(700);
           await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
         }
-      })();
+      })().catch(fail);
       const [{ prepared }] = (await sql.query<{ prepared: number }>("select current_setting('max_prepared_transactions')::int as prepared")) as [{ prepared: number }];
       // PREPARE TRANSACTION ends a transaction outside its function, which transaction() refuses: a connection of its own.
-      const twoPhase = postgres(db, { max: options.writers, onnotice: () => {} });
+      twoPhase = postgres(db, { max: options.writers, onnotice: () => {} });
+      const prepare = twoPhase;
       const writer = async (w: number) => {
         const random = randomFrom(options.seed * 1000 + w);
         type Row = { k: number; v: number };
@@ -108,7 +124,7 @@ describe("awaitTxId's oracle", { skip }, () => {
           }
           if (handles.length > 4) await handles[4]![0].close();
         };
-        for (let i = 0; i < options.ops; i++) {
+        for (let i = 0; i < options.ops && !stop; i++) {
           const op = random(prepared > 0 ? 7 : 6);
           const async = random(2) === 0;
           const begin = async (tx: Transaction) => {
@@ -131,7 +147,7 @@ describe("awaitTxId's oracle", { skip }, () => {
             // Two-phase: decoded at COMMIT PREPARED, whose cleanup gives up the transaction's lock last.
             const gid = `po_${options.seed}_${w}_${i}`;
             model.set(k, v);
-            const reserved = await twoPhase.reserve();
+            const reserved = await prepare.reserve();
             let txid = "";
             try {
               await reserved.unsafe("begin");
@@ -141,7 +157,7 @@ describe("awaitTxId's oracle", { skip }, () => {
             } finally {
               reserved.release();
             }
-            await twoPhase.unsafe(`commit prepared '${gid}'`);
+            await prepare.unsafe(`commit prepared '${gid}'`);
             await check(txid, "op 6 prepared");
             continue;
           }
@@ -172,16 +188,17 @@ describe("awaitTxId's oracle", { skip }, () => {
         }
         await Promise.all([own.close(), slow.close(), both.close(), mine.close()]);
       };
-      await Promise.all(Array.from({ length: options.writers }, (_, i) => writer(i + 1)));
+      await Promise.all(Array.from({ length: options.writers }, (_, i) => writer(i + 1).catch(fail)));
       stop = true;
       await ddl;
       await restarts;
-      await twoPhase.end();
+      if (failures.length > 0) throw failures[0];
       await shared.close();
       return { violations, awaits, proved: awaits - fallbacks };
     } finally {
       stop = true;
       faults.status = undefined;
+      await twoPhase?.end();
       await sql.end();
     }
   }

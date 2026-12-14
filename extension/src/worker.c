@@ -13267,6 +13267,7 @@ kyber_worker_main(Datum arg)
 	TimestampTz last_expire = 0;
 	TimestampTz idle_since = 0;
 	long		retry_ms = 1;
+	long		finishing_ms = 1;
 
 	pqsignal(SIGTERM, die);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -13375,9 +13376,16 @@ kyber_worker_main(Datum arg)
 	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->processed_free = InvalidXLogRecPtr;
-	my_db->progress = (Progress) {0};
 	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	my_db->floors_writing = false;
+	/*
+	 * A proof of no commit, there before any result is sealed: a result's wake comes before the pass's proof, and the
+	 * first reply a client reads tells it that this worker sends proofs, which it waits for before it nudges.
+	 */
+	visible_commits = (Progress) {0};
+	visible_commits.serial = 1;
+	visible_commits.floors = my_db->floors_gen;
+	my_db->progress = visible_commits;
 	/* The last worker's floors would be read under this one's generation, which they are not of: it has none until it writes its first. */
 	my_db->nsub_floors = 0;
 	my_db->sub_floors_all = true;
@@ -13589,6 +13597,18 @@ kyber_worker_main(Datum arg)
 				wait = Min(wait, retry_ms);
 				retry_ms = Min(retry_ms * 2, 64);
 			}
+			/*
+			 * A commit decoded before its backend let go of its lock counts in a proof once it has (collect_progress), and
+			 * nothing wakes the worker for that: the commit's wake comes before the release. It looks again soon, for as
+			 * long as a synchronous standby holds the lock.
+			 */
+			if (dctx && kyber_decoder_pending(dctx)->n > 0)
+			{
+				wait = Min(wait, finishing_ms);
+				finishing_ms = Min(finishing_ms * 2, 64);
+			}
+			else
+				finishing_ms = 1;
 			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
 		}
 		ResetLatch(MyLatch);
