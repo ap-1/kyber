@@ -295,6 +295,65 @@ describe("kyber's precision", { skip }, () => {
     await mailed.close();
   });
 
+  test("a commit still running when a run took its snapshot, to a table the run did not read, reaches no query when it commits", async () => {
+    // No key, so that a commit that reaches its query sends it to a run.
+    await sql.query(`create table px_set_a (id int not null, room int not null)`);
+    await sql.query(`create table px_set_b (id int primary key, room int not null)`);
+    await sql.query(`insert into px_set_a select g, g % 400 from generate_series(1, 4000) g`);
+    await sql.query(`insert into px_set_b select g, g % 400 from generate_series(1, 4000) g`);
+    await sql.query(`create index on px_set_a (room)`);
+    await sql.query(`create index on px_set_b (room)`);
+    await sql.query(`analyze px_set_a, px_set_b`);
+    const a = await sql.watch<{ id: number }>(`select id from px_set_a where room = 1 order by id`, []);
+    const b = await sql.watch<{ id: number }>(`select id from px_set_b where room = 1 order by id`, []);
+    await a.sync();
+    await b.sync();
+    const cost = async () => {
+      const s = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; probes: number };
+      return s.reruns + s.probes;
+    };
+    const before = await sql.transaction(async (tx) => {
+      await tx.query("update px_set_b set room = 3 where id = 2");
+      // a's run takes its snapshot with this transaction still running: whether it wrote what the run read is known once it commits.
+      await sql.query("update px_set_a set room = 1 where id = 2");
+      await a.sync();
+      return await cost();
+    });
+    await a.sync();
+    await b.sync();
+    assert.equal((await cost()) - before, 0, "a write to px_set_b outside b's range");
+    assert.deepEqual(a.data, await sql.query(`select id from px_set_a where room = 1 order by id`));
+    assert.deepEqual(b.data, await sql.query(`select id from px_set_b where room = 1 order by id`));
+    await a.close();
+    await b.close();
+  });
+
+  test("a commit still running when a query's first run took its snapshot, which wrote a table no query read before, reaches it when it commits", async () => {
+    await sql.query(`create table px_first_a (id int primary key, room int not null, note text)`);
+    await sql.query(`create table px_first_b (id int primary key, v text not null)`);
+    await sql.query(`insert into px_first_a select g, g % 50, 'n' from generate_series(1, 4000) g`);
+    await sql.query(`insert into px_first_b select g, 'old' from generate_series(1, 4000) g`);
+    await sql.query(`create index on px_first_a (room)`);
+    await sql.query(`analyze px_first_a, px_first_b`);
+    // Another query reads px_first_a first, so a write to it is carried whole; nothing has read px_first_b.
+    const other = await sql.watch<{ id: number }>(`select id from px_first_a where room = 2 order by id`, [], { key: (r) => r.id });
+    await other.sync();
+    const text = `select a.id, b.v from px_first_a a join px_first_b b on b.id = a.id where a.room = 1 order by a.id`;
+    const joined = await sql.transaction(async (tx) => {
+      await tx.query("update px_first_b set v = 'new' where id = 51");
+      await tx.query("update px_first_a set note = 'x' where id = 7");
+      const live = await sql.watch<{ id: number; v: string }>(text, [], { key: (r) => r.id });
+      await live.sync();
+      assert.equal(live.data.find((r) => r.id === 51)?.v, "old");
+      return live;
+    });
+    await joined.sync();
+    assert.equal(joined.data.find((r) => r.id === 51)?.v, "new", "the write to a row the run read, before anything watched its table");
+    assert.deepEqual(joined.data, await sql.query(text));
+    await joined.close();
+    await other.close();
+  });
+
   test("a window of an enum's labels, which the worker cannot compare outside a transaction: a row past it and a row into it are both delivered as Postgres returns them", async () => {
     await sql.query(`create type px_level as enum ('low', 'high')`);
     // A label added between two others gets an odd OID, and comparing one looks the label up in the catalog.
