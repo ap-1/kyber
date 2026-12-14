@@ -33,16 +33,23 @@ describe("a live query across 2^31 transactions", { skip: await moduleSkip(), ti
    * A logical slot gives the catalog back to vacuum at each record of running transactions it decodes, which a server writes
    * every 15 s. Two hundred million xids take a second here, so one is asked for, and vacuum given the time it would have had:
    * a worker whose slot held the catalog back would fail here.
+   *
+   * Only a checkpoint cuts pg_subtrans back, to the oldest transaction a backend may still see running, and consume_xids
+   * writes too little WAL to bring one on: without it pg_subtrans keeps 4 bytes of every xid, 8.8 GB, more than a tmpfs
+   * /tmp holds. The xids consume_xids takes never complete, so that oldest transaction stays where its call began until
+   * one that does: one is made first. A worker that kept an old snapshot would fail here too.
    */
   const frozen = async () => {
     const deadline = Date.now() + 300_000;
+    await admin.query("select pg_current_xact_id()");
+    await admin.query("checkpoint");
     for (;;) {
       await admin.query("select pg_log_standby_snapshot()");
-      const [ages] = (await admin.query<{ slot: number; db: number }>(
-        "select (select max(age(catalog_xmin)) from pg_replication_slots)::int as slot, (select max(age(datfrozenxid)) from pg_database)::int as db",
-      )) as [{ slot: number; db: number }];
-      if (ages.slot < 150_000_000 && ages.db < 600_000_000) return;
-      if (Date.now() > deadline) assert.fail(`vacuum did not keep up: the worker's slot holds the catalog ${ages.slot} xids back, and the oldest database is ${ages.db} old`);
+      const [ages] = (await admin.query<{ slot: number; db: number; xmin: number }>(
+        "select (select max(age(catalog_xmin)) from pg_replication_slots)::int as slot, (select max(age(datfrozenxid)) from pg_database)::int as db, (select coalesce(max(age(backend_xmin)), 0) from pg_stat_activity where pid <> pg_backend_pid())::int as xmin",
+      )) as [{ slot: number; db: number; xmin: number }];
+      if (ages.slot < 150_000_000 && ages.db < 600_000_000 && ages.xmin < 150_000_000) return;
+      if (Date.now() > deadline) assert.fail(`vacuum did not keep up: the worker's slot holds the catalog ${ages.slot} xids back, a backend's snapshot ${ages.xmin}, and the oldest database is ${ages.db} old`);
       await sleep(500);
     }
   };
