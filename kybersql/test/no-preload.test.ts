@@ -371,7 +371,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await again.close();
   });
 
-  test("a worker that ends as it starts, before it reaches kyber's shared memory, as one that loads a newer build does: a live query is refused with what to do, whether its launcher waits, is cancelled or is terminated", { timeout: 180_000 }, async (t) => {
+  test("a worker that ends as it starts, before it reaches kyber's shared memory, as one that loads a newer build does: a live query is refused with what to do, whether its launcher waits, is cancelled or is terminated (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
     const { name, sql } = await fresh();
     // The setting is a fault build's, defined once the library loads in the session that asks.
     const one = client(at(name), { max: 1 });
