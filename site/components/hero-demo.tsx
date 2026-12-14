@@ -249,7 +249,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                   'Reconnecting…'
                 ) : (
                   <>
-                    Waiting for events…
+                    Streaming events from draw.kybersql.com...
                     {outputLines.length > 0 ? `\n${outputLines.join('\n')}` : ''}
                   </>
                 )}
@@ -271,7 +271,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 {'\n'}
                 <Kw>const</Kw> events = <Fn>sql</Fn>&lt;<Ty>Event</Ty>[]&gt;<Str>`select type, data from events order by id`</Str>{'\n'}
                 {'\n'}
-                console.<Fn>log</Fn>(<Str>&quot;Waiting for events…&quot;</Str>);{'\n'}
+                console.<Fn>log</Fn>(<Str>&quot;Streaming events from draw.kybersql.com...&quot;</Str>);{'\n'}
                 <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> <Kw>await</Kw> events.<Fn>watch</Fn>()) {'{'} <Cm>{'// live change stream!'}</Cm>{'\n'}
                 {'  '}<Kw>if</Kw> (e.kind === <Str>&quot;added&quot;</Str>) console.<Fn>log</Fn>(e.row.type, e.row.data);{'\n'}
                 {'}'}
