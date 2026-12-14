@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
-import { diff, type Edit } from "./diff.ts";
+import { diff, type Edit, splice, type Splice } from "./diff.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -589,15 +589,15 @@ class LiveHandle<T> implements LiveQuery<T> {
       this.#data = [...rows] as T;
       return;
     }
-    if (!batch.resynced)
+    if (!batch.resynced) {
+      const splices: Splice<unknown>[] = [];
       for (const e of batch.events as RowEvent<unknown>[]) {
-        if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
-        else if (e.kind === "removed") data.splice(e.oldIndex, 1);
-        else {
-          data.splice(e.oldIndex, 1);
-          data.splice(e.newIndex, 0, e.row);
-        }
+        if (e.kind === "added") splices.push({ at: e.newIndex, insert: true, row: e.row });
+        else if (e.kind === "removed") splices.push({ at: e.oldIndex, insert: false });
+        else splices.push({ at: e.oldIndex, insert: false }, { at: e.newIndex, insert: true, row: e.row });
       }
+      splice(data, splices);
+    }
     // The events rebuild the result by construction; a result read again after a lost stream is taken whole, row by row, since as arguments a large one would overflow the stack.
     if (data.length !== rows.length || batch.resynced) {
       data.length = 0;
@@ -1430,21 +1430,24 @@ export class LiveManager {
         : () => ({});
     const rows = h.current as unknown[];
     const events: LiveEvent<T>[] = [];
-    for (const e of edits) {
+    // The rows each edit adds, decoded in the edits' order, and then every splice at once.
+    const added = edits.map((e) => (e.kind === "removed" ? undefined : take(e.newIndex)));
+    const splices: Splice<unknown>[] = [];
+    edits.forEach((e, i) => {
+      if (e.kind === "removed") splices.push({ at: e.index, insert: false });
+      else if (e.kind === "added") splices.push({ at: e.index, insert: true, row: added[i] });
+      else splices.push({ at: e.from, insert: false }, { at: e.index, insert: true, row: added[i] });
+    });
+    const removed = splice(rows, splices)!;
+    let gone = 0;
+    edits.forEach((e, i) => {
+      const row = added[i];
       if (e.kind === "removed") {
-        const [row] = rows.splice(e.index, 1);
-        events.push({ kind: "removed", row, oldIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-      } else if (e.kind === "added") {
-        const row = take(e.newIndex);
-        rows.splice(e.index, 0, row);
-        events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-      } else {
-        const [previous] = rows.splice(e.from, 1);
-        const row = take(e.newIndex);
-        rows.splice(e.index, 0, row);
-        events.push({ kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-      }
-    }
+        const old = removed[gone++];
+        events.push({ kind: "removed", row: old, oldIndex: e.index, ...keyOf(old), txids } as LiveEvent<T>);
+      } else if (e.kind === "added") events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+      else events.push({ kind: "changed", row, previous: removed[gone++], oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+    });
     // A result read again is taken whole, row by row, since as arguments a large one would overflow the stack.
     if (resynced) {
       rows.length = 0;
@@ -2104,21 +2107,30 @@ class Server {
       if (!held || (n !== undefined && held.n !== undefined && n !== held.n + 1)) return this.#repair(sub);
       const rows = [...held.rows];
       const digest = held.digest;
-      for (const edit of body.edits as [string, number, unknown?][]) {
-        if (edit[0] === "r") {
-          const [removed] = rows.splice(edit[1], 1);
-          if (!removed) return this.#repair(sub);
-          digest.toggle(removed);
-        } else if (edit[0] === "a") {
-          const added = edit[2] as (string | null)[];
-          if (edit[1] > rows.length) return this.#repair(sub);
-          rows.splice(edit[1], 0, added);
-          digest.toggle(added);
-        } else {
-          if (edit[1] >= rows.length || (edit[2] as number) > rows.length - 1) return this.#repair(sub);
-          rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+      const raw = body.edits as [string, number, unknown?][];
+      if (raw.every((edit) => edit[0] === "r" || edit[0] === "a")) {
+        // Removals and additions alone, as a result whose rows keep their places sends them, go at once.
+        const splices = raw.map((edit): Splice<(string | null)[]> => (edit[0] === "r" ? { at: edit[1], insert: false } : { at: edit[1], insert: true, row: edit[2] as (string | null)[] }));
+        const removed = splice(rows, splices);
+        if (!removed) return this.#repair(sub);
+        for (const row of removed) digest.toggle(row);
+        for (const s of splices) if (s.insert) digest.toggle(s.row);
+      } else
+        for (const edit of raw) {
+          if (edit[0] === "r") {
+            const [removed] = rows.splice(edit[1], 1);
+            if (!removed) return this.#repair(sub);
+            digest.toggle(removed);
+          } else if (edit[0] === "a") {
+            const added = edit[2] as (string | null)[];
+            if (edit[1] > rows.length) return this.#repair(sub);
+            rows.splice(edit[1], 0, added);
+            digest.toggle(added);
+          } else {
+            if (edit[1] >= rows.length || (edit[2] as number) > rows.length - 1) return this.#repair(sub);
+            rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+          }
         }
-      }
       held = { rows, fields: held.fields, n, digest };
     } else return;
     // The result as rebuilt is the worker's: its row count, its rows' hashes, its first and last.

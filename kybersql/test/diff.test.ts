@@ -1,7 +1,7 @@
 // The edits between two results: applied in order they give the new list, and no more rows move than must. Needs no server.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { diff, type Edit } from "../src/diff.ts";
+import { diff, type Edit, splice, type Splice } from "../src/diff.ts";
 
 /** Applies the edits to the old rows as a consumer applies events, checking each index as it goes, and compares with the new rows. */
 function applied(oldIds: readonly string[], oldSigs: readonly string[], newIds: readonly string[], newSigs: readonly string[]): Edit[] {
@@ -131,5 +131,71 @@ describe("the edits between two results", () => {
       );
     }
     assert.deepEqual(applied(["a", "a", "b"], ["1", "2", "3"], ["b", "a", "a"], ["3", "1", "2"]), [{ kind: "changed", index: 0, from: 2, oldIndex: 2, newIndex: 0 }]);
+  });
+});
+
+describe("splices made at once", () => {
+  /** The splices made one at a time: the rows they leave, and the rows they removed, or undefined at an index past the end. */
+  const oneByOne = (rows: number[], splices: Splice<number>[]) => {
+    const list = [...rows];
+    const removed: number[] = [];
+    for (const s of splices) {
+      if (s.insert ? s.at > list.length : s.at >= list.length) return undefined;
+      if (s.insert) list.splice(s.at, 0, s.row);
+      else removed.push(list.splice(s.at, 1)[0]!);
+    }
+    return { list, removed };
+  };
+
+  test("any splices: the rows and the removed rows are those of the splices made one at a time, and an index past the end is undefined", () => {
+    let seed = 777;
+    const random = (below: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % below;
+    };
+    let fast = 0;
+    for (let round = 0; round < 4000; round++) {
+      const rows = Array.from({ length: random(200) }, (_, i) => i);
+      const splices: Splice<number>[] = [];
+      let length = rows.length;
+      // From the end, as diff removes; then down the list, as a result's edits run; then anywhere, as a move or a wrong index lands.
+      const shape = random(4);
+      let at = length;
+      if (shape <= 1)
+        for (let n = random(60); n > 0 && at > 0; n--) {
+          at -= 1 + random(4);
+          if (at < 0) break;
+          splices.push({ at, insert: false });
+          length--;
+        }
+      let down = 0;
+      for (let n = shape === 3 ? 0 : random(80); n > 0; n--) {
+        down += random(4);
+        if (random(2) && down < length) {
+          splices.push({ at: down, insert: false });
+          length--;
+        } else if (down <= length) {
+          splices.push({ at: down, insert: true, row: 1000 + splices.length });
+          length++;
+          down++;
+        }
+      }
+      for (let n = random(shape === 3 ? 40 : 3); n > 0; n--) {
+        const insert = random(2) === 1;
+        const where = random(length + (random(20) === 0 ? 3 : 1));
+        splices.push(insert ? { at: where, insert, row: 2000 + splices.length } : { at: where, insert });
+        length += insert ? 1 : -1;
+      }
+      if (splices.length > 16) fast++;
+      const want = oneByOne(rows, splices);
+      const list = [...rows];
+      const removed = splice(list, splices);
+      if (want === undefined) assert.equal(removed, undefined, JSON.stringify({ rows: rows.length, splices }));
+      else {
+        assert.deepEqual(removed, want.removed);
+        assert.deepEqual(list, want.list);
+      }
+    }
+    assert.ok(fast > 1000, `${fast} rounds took the passes`);
   });
 });

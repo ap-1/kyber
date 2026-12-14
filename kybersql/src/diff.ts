@@ -8,6 +8,63 @@ export type Edit =
   | { kind: "added"; index: number; newIndex: number }
   | { kind: "changed"; index: number; from: number; oldIndex: number; newIndex: number };
 
+/** A removal, or an insertion of `row`, at an index into the list as the splices before it left it. */
+export type Splice<R> = { at: number; insert: false } | { at: number; insert: true; row: R };
+
+/** The most splices made one at a time: each moves every row after its index. */
+const FEW_SPLICES = 16;
+
+/**
+ * Makes the splices on `rows`, in place, and returns the rows they removed, in order: undefined where
+ * an index is past the end, which leaves `rows` part way. Past a few, they go in passes that each move
+ * a row once: a run of removals from the end, as `diff` makes them, then a run that each lands at or
+ * past where the one before it left off, as a result's edits run down it. A splice that comes back
+ * up the list ends the run, and it and those after it are made one at a time.
+ */
+export function splice<R>(rows: R[], splices: readonly Splice<R>[]): R[] | undefined {
+  const removed: R[] = [];
+  let i = 0;
+  if (splices.length > FEW_SPLICES) {
+    // Removals from the end leave the rows before each where they were, so each index is the old one.
+    let end = 0;
+    while (end < splices.length && !splices[end]!.insert && (end === 0 || splices[end]!.at < splices[end - 1]!.at)) end++;
+    if (end > 1) {
+      if (splices[0]!.at >= rows.length) return undefined;
+      const gone = new Uint8Array(rows.length);
+      for (; i < end; i++) {
+        gone[splices[i]!.at] = 1;
+        removed.push(rows[splices[i]!.at]!);
+      }
+      let kept = 0;
+      for (let r = 0; r < rows.length; r++) if (!gone[r]) rows[kept++] = rows[r]!;
+      rows.length = kept;
+    }
+    if (splices.length - i > FEW_SPLICES) {
+      const out: R[] = [];
+      let from = 0;
+      for (; i < splices.length; i++) {
+        const s = splices[i]!;
+        if (s.at < out.length) break;
+        const before = s.at - out.length;
+        if (from + before + (s.insert ? 0 : 1) > rows.length) return undefined;
+        for (let k = 0; k < before; k++) out.push(rows[from++]!);
+        if (s.insert) out.push(s.row);
+        else removed.push(rows[from++]!);
+      }
+      while (from < rows.length) out.push(rows[from++]!);
+      for (let k = 0; k < out.length; k++) rows[k] = out[k]!;
+      rows.length = out.length;
+    }
+  }
+  for (; i < splices.length; i++) {
+    const s = splices[i]!;
+    if (s.insert ? s.at > rows.length : s.at >= rows.length) return undefined;
+    if (s.insert) rows.splice(s.at, 0, s.row);
+    else removed.push(rows.splice(s.at, 1)[0]!);
+  }
+  return removed;
+}
+
 /** Makes repeated identities unique by their occurrence. */
 function occurrences(ids: readonly string[]): string[] {
   const seen = new Map<string, number>();
