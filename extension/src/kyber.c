@@ -73,6 +73,8 @@ int			kyber_exit_delay = 0;
 int			kyber_memory_faults = 0;
 /* How long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog: a commit that lands in between, made certain. */
 int			kyber_probe_pause = 0;
+int			kyber_standby_pause = 0;
+int			kyber_decode_pause = 0;
 /* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
 int			kyber_probe_faults = 0;
 /* How many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed. */
@@ -181,6 +183,14 @@ _PG_init(void)
 							"A build for tests only: how many MB the worker loses outside any memory context each second.",
 							"Leaks on purpose, so that a test sees the worker notice and end. Never in a release build.",
 							&kyber_memory_faults, 0, 0, 1024, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.standby_pause",
+							"A build for tests only: how long, in ms, standby probes and families hold their locks for a recovery conflict.",
+							"Lets a test make replay conflict with a probe or a family. Never in a release build.",
+							&kyber_standby_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.decode_pause",
+							"A build for tests only: how long, in ms, a standby's worker stops before each batch transaction's snapshot, and inside each change it decodes in a subtransaction.",
+							"Lets a test have a commit replayed before the snapshot and decoded after it, and make replay conflict with that decoding. Never in a release build.",
+							&kyber_decode_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.probe_pause",
 							"A build for tests only: how long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog.",
 							"Lets a test commit something between the two, as a busy server can. Never in a release build.",

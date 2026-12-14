@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; conflicts: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -242,9 +242,68 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("queries on one plan run one by one on a standby, each in a transaction of its own: a recovery conflict must not meet a subtransaction", async () => {
+  test("a successful standby run rolls back a function's SET before the next identity", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query(`create function set_marker() returns text language plpgsql volatile as $$
+      declare previous text := current_setting('app.marker', true);
+      begin
+        execute format('set app.marker = %L', current_setting('app.who'));
+        return coalesce(previous, '');
+      end $$`);
+    await sql.query("create function previous_marker() returns text language plpgsql stable as $$ begin return set_marker(); end $$");
+    await replayed();
+    for (const who of ["a", "b"]) {
+      const live = await sql.as({ settings: { "app.who": who } }).watch<{ marker: string }>("select previous_marker() as marker", []);
+      assert.equal(live.data[0]!.marker, "");
+      await live.close();
+    }
+    await sql.end();
+  });
+
+  test("a standby probes a plan calling a function of its own one query at a time, and what one identity's probe left in the session reaches no other's", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    // Each looks for what another identity left on entry, by SET or SET LOCAL, which a standby undoes at a nest level rather than with a subtransaction, then leaves its own.
+    await sql.query(`create function peek_leave(who text) returns text language plpgsql volatile as $$
+      begin
+        if coalesce(current_setting('app.marker', true), '') not in ('', who) then return 'saw ' || current_setting('app.marker'); end if;
+        if coalesce(current_setting('app.local', true), '') not in ('', who) then return 'saw local ' || current_setting('app.local'); end if;
+        execute format('set app.marker = %L', who);
+        execute format('set local app.local = %L', who);
+        return null;
+      end $$`);
+    await sql.query("create function peek(id int) returns text language plpgsql stable as $$ begin return coalesce(peek_leave(current_setting('app.who')), 'ok'); end $$");
+    await replayed();
+    const text = "select id, title, peek(id) as seen from items where owner = 8 order by id";
+    const as = ["a", "b", "c"].map((who) => sql.as({ settings: { "app.who": who } }));
+    const lives = await Promise.all(as.map((s) => s.watch<{ id: number; title: string; seen: string }>(text, [], { key: (r) => r.id })));
+    const all = () => Promise.all(lives.map((l) => l.sync()));
+    // The first probe finds the function starting an executor of its own, which only a capture reads, and runs.
+    await sql.query("update items set title = title || '!' where id = 8");
+    await all();
+    const before = await server(standby);
+    // Probation first, each probe held against a run in the same transaction, then changes applied.
+    for (let i = 0; i < 40; i++) {
+      await sql.query("update items set title = $1 where id = $2", [`alone ${i}`, 18 + 10 * (i % 90)]);
+      await all();
+    }
+    const after = await server(standby);
+    assert.ok(after.probation_passes > before.probation_passes);
+    assert.equal(after.probation_failures, before.probation_failures);
+    assert.ok(after.deltas - before.deltas >= 24, `the probes applied changes: ${JSON.stringify({ deltas: after.deltas - before.deltas, probes: after.probes - before.probes, reruns: after.reruns - before.reruns })}`);
+    assert.equal(after.delta_mismatches, 0);
+    for (const [j, live] of lives.entries()) {
+      assert.deepEqual(live.data, await as[j]!.query(text), `a fresh run's, as ${"abc"[j]}`);
+      assert.deepEqual(live.data.filter((r) => r.seen !== "ok"), [], "nothing another identity left");
+      assert.equal(live.repairCount, 0);
+    }
+    await Promise.all(lives.map((l) => l.close()));
+    await sql.end();
+  });
+
+  test("a standby runs a family in one top-level transaction", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const text = "select i.id, i.title, o.n from items i, (select count(*)::int4 as n from items) o where i.owner = $1 order by i.id";
+    const before = await server(standby);
     const lives = await Promise.all([1, 2].map((o) => sql.watch<{ id: number; title: string; n: number }>(text, [o], { key: (r) => r.id })));
     for (let i = 0; i < 8; i++) {
       await sql.query("update items set title = title where owner in (1, 2)");
@@ -253,8 +312,30 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.query("update items set title = 'each its own' where owner in (1, 2)");
     await Promise.all(lives.map((l) => l.sync()));
     for (const live of lives) assert.ok(live.data.every((r) => r.title === "each its own"));
-    assert.equal((await server(standby)).families, 0);
+    assert.ok((await server(standby)).families > before.families);
     await Promise.all(lives.map((l) => l.close()));
+    await sql.end();
+  });
+
+  test("a standby probes on probation, applies changes, then checks the result", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    const text = "select id, title from items where owner = $1 order by id";
+    const live = await sql.watch<{ id: number; title: string }>(text, [3], { key: (r) => r.id });
+    const before = await server(standby);
+    for (let i = 0; i < 72; i++) {
+      await sql.query("update items set title = $1 where id = 3", [String(i)]);
+      await live.sync();
+      assert.equal(live.data[0]!.title, String(i));
+    }
+    await until("the standby checks a delta", async () => (await server(standby)).delta_checks > before.delta_checks);
+    const after = await server(standby);
+    assert.ok(after.probation_passes > before.probation_passes);
+    assert.ok(after.deltas > before.deltas);
+    assert.equal(after.probation_failures, 0);
+    assert.equal(after.delta_mismatches, 0);
+    assert.equal(live.repairCount, 0);
+    assert.deepEqual(live.data, await sql.query(text, [3]));
+    await live.close();
     await sql.end();
   });
 
@@ -330,6 +411,131 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(live.repairCount, 0);
     await live.close();
     await sql.end();
+  });
+
+  for (const path of ["probe", "family"]) {
+    test(`VACUUM, a lock and DROP TABLE during a standby ${path} (KYBER_FAULTS)`, { timeout: 120_000 }, async (t) => {
+      await standby.query("load 'kyber'");
+      if (!(await standby.query("select 1 where current_setting('kyber.standby_pause', true) is not null")).length)
+        return t.skip("needs KYBER_FAULTS to stop inside the executor");
+      const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+      configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100");
+      const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+      const table = "interrupt_" + path;
+      await sql.query(`create table ${table} (id int primary key, owner int, v int)`);
+      await sql.query(`insert into ${table} select g, g % 2, 0 from generate_series(1, 200) g`);
+      await replayed();
+      const text = path === "family" ? `select sum(v)::int as total from ${table} where owner = $1` : `select id, v from ${table} where owner = $1 order by id`;
+      const errors: unknown[] = [];
+      const owners = path === "family" ? [0, 1] : [0];
+      const as = sql.as({ settings: { plan_cache_mode: "force_generic_plan" } });
+      const lives = await Promise.all(owners.map((owner) => as.watch(text, [owner], { onError: (e) => errors.push(e) })));
+      try {
+        const sync = () => Promise.all(lives.map((l) => l.sync()));
+        const initial = await server(standby);
+        for (let i = 0; i < 8; i++) {
+          await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
+          await sync();
+        }
+        const start = await server(standby);
+        if (path === "family") assert.ok(start.families > initial.families);
+        configure("set kyber.standby_pause = 3000");
+        await until("the pause is enabled", async () => (await standby.query("select 1 where current_setting('kyber.standby_pause') = '3000'")).length > 0);
+        await sync(); // A reload invalidates the kept plan and runs every query alone.
+        for (const cause of ["vacuum", "lock", "drop"]) {
+          const before = await server(standby);
+          await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
+          await until(`inside the ${path} before ${cause}`, async () => (await standby.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [start.worker])).length > 0);
+          if (cause === "vacuum") {
+            // The snapshot covers the database. Vacuuming the watched table
+            // would invalidate its plan before the next lock conflict.
+            await sql.query("update items set title = title where id = 4");
+            await sql.query("vacuum items");
+          } else if (cause === "lock") {
+            await sql.transaction(async (tx) => { await tx.query(`lock table ${table} in access exclusive mode`); });
+          } else await sql.query(`drop table ${table}`);
+          await until(`${cause} cancels the ${path}`, async () => (await server(standby)).conflicts > before.conflicts);
+          if (cause === "drop") {
+            await until("the dropped table reaches every query", () => errors.length === owners.length);
+            for (const e of errors) assert.match(String(e), /does not exist/);
+          } else {
+            await sync();
+            for (const [i, l] of lives.entries()) {
+              assert.deepEqual(l.data, await sql.query(text, [owners[i]!]));
+              assert.equal(l.repairCount, 0);
+            }
+          }
+          assert.equal((await server(standby)).epoch, start.epoch);
+        }
+      } finally {
+        configure("reset kyber.standby_pause");
+        await Promise.all(lives.map((l) => l.close()));
+        await sql.end();
+      }
+    });
+  }
+
+  // Decoding inside the batch's transaction hands each commit over in a subtransaction of it, and a conflict that finds a process in one ends it. From 17 the worker decodes there with interrupts held; 16 decodes only outside a transaction, taking another snapshot.
+  test("a recovery conflict while a standby probe catches up with the commits its snapshot shows ends no worker (KYBER_FAULTS)", { timeout: 120_000 }, async (t) => {
+    await standby.query("load 'kyber'");
+    if (!(await standby.query("select 1 where current_setting('kyber.decode_pause', true) is not null")).length)
+      return t.skip("needs KYBER_FAULTS to stop inside the decoding");
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table decode_live (id int primary key, owner int, v int)");
+    await sql.query("insert into decode_live select g, g % 2, 0 from generate_series(1, 200) g");
+    await sql.query("create table decode_dead (id int primary key, v int)");
+    await sql.query("insert into decode_dead select g, 0 from generate_series(1, 10) g");
+    await replayed();
+    const text = "select id, v from decode_live where owner = $1 order by id";
+    const live = await sql.watch<{ id: number; v: number }>(text, [0], { key: (r) => r.id });
+    const worker = new Postgres(standbyUrl, { max: 1 });
+    const waiting = async (event: string, snapshot: boolean) =>
+      (await worker.query(`select 1 from pg_stat_activity where backend_type = 'kyber worker' and wait_event = $1 and (backend_xmin is not null) = $2`, [event, snapshot])).length > 0;
+    try {
+      for (let i = 0; i < 8; i++) {
+        await sql.query("update decode_live set v = v + 1 where id = 2");
+        await live.sync();
+      }
+      const start = await server(standby);
+      configure("set kyber.decode_pause = 3000");
+      await until("the pause is enabled", async () => (await standby.query("select 1 where current_setting('kyber.decode_pause') = '3000'")).length > 0);
+      await live.sync();
+      // A delete still open when the snapshot is taken, so that the snapshot shows the row it deletes.
+      let commit!: () => void;
+      let deleted!: () => void;
+      const open = new Promise<void>((r) => (deleted = r));
+      const held = sql.transaction(async (tx) => {
+        await tx.query("delete from decode_dead where id = 1");
+        deleted();
+        await new Promise<void>((r) => (commit = r));
+      });
+      await open;
+      // The probe's turn stops before its snapshot, which then shows a commit replayed meanwhile and not decoded. From 17 that commit is decoded inside the snapshot's transaction, and decoding stops again in the subtransaction it is handed over in.
+      await sql.query("update decode_live set v = v + 1 where id = 2");
+      await until("the turn stops before its snapshot", () => waiting("PgSleep", false));
+      await sql.query("delete from decode_dead where id = 2");
+      await replayed();
+      if (version >= 17) await until("the decoding stops in its subtransaction", () => waiting("Extension", true));
+      // The open delete commits, and vacuum removes the row the snapshot shows: replay conflicts with it, there and then.
+      commit();
+      await held;
+      await sql.query("vacuum decode_dead");
+      await replayed();
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text, [0]));
+      assert.equal(live.repairCount, 0);
+      const end = await server(standby);
+      assert.equal(end.epoch, start.epoch, "the worker went on");
+      assert.equal(end.worker, start.worker);
+      assert.ok(end.replay_waits > start.replay_waits, "the snapshot showed a commit not decoded yet");
+    } finally {
+      configure("reset kyber.decode_pause");
+      await worker.end();
+      await live.close();
+      await sql.end();
+    }
   });
 
   test("a recovery conflict while the worker makes its slot fails no live query: they subscribe again", { timeout: 300_000 }, async () => {

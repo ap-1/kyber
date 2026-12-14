@@ -5,6 +5,7 @@
 // names, with the writes on KYBER_TEST_PG.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { standbyFor } from "./standby.ts";
 import { Postgres } from "../src/index.ts";
 import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
@@ -147,8 +148,10 @@ describe("the live oracle", { skip }, () => {
     }
     // A clean stream: no result was found to differ from the worker's.
     assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0));
-    if (!standby) {
-      const [{ s }] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+    {
+      const worker = standby ? new Postgres(standby, { max: 1 }) : sql;
+      const [{ s }] = (await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+      if (standby) await worker.end();
       assert.ok(JSON.parse(s).families > 0, "the statements with other parameters ran as families");
     }
     await Promise.all(lives.map((l) => l.close()));
@@ -160,15 +163,18 @@ describe("the live oracle", { skip }, () => {
 // that order leaves them, and the statement run on it. So a state is right only if Postgres itself
 // returns it from the commits up to some point, and those points only move forward. Then writers with
 // no order among them, for the races, the results checked against the tables as they end.
-describe("the live oracle, the delta path", { skip: skip || (standby ? "the delta path oracle runs on the primary" : false) }, () => {
+describe("the live oracle, the delta path", { skip }, () => {
     const db = Object.assign(new URL(url!), { pathname: "/kyber_test_delta_oracle" }).href;
     const admin = new Postgres(url!, { max: 1 });
-    const sql = new Postgres(db, { max: 8 });
+    const replica = standbyFor(db);
+    const sql = new Postgres(db, { max: 8, ...(replica && { watchUrl: replica.url }) });
+    const worker = replica?.worker ?? sql;
+    const control = standby ? new Postgres(standby, { max: 1 }) : admin;
     // One connection, whose temporary tables are the shadows.
     const shadow = new Postgres(db, { max: 1 });
     const drop = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta_oracle' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
+      await control.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta_oracle' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await control.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
       await dropWithWorker(admin, "kyber_test_delta_oracle");
     };
     const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"], rev: ["a", "b"], uidx: ["c", "d"], full_rev: ["a", "b"] };
@@ -184,18 +190,18 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await sql.query("create index on items (at)");
       await sql.query("create table full_rows (id int primary key, owner int not null, v text)");
       await sql.query("alter table full_rows replica identity full");
-      // Two tables unlogged and tracked, whose rows reach the path through kyber.track's triggers, in transactions that write logged tables too.
-      await sql.query("create unlogged table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
+      // A standby never sees unlogged rows. On a primary, two tables unlogged and tracked, whose rows reach the path through kyber.track's triggers, in transactions that write logged tables too.
+      await sql.query("create " + (standby ? "" : "unlogged ") + "table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
       await sql.query("create index on pairs (owner)");
       // Keys whose index lists its columns against their numbers, one of them after a dropped column; a stored generated column; a column added with a default after the rows were written.
       // Few rows, so that the writes keep reaching the one row a statement reads.
       await sql.query("create table rev (a int, gone text, b int, owner int not null, v text, s int generated always as (owner * 2) stored, primary key (b, a))");
       await sql.query("create index on rev (owner)");
-      await sql.query("create unlogged table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
+      await sql.query("create " + (standby ? "" : "unlogged ") + "table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
       await sql.query("create unique index uidx_key on uidx (d, c)");
       await sql.query("alter table uidx replica identity using index uidx_key");
       await sql.query("create index on uidx (owner)");
-      await sql.query("select kyber.track('pairs'), kyber.track('uidx')");
+      if (!standby) await sql.query("select kyber.track('pairs'), kyber.track('uidx')");
       await sql.query("create table full_rev (a int, b int, owner int not null, v text, primary key (b, a))");
       await sql.query("alter table full_rev replica identity full");
       await sql.query("create index on full_rev (owner)");
@@ -224,10 +230,12 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     });
     after(async () => {
       try {
+        await replica?.worker.end();
         await sql.end();
         await shadow.end();
         await drop();
       } finally {
+        if (standby) await control.end();
         await admin.end();
       }
     });
@@ -262,11 +270,12 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         { table: "pairs", text: "select a, b, v from {}_owned(2) order by b, a" },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
-      const before = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
+      await replica?.replayed(sql);
+      const before = JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
       const lives = await Promise.all(statements.map((s) => (s.as ? sql.as(s.as) : sql).watch<Record<string, unknown>>(on(s), (s.params ?? []) as never)));
       const readers = lives.map((l) => new Reader(l));
       await Promise.all(lives.map((l) => l.sync()));
-      const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number; probation_passes: number; probation_failures: number };
+      const server = async () => JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number; probation_passes: number; probation_failures: number };
       assert.equal((await server()).delta_queries - before.delta_queries, statements.filter((s) => !s.runs).length, "every statement but those of one row is on the path");
 
       const rand = randomFrom(987654321);
@@ -466,7 +475,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await Promise.all(writers);
       await Promise.all(lives.map((l) => l.sync()));
       for (const [g, l] of lives.entries()) assert.deepEqual(l.data, await sql.query("select id, bal from transfers where grp = $1 order by id", [g]));
-      const state = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { probes: number };
+      const state = JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { probes: number };
       t.diagnostic(`${states} states, ${state.probes} probes`);
       assert.deepEqual(torn.slice(0, 3), [], `${torn.length} of ${states} states were half of a commit`);
       assert.ok(state.probes > 0, "the transfers went through probes");

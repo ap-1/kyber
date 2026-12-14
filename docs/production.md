@@ -285,7 +285,14 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-The driver's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to reach it. With `hot_standby_feedback`, a slow run on the standby holds vacuum back on the primary while it runs, and the worker's slot keeps WAL it has not decoded on the standby's disk, which `max_slot_wal_keep_size` on the standby bounds. A restart, a promotion or a lost slot on the standby makes each live query subscribe again. [The design](design.md#on-a-standby) has the details.
+The driver's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to reach it. Families and the delta path run on the standby as on a primary. What else to know:
+
+- **Conflicts:** one past `max_standby_streaming_delay` cancels the worker's transaction, never the worker, and its queries run again.
+- **Vacuum:** with `hot_standby_feedback`, a slow run holds it back on the primary. The primary's `pg_replication_slots` shows the standby's `xmin` and `catalog_xmin`, which the worker holds until it exits, a minute after the last subscription.
+- **Disk:** on the standby, `max_slot_wal_keep_size` bounds the WAL the worker's slot keeps.
+- **Restarts:** a restart, a promotion or a lost slot on the standby makes each live query subscribe again.
+
+[The design](design.md#on-a-standby) has the details.
 
 ## Sizing and memory
 
@@ -354,7 +361,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests` and `delta_returns` came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `replay_waits` and `replay_misses` came after this capture.
 
 The fields to watch:
 
@@ -367,6 +374,7 @@ The fields to watch:
 | `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
+| `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; probes that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, whose queries ran |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 | `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
 | `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |

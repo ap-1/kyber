@@ -610,11 +610,11 @@ const runSeed = async (seed: number): Promise<number> => {
       }
       await settle(`round ${round}, after ${steps.join("; ")}`);
     }
-    const workerPid = async () => ((await admin.query<{ pid: number }>("select coalesce((kyber.server()::json->>'worker')::int, 0) as pid")) as [{ pid: number }])[0].pid;
+    const workerPid = async () => ((await reader.query<{ pid: number }>("select coalesce((kyber.server()::json->>'worker')::int, 0) as pid")) as [{ pid: number }])[0].pid;
     if (args.chaos && r.chance(0.5)) {
       stats.kills++;
       const pid = await workerPid();
-      if (pid) await admin.query(`select pg_terminate_backend(${pid})`).catch(() => {});
+      if (pid) await reader.query(`select pg_terminate_backend(${pid})`).catch(() => {});
       await Promise.all([transaction(), transaction()]);
       await settle(`round ${round}, after the worker was terminated`);
     }
@@ -624,7 +624,7 @@ const runSeed = async (seed: number): Promise<number> => {
       for (let i = 0; i < 4; i++) {
         stats.cancels++;
         const pid = await workerPid();
-        if (pid) await admin.query(`select pg_cancel_backend(${pid})`).catch(() => {});
+        if (pid) await reader.query(`select pg_cancel_backend(${pid})`).catch(() => {});
         await sleep(r.int(30));
       }
       await writing;

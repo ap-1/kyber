@@ -322,6 +322,8 @@ typedef struct KyberDb
 	int32		nsubs;
 	uint64		reruns;
 	uint64		conflicts;		/* reruns a recovery conflict cancelled, and that ran again */
+	uint64		replay_waits;	/* standby probes that waited for replay to finish the record their snapshot may show */
+	uint64		replay_misses;	/* and those it did not finish in time, whose queries ran */
 	uint64		overran;		/* the key's hash of the query that ended the last worker; 0 for none */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
@@ -648,6 +650,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nsubs = 0;
 	db->reruns = 0;
 	db->conflicts = 0;
+	db->replay_waits = 0;
+	db->replay_misses = 0;
 	db->overran = 0;
 	db->checks = 0;
 	db->ncoarse = 0;
@@ -1897,7 +1901,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
@@ -1905,7 +1909,7 @@ kyber_server(PG_FUNCTION_ARGS)
 					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
-					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
+					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses);
 	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
 	{
 		appendStringInfoString(&s, ",\"waiting\":");
@@ -2599,6 +2603,8 @@ static uint64 family_queries = 0;
 static uint64 batch_number = 0;
 static int	nkept = 0;
 static uint64 conflicts = 0;
+static uint64 replay_waits = 0;
+static uint64 replay_misses = 0;
 /* On a standby: decoding reads what was replayed, and a recovery conflict must not meet a subtransaction. */
 static bool in_recovery = false;
 static uint64 deltas = 0;
@@ -3964,9 +3970,13 @@ clear_decoding_flag(void)
 /*
  * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory.
  */
+static void decode_record_held(void);
+
 static void
 decode_to(XLogRecPtr end)
 {
+	bool		held = in_recovery && IsTransactionState();
+
 	while (dctx->reader->EndRecPtr < end)
 	{
 		char	   *errm = NULL;
@@ -3976,10 +3986,24 @@ decode_to(XLogRecPtr end)
 		MemoryContextSwitchTo(old);
 		if (errm)
 			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL)
+		if (record != NULL && held)
+			decode_record_held();
+		else if (record != NULL)
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
 		CHECK_FOR_INTERRUPTS();
 	}
+}
+
+/*
+ * Decodes the record just read, inside a batch's transaction on a standby. Decoding a commit there hands its changes over in a subtransaction of that transaction (ReorderBufferProcessTXN), and a recovery conflict that finds a process in a subtransaction ends it. From Postgres 17 a conflict is decided as it is processed, so holding interrupts keeps it out until the record is decoded, and it is taken at the top level, where it is an error the batch's transaction takes (batch_end); an error here zeroes the holdoff. Postgres 16 decides as the conflict's signal arrives, and the subtransaction unblocks signals as it ends (AbortSubTransaction), so it never decodes here (standby_caught_up).
+ */
+static void
+decode_record_held(void)
+{
+	Assert(PG_VERSION_NUM >= 170000);
+	HOLD_INTERRUPTS();
+	LogicalDecodingProcessRecord(dctx, dctx->reader);
+	RESUME_INTERRUPTS();
 }
 
 #if HAVE_KYBER_CORE
@@ -5282,6 +5306,15 @@ plan_bytes(SPIPlanPtr plan)
 static Snapshot batch_snapshot = NULL;
 
 /*
+ * Counts the batch's snapshots: on a standby an error, or a run of its own, takes another within the batch (batch_begin), and an outcome is applied only on the snapshot it was worked out on. On a standby too, the end of the record replay began last when the snapshot was taken, and the snapshot decoding last caught up with.
+ */
+static uint64 snapshot_number = 0;
+#if PG_VERSION_NUM >= 160000
+static XLogRecPtr batch_replay_end = InvalidXLogRecPtr;
+static uint64 caught_up_snapshot = 0;
+#endif
+
+/*
  * The cache invalidations counted when the batch's snapshot was taken. TRUNCATE and a table rewrite are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage, as if the rows had always been so. A probe works a change out against the rows held, so it must read nothing such a commit left since the snapshot: one that took in an invalidation since of a relation it reads, or one no relation names, gives way to a run, whose result is what Postgres returns (probe_invalidated).
  */
 static uint64 batch_invalidations = 0;
@@ -5525,7 +5558,18 @@ batch_begin(MemoryContext batch)
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
+#ifdef KYBER_FAULTS
+	/* On a standby, a commit a test makes now is replayed before the snapshot and decoded after it. */
+	if (in_recovery && kyber_decode_pause > 0)
+		DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_decode_pause / 1000.0));
+#endif
 	batch_snapshot = GetTransactionSnapshot();
+	snapshot_number++;
+#if PG_VERSION_NUM >= 160000
+	/* Read after the snapshot: no commit it shows ends past the record replay began last (standby_caught_up). */
+	if (in_recovery)
+		batch_replay_end = GetCurrentReplayRecPtr(NULL);
+#endif
 	PushActiveSnapshot(batch_snapshot);
 #if HAVE_KYBER_CORE
 	if (using_core_ring && !dlist_is_empty(&settle_list) &&
@@ -5583,11 +5627,13 @@ batch_end(MemoryContext batch)
 			if (!is_recovery_conflict(e))
 				PG_RE_THROW();
 			FlushErrorState();
-			AbortCurrentTransaction();
-			MemoryContextSwitchTo(batch);
-			return;
 		}
 		PG_END_TRY();
+		/* A function can issue SET even in a read-only transaction.
+		 * A standby has no enclosing subtransaction to undo it. */
+		AbortCurrentTransaction();
+		MemoryContextSwitchTo(batch);
+		return;
 	}
 	PopActiveSnapshot();
 	SPI_finish();
@@ -6205,7 +6251,7 @@ keep_relations(KeptPlan *k, SPIPlanPtr plan)
 }
 
 /*
- * After a run that succeeded, as the query's role, its plan current: the statement's classification, and whether the rows this run seeded serve it. The kept plan's is made from the kept plan itself, once for every query that shares it, and lasts while the plan cache holds that plan's analysis the same (kyber_delta_current); a fresh parse's serves only where it says what the kept plan's says. A run met by an invalidation that can change what it returned (run_invalidated) proves nothing of the catalog as it is now, so it classifies nothing and keeps no seed; one of a relation it did not depend on, an autovacuum's elsewhere, leaves it its seed. Seeds serve only where the run read its driving table once and returned its rows in an order the statement's sort operators make total. A standby's runs have no subtransaction to probe in, so it stays on reruns.
+ * After a run that succeeded, as the query's role, its plan current: the statement's classification, and whether the rows this run seeded serve it. The kept plan's is made from the kept plan itself, once for every query that shares it, and lasts while the plan cache holds that plan's analysis the same (kyber_delta_current); a fresh parse's serves only where it says what the kept plan's says. A run met by an invalidation that can change what it returned (run_invalidated) proves nothing of the catalog as it is now, so it classifies nothing and keeps no seed; one of a relation it did not depend on, an autovacuum's elsewhere, leaves it its seed. Seeds serve only where the run read its driving table once and returned its rows in an order the statement's sort operators make total.
  */
 static void
 delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp, DeltaPlan *seeded)
@@ -6556,9 +6602,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 	MemoryContext old = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
 	LiveResult	   *result = NULL;
+	int			level = 0;
 
 	*redo = false;
-	if (!in_recovery)
+	/* A standby has no subtransaction to take a run (a recovery conflict that met one would end the worker): the run's settings are undone at a nest level of their own, and an error ends the batch's transaction. */
+	if (in_recovery)
+		level = NewGUCNestLevel();
+	else
 	{
 		BeginInternalSubTransaction(NULL);
 		MemoryContextSwitchTo(old);
@@ -6677,7 +6727,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.max_bytes = (Size) q->max_bytes;
 			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
 			dest.plan = plan;
-			dest.want_seed = !in_delta_check && kyber_delta_path && !in_recovery && !off_the_path(q) && !(q->kept && q->kept->resting);
+			dest.want_seed = !in_delta_check && kyber_delta_path && !off_the_path(q) && !(q->kept && q->kept->resting);
 			dest.candidate = q->kept ? q->kept->delta : NULL;
 			{
 				PlannedStmt *seed_stmt = NULL;
@@ -6895,7 +6945,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
-		if (!in_recovery)
+		if (in_recovery)
+			AtEOXact_GUC(false, level);
+		else
 		{
 			RollbackAndReleaseCurrentSubTransaction();
 			CurrentResourceOwner = owner;
@@ -6917,7 +6969,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		describe_cancel(*error);
 		disarm_rerun_limits();
 		/* Canceled or blocked, it is not run again now: the kept plan is not in doubt, and it has had its time. */
-		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || is_recovery_conflict(*error))
 			*redo = false;
 		kyber_capture_reset();
 		leave_role();
@@ -7932,6 +7984,7 @@ worker_cpu_us(void)
 
 typedef struct DeltaOutcome
 {
+	uint64		snapshot_number;	/* aborts and standalone runs replace a standby snapshot */
 	DeltaMerge	merge;			/* what these commits do to the result held, made so when its turn writes it */
 	StringInfoData edits;
 	List	   *touched;		/* every key they named */
@@ -8405,9 +8458,15 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	/* What found it is the check that began these differences, not one that came again to see whether a commit explains them. */
 	if (d->check_retries == 0)
 		d->scrub_found = by_scrub;
-	d->suspect_lsn = kyber_insert_end();
-	if (!RecoveryInProgress())
+#if PG_VERSION_NUM >= 160000
+	if (in_recovery)
+		d->suspect_lsn = GetCurrentReplayRecPtr(NULL);
+	else
+#endif
+	{
+		d->suspect_lsn = kyber_insert_end();
 		XLogFlush(d->suspect_lsn);
+	}
 	d->suspect_hit = false;
 	if (!d->suspect)
 	{
@@ -9196,6 +9255,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 {
 	DeltaOutcome *o = q->delta->outcome;
 	KeptPlan   *k = q->kept;
+	uint64		probed_at = snapshot_number;
 	DeltaPlan  *p = k->delta;
 	DeltaRows	held = rows_of(q->result);
 	int			nrows = o->merge.nrows;
@@ -9231,6 +9291,8 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		}
 	}
 	result = run_alone(q, run, snap, wrote);
+	if (probed_at != snapshot_number)
+		return;					/* a fresh retry after an error saw another snapshot */
 	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, result->depends, result->depends_complete) : invalidations != seen) || k->delta != p || q->result == NULL)
 		return;
 	same = q->result->nrows == nrows && memcmp(q->result->hashes, keyed, sizeof(KyberRowHash) * nrows) == 0 && memcmp(q->result->digests, hashes, sizeof(uint64) * nrows) == 0;
@@ -9384,10 +9446,12 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 	MemoryContext cxt = AllocSetContextCreate(old, "kyber family", ALLOCSET_DEFAULT_SIZES);
 	bool		was_read_only = XactReadOnly;
 	volatile int done = 0;
+	int			level = in_recovery ? NewGUCNestLevel() : 0;
 
 	*end = FAMILY_RAN;
 	XactReadOnly = true;
-	BeginInternalSubTransaction(NULL);
+	if (!in_recovery)
+		BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(cxt);
 	PG_TRY();
 	{
@@ -9494,6 +9558,10 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 					for (j = 0; j < nidentity; j++)
 						(void) set_config_option(q->settings[identity[j]], q->settings[identity[j] + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 					arm_rerun_limits(q);
+#ifdef KYBER_FAULTS
+					if (in_recovery && i == 1 && kyber_standby_pause > 0)
+						DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_standby_pause / 1000.0));
+#endif
 					*stopped_started = rerun_started;
 					for (j = 0; j < q->nptypes; j++)
 					{
@@ -9631,9 +9699,13 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		kyber_capture_reset();
 		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
-		/* Nothing is kept of the subtransaction: its role and settings go with it. */
-		RollbackAndReleaseCurrentSubTransaction();
-		CurrentResourceOwner = owner;
+		if (in_recovery)
+			AtEOXact_GUC(false, level);
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
 		MemoryContextSwitchTo(old);
 		reset_session_state(first);
 	}
@@ -9653,11 +9725,24 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		disarm_rerun_limits();
 		kyber_capture_reset();
 		leave_role();
-		RollbackAndReleaseCurrentSubTransaction();
+		if (in_recovery)
+		{
+			/* No member may be finished against the replacement snapshot. */
+			AbortCurrentTransaction();
+			leave_if_slot_wanted();
+			if (is_recovery_conflict(e))
+				conflicts++;
+			done = 0;
+			batch_begin(old);
+		}
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
 		MemoryContextSwitchTo(old);
-		CurrentResourceOwner = owner;
 		reset_session_state(first);
-		if (e->sqlerrcode == ERRCODE_QUERY_CANCELED || e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+		if (!in_recovery && (e->sqlerrcode == ERRCODE_QUERY_CANCELED || e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE))
 		{
 			*end = FAMILY_ENDED;
 			*error = e;
@@ -9673,10 +9758,10 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 
 
 /*
- * Reads the WAL up to where it stands now, so that every commit this batch's snapshot shows, taken just before and flushed since (batch_begin), has reached the queries it reached: a commit's record is written before it becomes visible. False when it cannot: a catalog change is on its way through decoding, when decoding and running must not share caches, and this batch's queries run. Anything decoding took in here that moves the catalog does the same for what follows.
+ * Reads the WAL up to where it stands now, so that every commit this batch's snapshot shows, taken just before and flushed since (batch_begin), has reached the queries it reached: a commit's record is written before it becomes visible. On a standby, only up to `upto`, past which the snapshot shows nothing (standby_caught_up). False when it cannot: a catalog change is on its way through decoding, when decoding and running must not share caches, and this batch's queries run. Anything decoding took in here that moves the catalog does the same for what follows.
  */
 static bool
-probe_catch_up(bool *advanced)
+probe_catch_up(bool *advanced, XLogRecPtr upto)
 {
 #if HAVE_KYBER_CORE
 	if (using_core_ring)
@@ -9709,6 +9794,8 @@ probe_catch_up(bool *advanced)
 		if (catalog_moved || before < catalog_moved_at)
 			return false;
 		end = flush_ptr();
+		if (!XLogRecPtrIsInvalid(upto))
+			end = Min(end, upto);
 		decode_to(end);
 		*advanced = dctx->reader->EndRecPtr != before;
 		if (catalog_moved)
@@ -9721,6 +9808,79 @@ probe_catch_up(bool *advanced)
 		return true;
 	}
 }
+
+#if PG_VERSION_NUM >= 160000
+/* How long, in ms, a standby's probes wait for replay to finish the record their snapshot may show, inside their transaction; and on Postgres 16, how many snapshots a turn takes before its queries run. */
+#define REPLAY_WAIT_MS 2
+#define STANDBY_TRIES 4
+
+/* Whether replay finishes every record up to `end` within `ms`, waiting on the condition variable it wakes logical decoding with after each. */
+static bool
+replay_reaches(XLogRecPtr end, int ms)
+{
+	TimestampTz until;
+
+	if (GetXLogReplayRecPtr(NULL) >= end)
+		return true;
+	until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+	ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
+	while (GetXLogReplayRecPtr(NULL) < end)
+	{
+		long		left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until);
+
+		if (left <= 0 || ConditionVariableTimedSleep(&WalSndCtl->wal_replay_cv, left, PG_WAIT_EXTENSION))
+			break;
+	}
+	ConditionVariableCancelSleep();
+	return GetXLogReplayRecPtr(NULL) >= end;
+}
+
+/*
+ * On a standby, whether every commit the batch's snapshot shows has reached its queries. Replay makes a commit visible while it applies the commit's record, and says the record is done only after (ApplyWalRecord), and decoding reads only what it says is done (flush_ptr). So the end of the record replay began last, read after the snapshot (batch_begin), bounds what the snapshot can show, and decoding must reach it, and need go no further.
+ *
+ * Decoding inside the batch's transaction hands each commit over in a subtransaction of it, which a recovery conflict must not meet (decode_record_held). From Postgres 17 holding interrupts keeps the conflict out, so the worker waits for replay a little, since replay can itself be waiting for this batch, for its snapshot or a lock one of its queries holds, and decodes. Postgres 16 decides as the conflict's signal arrives, and the subtransaction unblocks signals as it ends (AbortSubTransaction), so there decoding stays out of the transaction: the transaction ends, and outside it, holding no snapshot, nothing waits on the worker while replay finishes and decoding catches up, and another snapshot is taken. Either way, a snapshot decoding does not reach in time sends the query to a run. Caught up once, a snapshot stays so: what replay applies later, it does not show.
+ */
+static bool
+standby_caught_up(MemoryContext batch, Snapshot *snap)
+{
+	bool		advanced = false;
+#if PG_VERSION_NUM < 170000
+	int			tries = 0;
+#endif
+
+	if (caught_up_snapshot == snapshot_number)
+		return true;
+	while (dctx->reader->EndRecPtr < batch_replay_end)
+	{
+		if (!RecoveryInProgress())
+			return false;
+		replay_waits++;
+#if PG_VERSION_NUM >= 170000
+		if (!replay_reaches(batch_replay_end, REPLAY_WAIT_MS))
+		{
+			replay_misses++;
+			return false;
+		}
+		break;
+#else
+		if (++tries > STANDBY_TRIES)
+		{
+			replay_misses++;
+			return false;
+		}
+		batch_end(batch);
+		(void) replay_reaches(batch_replay_end, REPLAY_WAIT_MS);
+		decode_available();
+		batch_begin(batch);
+		*snap = batch_snapshot;
+#endif
+	}
+	if (!RecoveryInProgress() || !probe_catch_up(&advanced, batch_replay_end) || dctx->reader->EndRecPtr < batch_replay_end)
+		return false;
+	caught_up_snapshot = snapshot_number;
+	return true;
+}
+#endif
 
 /* Lightweight DestReceiver for secondary join probes: collects driving PK keys returned for a changed joined row. */
 typedef struct SecKeyDest
@@ -9854,7 +10014,7 @@ seckey_add_held(SecKeyDest *d, const char *hex_key)
 /*
  * Works out the next state of the queries of one kept plan this batch can apply changes to, by running the statement itself: its plan with one more restriction, a changed row's key, each key's run on one executor in one subtransaction, as their role and with their settings, as a family runs (run_family). Every row a new state gains came from that executor. The kept plan is revalidated first, by the plan cache, which takes its locks: a classification its analysis no longer bears out sends every query to a run, which classifies it again. Each query's rows are merged right after its probes, so that one query's failure leaves those before it their outcomes.
  *
- * `q` is the query whose turn it is, which goes first. On an error the query it was on runs, whose run says what is wrong, and the others not yet worked out wait for their own turns; q's turn calls this again while it is among them. A plan several queries cannot share, by a function of the database's own or a domain's check, works out q alone, as a run alone is (run_one): its subtransaction rolled back and the session's state reset before the next query's turn.
+ * `q` is the query whose turn it is, which goes first. On an error the query it was on runs, whose run says what is wrong, and the others not yet worked out wait for their own turns; q's turn calls this again while it is among them. A plan several queries cannot share, by a function of the database's own or a domain's check, works out q alone, as a run alone is (run_one): its subtransaction rolled back, or on a standby its settings' nest level, and the session's state reset before the next query's turn.
  */
 /* A query a batch's probes worked out, for what its keys cost. */
 typedef struct ProbeTurn
@@ -9875,6 +10035,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 	ResourceOwner owner = CurrentResourceOwner;
 	List	   *members;
 	bool		was_read_only = XactReadOnly;
+	int			level = in_recovery ? NewGUCNestLevel() : 0;
 	volatile int working = 0;
 	volatile int consumed = 0;
 	volatile bool whole = true;
@@ -9883,12 +10044,22 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 	probe_met_invalidation = false;
 	MemoryContextSwitchTo(batch);
-	members = lcons(q, list_delete_ptr(list_copy(k->delta_batch), q));
-	list_free(k->delta_batch);
-	k->delta_batch = NIL;
+	/* On a standby a query on probation is probed alone: the run that checks its probes must read their snapshot, and a standby keeps one only for the turn that took it (run_batch). */
+	if (in_recovery && kyber_delta_on_probation(k->delta) > 0)
+	{
+		members = list_make1(q);
+		k->delta_batch = list_delete_ptr(k->delta_batch, q);
+	}
+	else
+	{
+		members = lcons(q, list_delete_ptr(list_copy(k->delta_batch), q));
+		list_free(k->delta_batch);
+		k->delta_batch = NIL;
+	}
 	MemoryContextSwitchTo(old);
 	XactReadOnly = true;
-	BeginInternalSubTransaction(NULL);
+	if (!in_recovery)
+		BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(cxt);
 	PG_TRY();
 	{
@@ -9969,6 +10140,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			if ((rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) && rte->rellockmode != NoLock)
 				LockRelationOid(rte->relid, rte->rellockmode);
 		}
+#ifdef KYBER_FAULTS
+		if (in_recovery && kyber_standby_pause > 0)
+			DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_standby_pause / 1000.0));
+#endif
 		/* Its locks held, before it reads: whatever reaches it since the batch's snapshot, a TRUNCATE's or a rewrite's among them, sends it to a run. That covers the types verified and the plan revalidated since, which only such a message can make stale. */
 		if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
 		{
@@ -9978,7 +10153,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		can_share = kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < q->nptypes && can_share; i++)
 			can_share = parameter_runs_no_check(q->ptypes[i]);
-		/* A plan that calls a function of the database's own, or a domain's check, a parameter's among them, serves q's keys alone, in this subtransaction of q's: the others probe in their own turns. */
+		/* A plan that calls a function of the database's own, or a domain's check, a parameter's among them, serves q's keys alone, in this subtransaction of q's (on a standby, at this nest level of q's): the others probe in their own turns. */
 		alone = !can_share && kyber_plan_probes_alone(stmt);
 		if (!can_share && !alone)
 		{
@@ -10496,6 +10671,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				MemoryContextSwitchTo(batch);
 				o = palloc0(sizeof(DeltaOutcome));
 				o->seen = seen;
+				o->snapshot_number = snapshot_number;
 				initStringInfo(&o->edits);
 				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed, keys, &held, &o->merge, &o->edits, &o->touched) &&
 					(m->max_rows <= 0 || o->merge.nrows <= m->max_rows) &&
@@ -10573,8 +10749,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		kyber_capture_reset();
 		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
-		RollbackAndReleaseCurrentSubTransaction();
-		CurrentResourceOwner = owner;
+		if (in_recovery)
+			AtEOXact_GUC(false, level);
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
 		MemoryContextSwitchTo(batch);
 		if (consumed < list_length(members))
 			k->delta_batch = list_copy_tail(members, consumed);
@@ -10599,8 +10780,20 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		disarm_rerun_limits();
 		kyber_capture_reset();
 		leave_role();
-		RollbackAndReleaseCurrentSubTransaction();
-		CurrentResourceOwner = owner;
+		/* A standby's probes have no subtransaction (a recovery conflict that met one would end the worker): the batch's transaction goes, and the batch goes on in another, whose snapshot no outcome worked out here is applied on (run_batch). */
+		if (in_recovery)
+		{
+			AbortCurrentTransaction();
+			leave_if_slot_wanted();
+			if (is_recovery_conflict(e))
+				conflicts++;
+			batch_begin(batch);
+		}
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
 		/* The rollback leaves the transaction's memory current: what is kept for the batch is the batch's. */
 		MemoryContextSwitchTo(batch);
 		reset_session_state(q);
@@ -10674,7 +10867,7 @@ check_family_of(LiveQuery *q, FamilyMember *members, int room, TimestampTz now)
 	int			n = 0;
 
 	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
-	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
+	if (room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
 		k->runs_alone == invalidations || !kept_verified(k) || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode))
 		return 0;
 	memset(&members[n], 0, sizeof(FamilyMember));
@@ -10695,7 +10888,7 @@ check_family_of(LiveQuery *q, FamilyMember *members, int room, TimestampTz now)
 }
 
 /*
- * The queries to run with `q` as a family, q first; fewer than two when it runs alone. A standby runs each rerun in a transaction of its own, since a recovery conflict that meets a subtransaction ends the process. While a rerun has lately met a lock, each looks for itself before it waits.
+ * The queries to run with `q` as a family, q first; fewer than two when it runs alone. While a rerun has lately met a lock, each looks for itself before it waits.
  */
 static int
 family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, TimestampTz now)
@@ -10705,7 +10898,7 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
 	int			n = 0;
 
 	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
-	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
+	if (room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
 		(k->delta != NULL && kyber_delta_extra_ncols(k->delta) > 0) ||
 		k->runs_alone == invalidations || !kept_verified(k) || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode) || !family_ready(q, k, snap))
 		return 0;
@@ -10890,11 +11083,11 @@ run_batch(void)
 		MemoryContextSwitchTo(old);
 	}
 	/* A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. */
-	if (will_probe)
+	if (will_probe && !in_recovery)
 	{
 		bool		advanced = false;
 
-		if (!probe_catch_up(&advanced))
+		if (!probe_catch_up(&advanced, InvalidXLogRecPtr))
 			foreach(lc, dirty)
 			{
 				DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
@@ -10958,7 +11151,10 @@ run_batch(void)
 			INSTR_TIME_SUBTRACT(now, started);
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
-			if (in_recovery)
+			/* Consume the rest of a probe family on its own snapshot.
+			 * No more decoding until the next transaction. */
+			if (in_recovery && !(delta_usable(q) && q->delta->outcome &&
+								 q->delta->outcome->snapshot_number == snapshot_number))
 			{
 				batch_end(batch);
 				batch_begin(batch);
@@ -10988,15 +11184,37 @@ run_batch(void)
 				continue;
 			}
 		}
+		/* An outcome is applied on the snapshot it was worked out on. On a standby an error, or a run between, takes another (batch_begin), and what the outcome took in cannot be worked out again: the query runs. */
+		if (q->delta != NULL && q->delta->outcome != NULL && q->delta->outcome->snapshot_number != snapshot_number)
+		{
+			q->delta->outcome = NULL;
+			q->delta->rerun = true;
+		}
 		if (delta_usable(q))
 		{
 			bool		probed = true;
 
 			/* Each call works out q, sends it to its run, finds no change of its visible, or puts it off behind a lock; one that stopped at another's error leaves q to try again. */
 			while (probed && q->delta->outcome == NULL && delta_usable(q) && list_member_ptr(q->kept->delta_batch, q))
+			{
+#if PG_VERSION_NUM >= 160000
+				/* A standby's snapshot shows what replay applied, decoded or not; after an error the next probe has another. */
+				if (in_recovery && !standby_caught_up(batch, &snap))
+				{
+					q->delta->rerun = true;
+					break;
+				}
+#endif
 				probed = probe_prepare(q->kept, q, snap, batch);
+				snap = batch_snapshot;
+			}
 			if (!probed)
 				continue;
+			if (q->delta->outcome != NULL && q->delta->outcome->snapshot_number != snapshot_number)
+			{
+				q->delta->outcome = NULL;
+				q->delta->rerun = true;
+			}
 			if (q->delta->outcome != NULL && delta_usable(q) && kyber_delta_on_probation(q->kept->delta) > 0)
 			{
 				probation_turn(q, run, &snap, &wrote);
@@ -11005,12 +11223,34 @@ run_batch(void)
 			if (q->delta->outcome != NULL && delta_usable(q))
 			{
 				MemoryContext old = MemoryContextSwitchTo(batch);
+				ListCell   *mc;
 
 				delta_finish(q, snap);
 				MemoryContextSwitchTo(old);
 				wrote = true;
 				if (!q->dead && q->delta->check && !q->dirty)
 					delta_check(q, run);
+				snap = batch_snapshot;
+				/*
+				 * On a standby the next turn that runs takes a snapshot of its own, so the outcomes q's probes worked out for the other queries of its plan are applied now, on theirs, each as that query's turn.
+				 */
+				foreach(mc, in_recovery ? dirty : NIL)
+				{
+					LiveQuery  *m = lfirst(mc);
+
+					if (m == q || m->dead || m->kept != q->kept || m->last_batch == batch_number || m->recheck || !can_run(m) ||
+						m->delta == NULL || m->delta->outcome == NULL || m->delta->outcome->snapshot_number != snapshot_number || !delta_usable(m))
+						continue;
+					m->last_batch = batch_number;
+					runs++;
+					MemoryContextReset(run);
+					old = MemoryContextSwitchTo(batch);
+					delta_finish(m, snap);
+					MemoryContextSwitchTo(old);
+					if (!m->dead && m->delta->check && !m->dirty)
+						delta_check(m, run);
+					snap = batch_snapshot;
+				}
 				continue;
 			}
 		}
@@ -11035,6 +11275,7 @@ run_batch(void)
 					pg_usleep(kyber_check_pause * 1000L);
 #endif
 				done = run_family(members, n, run, started, &end, &error, &stopped_started);
+				snap = batch_snapshot;
 				for (i = 0; i < done; i++)
 				{
 					LiveQuery  *m = members[i].q;
@@ -11057,6 +11298,7 @@ run_batch(void)
 				clear_dirty(q);
 				q->pending = InvalidXLogRecPtr;
 				delta_check(q, run);
+				snap = batch_snapshot;
 			}
 			continue;
 		}
@@ -11075,6 +11317,7 @@ run_batch(void)
 			SetCurrentStatementStartTimestamp();
 			pgstat_report_activity(STATE_RUNNING, q->query);
 			done = run_family(members, n, run, started, &end, &error, &stopped_started);
+			snap = batch_snapshot;
 			/* Each run's cost takes its share of what the family's runs share, as a probe's does. */
 			if (done > 0)
 			{
@@ -11511,6 +11754,8 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
 	my_db->conflicts = conflicts;
+	my_db->replay_waits = replay_waits;
+	my_db->replay_misses = replay_misses;
 	my_db->checks = dctx ? kyber_decoder_checks(dctx) : 0;
 	my_db->ncoarse = ncoarse;
 	my_db->memory = budget_used();

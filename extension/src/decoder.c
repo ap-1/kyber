@@ -56,6 +56,7 @@
 #include "fmgr.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "parser/parse_coerce.h"
 #include "port/pg_bswap.h"
 #include "replication/logical.h"
@@ -80,6 +81,7 @@
 #include "utils/syscache.h"
 #include "utils/timeout.h"
 #include "utils/typcache.h"
+#include "utils/wait_event.h"
 
 #include "kyber.h"
 
@@ -2802,6 +2804,21 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 {
 	State	   *st = ctx->output_plugin_private;
 
+#ifdef KYBER_FAULTS
+	/* A test's stop, on a standby, inside the subtransaction a commit's changes are handed over in when the worker decodes inside a batch's transaction: a recovery conflict that meets it must not end the worker (decode_record_held). */
+	if (kyber_decode_pause > 0 && IsSubTransaction() && RecoveryInProgress())
+	{
+		TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_decode_pause);
+
+		while (GetCurrentTimestamp() < until)
+		{
+			pgstat_report_wait_start(PG_WAIT_EXTENSION);
+			pg_usleep(10000L);
+			pgstat_report_wait_end();
+			CHECK_FOR_INTERRUPTS();
+		}
+	}
+#endif
 	note_written(st, RelationGetRelid(relation));
 	match_change(st, relation, CHANGE_NEW(change), CHANGE_OLD(change), change->action == REORDER_BUFFER_CHANGE_INSERT, false);
 }

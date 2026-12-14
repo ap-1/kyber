@@ -3,6 +3,8 @@
 //   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
 //
 // FUZZ_PG names a server with kyber installed, preloaded or not; it makes and drops a database of its own. It exits nonzero on a difference.
+// KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
+import { standbyFor } from "../test/standby.ts";
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -38,7 +40,8 @@ async function dropDatabase(admin: Postgres): Promise<void> {
   await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
   await admin.end();
 }
-const db: any = new Postgres(dbUrl(name), { max: 6 });
+const replica = standbyFor(dbUrl(name));
+const db: any = new Postgres(dbUrl(name), { max: 6, ...(replica && { watchUrl: replica.url }) });
 await db.query("create extension kyber");
 const pg18 = Number((await db.query("select current_setting('server_version_num') as v"))[0].v) >= 180000;
 await db.query("do $$ begin if not exists (select from pg_roles where rolname = 'pf_user') then create role pf_user nologin; end if; end $$");
@@ -100,6 +103,7 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select p.owner, p.id, p.title, o.name from parts p left join orgs o on o.id = p.n where p.title >= 't${rnd(9)}' order by p.id, p.owner${lim()}` }),
   () => ({ text: `select owner, id, n from parts where owner = ${o()} order by n desc nulls last, id${lim()}` }),
 ];
+await replica?.replayed(db);
 const lives: { text: string; as?: any; live: any }[] = [];
 const seen = new Set<string>();
 for (let i = 0; i < 60; i++) {
@@ -138,7 +142,7 @@ const write = () => {
     default: return pick([`insert into parts values (${o()}, ${nextItem++}, 't${rnd(9)}', ${rnd(9)}) on conflict do nothing`, `update parts set title = 't${rnd(9)}', n = ${rnd(9)} where id = ${1 + rnd(100)}`, `update parts set owner = ${o()} where id = ${1 + rnd(100)}`, `delete from parts where id = ${1 + rnd(100)}`]);
   }
 };
-const server = async () => JSON.parse((await db.query("select kyber.server() as s"))[0].s);
+const server = async () => JSON.parse((await (replica?.worker ?? db).query("select kyber.server() as s"))[0].s);
 const fresh = async (l: { text: string; as?: any }) => {
   if (!l.as) return db.query(l.text);
   return db.transaction(async (tx: any) => {
@@ -176,6 +180,7 @@ const failed = lives.filter((l) => l.live.status === "error");
 console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} repairs ${lives.reduce((n, l) => n + (l.live.repairs ?? 0), 0)}`);
 for (const f of failed.slice(0, 3)) console.log("failed:", f.text, f.live.error?.message);
 for (const l of lives) await l.live.close().catch(() => {});
+await replica?.worker.end();
 await db.end().catch(() => {});
 {
   const a = new Postgres(base, { max: 1 });

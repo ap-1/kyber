@@ -4,6 +4,8 @@
 // must end equal to a fresh run, with no repair and no mismatch, most of it applied rather than rerun.
 //
 // SOAK_PG names a database of a server with kyber preloaded, the extension created in it; its `delta_soak` tables are its own. SOAK_SECONDS (120), OWNERS (2000), WRITERS (8).
+// KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
+import { standbyFor } from "../test/standby.ts";
 import { Postgres } from "../src/index.ts";
 
 const url = process.env.SOAK_PG;
@@ -13,12 +15,14 @@ const owners = Number(process.env.OWNERS ?? 2000);
 const writers = Number(process.env.WRITERS ?? 8);
 const db = new URL(url).pathname.slice(1);
 const admin = new Postgres(url, { max: 4 });
-const server = async () => JSON.parse(((await admin.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Record<string, number>;
+const replica = standbyFor(url);
+const worker = replica?.worker ?? admin;
+const server = async () => JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Record<string, number>;
 
 await admin.query(`alter database ${db} set kyber.delta_check_seconds = 5`);
 // Four shapes per owner, each row's key and sort values and each read set held: past the default kyber.max_worker_memory at the default owners.
 await admin.query(`alter database ${db} set kyber.max_worker_memory = '512MB'`);
-await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kyber worker' and datname = current_database()");
+await worker.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kyber worker' and datname = current_database()");
 await new Promise((r) => setTimeout(r, 500));
 await admin.query("drop table if exists delta_soak");
 await admin.query("create table delta_soak (id int primary key, owner int not null, rank int, title text not null, big text, n int not null default 0)");
@@ -33,7 +37,8 @@ const shapes: { text: string; param: (o: number) => number; key?: (r: { id: numb
   { text: "select id, rank, n from delta_soak where owner = $1 and rank is not null order by rank desc nulls last, id", param: (o) => o, key: (r) => r.id },
   { text: "select id, rank, n from delta_soak where owner = $1 order by rank desc nulls last, id limit 3", param: (o) => o, key: (r) => r.id },
 ];
-const clients = [new Postgres(url, { max: 4 })];
+await replica?.replayed(admin);
+const clients = [new Postgres(url, { max: 4, ...(replica && { watchUrl: replica.url }) })];
 const lives = await Promise.all(Array.from({ length: owners }, (_, o) => shapes.map((s) => clients[0]!.watch<{ id: number }>(s.text, [s.param(o)], s.key ? { key: s.key } : {}))).flat());
 await Promise.all(lives.map((l) => l.sync({ timeout: 300_000 })));
 const start = await server();
@@ -113,6 +118,7 @@ await Promise.all(lives.map((l) => l.close()));
 await Promise.all(clients.map((c) => c.end()));
 await admin.query(`alter database ${db} reset kyber.delta_check_seconds`);
 await admin.query("drop table delta_soak");
+await replica?.worker.end();
 await admin.end();
 if (mismatches > 0 || repairs > 0 || end.delta_mismatches! > 0) process.exit(1);
 process.exit(0);
