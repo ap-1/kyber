@@ -750,11 +750,20 @@ describe("one rerun per shared query", { skip }, () => {
       const write = async (id: number) => ((await writers.query<{ x: string }>("update busy set n = n + 1 where id = $1 returning pg_current_xact_id()::text as x", [id])) as [{ x: string }])[0].x;
       for (const until = Date.now() + 2500; Date.now() < until; ) await live.awaitTxId(await write(1));
       assert.equal((await server()).pass_gap_ms, 0, "one writer that waits for each commit's result");
-      await Promise.all([2, 3, 4, 5].map(async (id) => {
-        for (const until = Date.now() + 2500; Date.now() < until; ) await write(id);
+      // Read while they write: the share is a mean over about a second, so a stall once they stop would let the gap go before a read after them.
+      let writing = true;
+      const writes = Promise.all([2, 3, 4, 5].map(async (id) => {
+        while (writing) await write(id);
       }));
+      let gap = 0;
+      try {
+        for (const until = Date.now() + 10_000; gap !== 5 && Date.now() < until; await sleep(100)) gap = (await server()).pass_gap_ms;
+      } finally {
+        writing = false;
+        await writes;
+      }
+      assert.equal(gap, 5, "four writers that do not wait");
       await live.sync();
-      assert.equal((await server()).pass_gap_ms, 5, "four writers that do not wait");
       assert.deepEqual(live.data, await sql.query(text));
       await live.close();
     } finally {
