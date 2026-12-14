@@ -500,6 +500,19 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			nlocks = KyberWatchCommitRecord((uint64) query_id, MyDatabaseId,
 											&watched_rels, &nwatched_rels);
 			recording = false;
+#ifdef KYBER_FAULTS
+			if (kyber_watch_faults)
+				nlocks = -1;
+#endif
+			/* Its WatchLocks would cover part of what it read, and nothing here hears the rest. */
+			if (nlocks < 0)
+			{
+				KyberWatchUnregister((uint64) query_id);
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("The commit ring's WatchLocks are full, so this live query cannot be watched"),
+						 errhint("Close live queries, or start the server with more room for them.")));
+			}
 			for (i = 0; i < nwatched_rels; i++)
 			{
 				Relation	rel = try_relation_open(watched_rels[i], AccessShareLock);

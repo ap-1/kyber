@@ -1794,10 +1794,10 @@ index 6cbaf23b85..65b4be4836 100644
  	lwlock.o \
 diff --git a/src/backend/storage/lmgr/kyber_watch.c b/src/backend/storage/lmgr/kyber_watch.c
 new file mode 100644
-index 0000000000..523508a085
+index 0000000000..828eb21a4c
 --- /dev/null
 +++ b/src/backend/storage/lmgr/kyber_watch.c
-@@ -0,0 +1,1330 @@
+@@ -0,0 +1,1355 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_watch.c
@@ -1841,6 +1841,7 @@ index 0000000000..523508a085
 +/* Escalation thresholds per query to keep memory strictly O(1)-bounded */
 +#define KYBER_WATCH_MAX_TIDS_PER_PAGE	16
 +#define KYBER_WATCH_MAX_PAGES_PER_REL	256
++#define KYBER_WATCH_MAX_TIDS_PER_REL	1024	/* rows on pages each holding no more than KYBER_WATCH_MAX_TIDS_PER_PAGE */
 +
 +typedef struct KyberWatchEntry
 +{
@@ -1914,6 +1915,7 @@ index 0000000000..523508a085
 +	Oid			relOid;
 +	bool		whole_rel;
 +	int			npages;
++	int			ntids;
 +} LocalRelCount;
 +
 +typedef struct LocalPageCount
@@ -2339,6 +2341,7 @@ index 0000000000..523508a085
 +	{
 +		rc->whole_rel = true;
 +		rc->npages = 0;
++		rc->ntids = 0;
 +	}
 +	else
 +		rc->whole_rel = true;
@@ -2370,6 +2373,7 @@ index 0000000000..523508a085
 +	{
 +		rc->whole_rel = false;
 +		rc->npages = 0;
++		rc->ntids = 0;
 +	}
 +	if (rc->whole_rel)
 +		return;
@@ -2423,6 +2427,7 @@ index 0000000000..523508a085
 +	{
 +		rc->whole_rel = false;
 +		rc->npages = 0;
++		rc->ntids = 0;
 +	}
 +	if (rc->whole_rel)
 +		return;
@@ -2446,6 +2451,14 @@ index 0000000000..523508a085
 +	hash_search(rec_targets, &tkey, HASH_ENTER, &found);
 +	if (!found)
 +	{
++		/* Rows spread over many pages, few on each, escalate as the pages would: the table is taken whole. */
++		if (++rc->ntids > KYBER_WATCH_MAX_TIDS_PER_REL)
++		{
++			rc->whole_rel = true;
++			if (KyberWatch != NULL)
++				pg_atomic_fetch_add_u64(&KyberWatch->total_escalations, 1);
++			return;
++		}
 +		pc->ntids++;
 +		if (pc->ntids > KYBER_WATCH_MAX_TIDS_PER_PAGE)
 +		{
@@ -2458,6 +2471,11 @@ index 0000000000..523508a085
 +	}
 +}
 +
++/*
++ * Installs what the recording took as the query's WatchLocks, in place of its last ones. Returns how many it installed,
++ * or -1 where the shared table had no room for all of them (a query slot, or an entry): the query then hears only part
++ * of what it read, and its caller must hear the rest some other way.
++ */
 +int
 +KyberWatchCommitRecord(uint64 query_id, Oid dbOid,
 +					   Oid **watched_rels_out, int *nwatched_rels_out)
@@ -2465,6 +2483,7 @@ index 0000000000..523508a085
 +	int32		qslot;
 +	int32		old_head = -1;
 +	int			inserted = 0;
++	bool		full = false;
 +	HASH_SEQ_STATUS status;
 +	LocalRelCount *rc;
 +	LocalTargetKey *tk;
@@ -2521,6 +2540,8 @@ index 0000000000..523508a085
 +										InvalidBlockNumber, InvalidOffsetNumber,
 +										query_id, ver) >= 0)
 +					inserted++;
++				else
++					full = true;
 +			}
 +		}
 +
@@ -2548,12 +2569,16 @@ index 0000000000..523508a085
 +									tk->blkno, tk->offnum,
 +									query_id, ver) >= 0)
 +				inserted++;
++			else
++				full = true;
 +		}
 +
 +		/* Now safely unlink the previous watch entries for this query */
 +		if (old_head >= 0)
 +			unlink_entry_list_locked(old_head);
 +	}
++	else
++		full = true;
 +
 +	LWLockRelease(&KyberWatch->query_lock);
 +
@@ -2566,7 +2591,7 @@ index 0000000000..523508a085
 +		*watched_rels_out = rels_arr;
 +	if (nwatched_rels_out)
 +		*nwatched_rels_out = nrels;
-+	return inserted;
++	return full ? -1 : inserted;
 +}
 +
 +void
