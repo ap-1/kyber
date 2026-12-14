@@ -537,7 +537,7 @@ describe("ORM live queries", { skip }, () => {
     }
   });
 
-  test("an ORM's ORDER BY and LIMIT, with the limit a parameter, stay on the delta path", async () => {
+  test("an ORM's ORDER BY and LIMIT, with the limit a parameter, stay on the delta path, and so does a select with no ORDER BY", async () => {
     await using sql = postgres(db);
     await using other = postgres(db);
     await seed(sql);
@@ -547,12 +547,19 @@ describe("ORM live queries", { skip }, () => {
     const ky = liveQueries(new Kysely<Tables>({ dialect: new PostgresJSDialect({ postgres: other }) }));
     const drizzled = orm.select({ id: posts.id, title: posts.title }).from(posts).where(eq(posts.authorId, 3)).orderBy(posts.id).limit(4);
     const kyselied = ky.selectFrom("orm_posts").select(["id", "title"]).where("author_id", "=", 3).orderBy("id").limit(4);
+    const unordered = orm.select({ id: posts.id, title: posts.title }).from(posts).where(eq(posts.authorId, 3));
+    const unorderedKysely = ky.selectFrom("orm_posts").select(["id", "title"]).where("author_id", "=", 3);
     assert.match(drizzled.toSQL().sql, /limit \$2/);
     assert.match(kyselied.compile().sql, /limit \$2/);
+    // A list with no ORDER BY is a multiset: compared as one.
+    const byId = (rows: readonly { id: number }[]) => [...rows].sort((x, y) => x.id - y.id);
     for (const [label, watch, now] of [
       ["Drizzle", () => sql.watch(drizzled, { ordered: true }), () => drizzled],
       ["Kysely", () => other.watch(kyselied, { ordered: true }), () => kyselied.execute()],
+      ["Drizzle, no ORDER BY", () => sql.watch(unordered), async () => byId(await unordered)],
+      ["Kysely, no ORDER BY", () => other.watch(unorderedKysely), async () => byId(await unorderedKysely.execute())],
     ] as const) {
+      const ordered = !label.includes("no ORDER BY");
       // The worker drops a statement no subscription holds on its next pass: this one is counted alone.
       for (let t = 0; t < 500 && (await server()).queries > 0; t++) await sleep(10);
       await using live = await watch();
@@ -562,7 +569,7 @@ describe("ORM live queries", { skip }, () => {
         await sql`update orm_posts set title = ${`changed ${i}`} where id = ${101 + 7 * (i % 4)}`;
         if (i % 10 === 0) await sql`insert into orm_posts values (${3000 + i}, 3, 'late', '2025-01-01')`;
         await live.sync();
-        assert.deepEqual(live.data, await now(), label);
+        assert.deepEqual(ordered ? live.data : byId(live.data), await now(), label);
       }
       const state = await server();
       assert.equal(state.delta_queries, 1, `${label}: on the path`);
