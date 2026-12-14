@@ -51,6 +51,9 @@ interface Pen {
   /** The stroke being drawn, and its number: unique across restarts, so a stroke is never mistaken for another. */
   stroke: Array<[number, number]> | null;
   no: number;
+  /** The stroke a flush last wrote to the visitor's row, and whether the stroke ends after the next flush writes it. */
+  written: number;
+  ending: boolean;
   dirty: boolean;
   heard: number;
 }
@@ -215,7 +218,7 @@ function clean(type: string, data: Record<string, unknown>): EventData | undefin
 
 function penOf(clientId: string): Pen {
   let pen = pens.get(clientId);
-  if (!pen) pens.set(clientId, (pen = { x: 0, y: 0, t: null, color: 'purple', width: 8, stroke: null, no: 0, dirty: true, heard: 0 }));
+  if (!pen) pens.set(clientId, (pen = { x: 0, y: 0, t: null, color: 'purple', width: 8, stroke: null, no: 0, written: 0, ending: false, dirty: true, heard: 0 }));
   pen.heard = Date.now();
   pen.dirty = true;
   return pen;
@@ -223,6 +226,7 @@ function penOf(clientId: string): Pen {
 
 /** Ends a visitor's stroke: it goes to `strokes` at the next flush, and their row drops it in the same statement. */
 function finish(clientId: string, pen: Pen) {
+  pen.ending = false;
   if (!pen.stroke) return;
   finished.push({ client: clientId, no: pen.no, color: pen.color, width: pen.width, points: pen.stroke });
   pen.stroke = null;
@@ -260,8 +264,11 @@ function take(clientId: string, ip: string, type: string, data: EventData): bool
   } else if (pen.stroke && (type === 'drag_moved' || type === 'drag_ended')) {
     const last = pen.stroke[pen.stroke.length - 1]!;
     if (at[0] !== last[0] || at[1] !== last[1]) pen.stroke.push(at);
-    if (type === 'drag_ended') finish(clientId, pen);
-    else if (pen.stroke.length >= MAX_POINTS) {
+    // A stroke no flush has written yet, a quick click's, stays in the row for one, so live queries see the pen go down.
+    if (type === 'drag_ended') {
+      if (pen.written === pen.no) finish(clientId, pen);
+      else pen.ending = true;
+    } else if (pen.stroke.length >= MAX_POINTS) {
       finish(clientId, pen);
       pen.stroke = [at];
       pen.no = nextNo();
@@ -278,6 +285,7 @@ async function flush() {
   flushing = true;
   const cursors = moved.map(([client, p]) => {
     p.dirty = false;
+    if (p.stroke) p.written = p.no;
     return { client, x: p.x, y: p.y, t: p.t, color: p.color, width: p.width, no: p.no, stroke: p.stroke };
   });
   const strokes = finished;
@@ -286,6 +294,11 @@ async function flush() {
   finished = [];
   logged = [];
   pendingSent = new Map();
+  // Strokes that ended before a flush wrote them end now: the next flush writes them to `strokes` and empties the row.
+  for (const [client, p] of moved) if (p.ending) {
+    finish(client, p);
+    p.dirty = true;
+  }
   try {
     const [row] = await sql<{ txid: string }[]>`
       with moved as (

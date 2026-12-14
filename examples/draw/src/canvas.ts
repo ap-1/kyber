@@ -9,7 +9,7 @@ import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, type ColorName, type D
 export * from './world.ts';
 
 const FADE_MS = 15_000;
-/** A press is a `clicked` until the pointer moves this many screen pixels. */
+/** A press sends no `drag_moved` until the pointer moves this many screen pixels, so a click stays a dot. */
 const DRAG_AFTER_PX = 4;
 const CURSOR_EVERY_MS = 50;
 const CURSOR_TTL_MS = 4500;
@@ -876,8 +876,6 @@ export class SharedCanvas {
     if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {
       p.dragging = true;
       p.lastPoint = stamp;
-      p.started = stamp;
-      this.#emit('drag_started', { ...p.down, color: this.color, width: this.width });
     } else if (p.dragging && stamp - p.lastPoint >= MOVE_EVERY_MS) {
       // On a fixed grid, so points are MOVE_EVERY_MS apart on average, as other pages time them.
       p.lastPoint = Math.max(p.lastPoint + MOVE_EVERY_MS, stamp - MOVE_EVERY_MS);
@@ -902,20 +900,20 @@ export class SharedCanvas {
     if (last && stroke.points.length > 1) last.t = this.#pen.stamp - this.#pen.started;
   }
 
+  /** A press starts a stroke at once, so every page and live query sees the pen go down. */
   #begin(by: 'pointer' | 'key') {
     const p = this.#pen;
-    Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen } });
+    Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen }, started: p.stamp });
+    this.#emit('drag_started', { ...p.down, color: this.color, width: this.width });
   }
 
-  /** A press that moved DRAG_AFTER_PX was a drag; one that didn't, a click, drawn as a dot. */
+  /** A press that moved DRAG_AFTER_PX ends where the pointer is; one that didn't, where it went down, as a dot. */
   #end() {
     const p = this.#pen;
     if (!p.drawing) return;
-    if (p.dragging) {
-      const own = this.#scene.pens.get(this.#clientId)?.stroke;
-      this.#emit('drag_ended', { ...p.world });
-      this.#retime(own);
-    } else this.#emit('clicked', { ...p.down, color: this.color, width: this.width });
+    const own = this.#scene.pens.get(this.#clientId)?.stroke;
+    this.#emit('drag_ended', p.dragging ? { ...p.world } : { ...p.down });
+    if (p.dragging) this.#retime(own);
     Object.assign(p, { drawing: null, dragging: false });
   }
 }
