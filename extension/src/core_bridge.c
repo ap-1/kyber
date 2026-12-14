@@ -529,7 +529,7 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			next = U64FromFullTransactionId(ReadNextFullTransactionId());
 			settle_xmax = kyber_full_xid_near(snap->xmax, next);
 			if (nxip > 0 || next > settle_xmax)
-				settle = kyber_settle_unshown(xip, nxip, settle_xmax, next, settle_committed, &rerun, &rerun);
+				settle = kyber_settle_unshown(xip, nxip, settle_xmax, next, 0, settle_committed, &rerun, &rerun);
 			if (settle)
 			{
 				MemoryContext prev = MemoryContextSwitchTo(outer_cxt);

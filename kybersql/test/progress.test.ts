@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -99,6 +99,11 @@ faultsTest("a commit a batch's snapshot shows before decoding reaches it is name
         const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
         return Number(/^kyber\.snapshot_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
       };
+      /** Until the worker is past its stop before a batch's snapshot: the snapshot is taken. */
+      const resumed = async () => {
+        const doing = async () => (await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`))[0]?.query ?? "";
+        for (let i = 0; i < 1000 && /^kyber\.snapshot_pause /.test(await doing()); i++) await sleep(10);
+      };
       /** Until the worker stops before a batch's snapshot, a stop after `after`. */
       const paused = async (after = 0) => {
         let n = 0;
@@ -143,9 +148,12 @@ faultsTest("a commit a batch's snapshot shows before decoding reaches it is name
         }
       };
       for (let i = 0; i < 50 && !bodies.some((b) => Array.isArray(b.body.rows)); i++) await drain(200);
+      const ring = await onRing(db);
       await db.query("alter table named alter column v set default 80");
       let at = await paused();
       for (let i = 0; i < 4; i++) {
+        // On the commit ring a batch reads a catalog change made while it stops before its snapshot, and runs: no pass follows one. Each lands after the snapshot there, and its frame starts the next.
+        if (ring) await resumed();
         await db.query(`alter table named alter column v set default ${70 - i}`);
         at = await paused(at);
       }
@@ -156,12 +164,121 @@ faultsTest("a commit a batch's snapshot shows before decoding reaches it is name
       const naming = bodies.filter((b) => (b.body.txids as string[] | undefined)?.includes(fourth));
       assert.ok(showed >= 0, `no body showed ${fourth}: ${JSON.stringify(bodies)}`);
       assert.equal(naming.length, 1, `${fourth} was named by ${naming.length} bodies: ${JSON.stringify(bodies)}`);
-      assert.deepEqual(naming[0]!.body.edits, [], "named by a change of its own");
-      assert.ok(bodies.indexOf(naming[0]!) > showed, "after the body that showed it");
-      assert.equal(naming[0]!.body.digest, bodies[showed]!.body.digest, "with the digest of the result it leaves as it was");
+      if (ring) {
+        // The commit ring reads commits with no catalog of its own, so a catalog change never stops a batch catching up: the body that shows it names it.
+        assert.equal(bodies.indexOf(naming[0]!), showed, "named by the body that showed it");
+      } else {
+        assert.deepEqual(naming[0]!.body.edits, [], "named by a change of its own");
+        assert.ok(bodies.indexOf(naming[0]!) > showed, "after the body that showed it");
+        assert.equal(naming[0]!.body.digest, bodies[showed]!.body.digest, "with the digest of the result it leaves as it was");
+      }
       await db.query("select kyber.unsubscribe($1)", [sub.id]);
       await live.close();
       await reader.done;
+    } finally {
+      await db.end();
+    }
+    await dropWithWorker(admin, name);
+  } finally {
+    await admin.end();
+  }
+});
+
+test("a commit a batch's snapshot does not show, which writes what a run in that batch reads for the first time, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, async (t) => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_caught";
+  try {
+    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.catch_up_pause', true) as setting")) as [{ setting: string | null }];
+    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // Each batch that catches up stops first, after its snapshot: a commit made then is one the snapshot does not show, and the catch-up reads it before the batch's runs.
+    await admin.query(`alter database ${name} set kyber.catch_up_pause = 1500`);
+    // A change on probation is run, and this needs one probed.
+    await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
+    try {
+      await db.query("create extension kyber");
+      // No autovacuum: its message makes a classification stale, which costs a run.
+      await db.query("create table caught (id int primary key, v int not null) with (autovacuum_enabled = false)");
+      await db.query("insert into caught select g, 0 from generate_series(1, 2000) g");
+      await db.query("create table marker (m int not null)");
+      await db.query("insert into marker values (3000)");
+      await db.query("create table other (id int primary key)");
+      await db.query("analyze caught");
+      // On the commit ring, a batch catches up only when it probes: this query's changes are probed.
+      const probed = await db.watch<{ id: number; v: number }>("select id, v from caught where id < 3 order by id", []);
+      // This one runs at every change (`offset 0` keeps it off the delta path). Its first run reads no row of the table, and locks none.
+      const text = "select id, v from caught where id >= (select m from marker) order by id offset 0";
+      const live = await db.watch<{ id: number; v: number }>(text, []);
+      await probed.sync({ timeout: 30_000 });
+      await live.sync({ timeout: 30_000 });
+      assert.equal(live.data.length, 0);
+      /** The worker's stops before a batch catches up, counted from its start, or 0. */
+      const stop = async () => {
+        const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
+        return Number(/^kyber\.catch_up_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+      };
+      const paused = async (after = 0) => {
+        let n = 0;
+        for (let i = 0; i < 2000 && (n = await stop()) <= after; i++) await sleep(10);
+        assert.ok(n > after, "the worker never stopped before a batch's catch-up");
+        return n;
+      };
+      const probes = async () => (JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { probes: number }).probes;
+      let v = 0;
+      for (let was = await probes(); v < 20 && (await probes()) === was; ) {
+        await db.query("update caught set v = $1 where id = 1", [++v]);
+        await probed.sync({ timeout: 30_000 });
+      }
+      assert.ok(v < 20, "the query's changes were never probed");
+      // One commit reaches both queries, so one batch takes both: the marker moves, which the running query's last run read, so it runs again, reading every row; and the other query's change is probed, so the batch catches up.
+      const before = await stop();
+      await db.transaction(async (tx) => {
+        await tx.query("update marker set m = 1");
+        await tx.query("update caught set v = $1 where id = 1", [++v]);
+      });
+      await paused(before);
+      // That batch has its snapshot, which shows the marker's move and not this commit, which writes a row the query's last run took no lock for. The batch reads it before the query's run in it ends.
+      await db.query("update caught set v = 99 where id = 5");
+      await live.sync({ timeout: 30_000 });
+      await probed.sync({ timeout: 30_000 });
+      assert.deepEqual(live.data, await db.query(text), "the commit after the run's snapshot reached the query");
+      assert.deepEqual(live.data.find((r) => r.id === 5), { id: 5, v: 99 });
+      assert.deepEqual(probed.data, [{ id: 1, v }, { id: 2, v: 0 }]);
+
+      // Again, and this time the commit after the snapshot writes a table the query does not read, which another query does, so the ring holds its rows: it costs the query no run.
+      await db.query("insert into other select g from generate_series(1, 2000) g");
+      await db.query("analyze other");
+      const others = await db.watch<{ id: number }>("select id from other where id > 3000 order by id", []);
+      await others.sync({ timeout: 30_000 });
+      // Until its changes are probed, so that the one below is no run.
+      let o = 3000;
+      for (let was = await probes(); o < 3020 && (await probes()) === was; ) {
+        await db.query("insert into other values ($1)", [++o]);
+        await others.sync({ timeout: 30_000 });
+      }
+      assert.ok(o < 3020, "the other query's changes were never probed");
+      const reruns = async () => (JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { reruns: number }).reruns;
+      await live.sync({ timeout: 30_000 });
+      const ran = await reruns();
+      const before2 = await stop();
+      await db.transaction(async (tx) => {
+        await tx.query("update marker set m = 2");
+        await tx.query("update caught set v = $1 where id = 1", [++v]);
+      });
+      await paused(before2);
+      await db.query("insert into other values ($1)", [++o]);
+      await live.sync({ timeout: 30_000 });
+      await others.sync({ timeout: 30_000 });
+      await probed.sync({ timeout: 30_000 });
+      await sleep(500);
+      assert.deepEqual(live.data, await db.query(text));
+      assert.equal(others.data.length, o - 3000);
+      assert.equal((await reruns()) - ran, 1, "the marker's move ran the query once, and the other table's commit not at all");
+      await others.close();
+      await live.close();
+      await probed.close();
     } finally {
       await db.end();
     }

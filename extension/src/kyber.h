@@ -105,11 +105,13 @@ extern bool kyber_parallel_always;
 extern int kyber_decode_pause;
 /* How long a primary's worker stops before each batch transaction's snapshot, from kyber.snapshot_pause, so that a test can commit after decoding and before the snapshot. */
 extern int kyber_snapshot_pause;
+/* How long a primary's worker stops after a batch's snapshot and before it catches up with it, from kyber.catch_up_pause, so that a test can commit something the snapshot does not show and the batch reads. */
+extern int kyber_catch_up_pause;
 /* Whether a standby's worker decodes to catch up with a probe's snapshot, for kyber.decode_pause. */
 extern bool kyber_catching_up;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
 extern int kyber_probe_faults;
-/* How many secondary probes raise an error while the nested capture frame is pushed, from kyber.sec_probe_faults. */
+/* How many secondary probes raise an error while the nested capture frame is pushed (on the commit ring, the primary probe's capture paused), from kyber.sec_probe_faults. */
 extern int kyber_sec_probe_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
 extern int kyber_check_pause;
@@ -384,7 +386,7 @@ kyber_setting_skipped(const char *name)
 /*
  * After a run on the commit ring, once its watch locks are in place: the transactions its snapshot did not show (xip, and those from xmax up to `after`, the next full xid once the locks were) may have written before the locks were, so their commits would reach no lock. Each that has committed since goes to `committed`. Returns whether one is still in progress, whose commit must reach the query as a settle frame: KyberRingNoteSettleXid has been told of `after` before anything was looked at. Past 1024 started meanwhile, *rerun says to run again rather than look at each. xmax and after are full xids.
  */
-extern bool kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun);
+extern bool kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, uint64 complete_from, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun);
 
 /* A 32-bit xid as a full one, by the full xid near it. */
 static inline uint64

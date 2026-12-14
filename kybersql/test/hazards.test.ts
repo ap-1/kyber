@@ -74,8 +74,7 @@ describe("the delta path's hazards", { skip }, () => {
   test("a run whose WatchLocks find no room hears every change to the tables it read, on the path and off it (KYBER_FAULTS)", async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.watch_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which takes the WatchLocks' room away");
-    if (!(await onRing(sql))) return t.skip("logical decoding takes no WatchLocks");
-    // The worker reads the setting when it starts.
+    // The worker reads the setting when it starts. Logical decoding takes no WatchLocks: there the same writes reach the queries through their read sets.
     const restart = () => admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     await admin.query(`alter database ${name} set kyber.watch_faults = on`);
     await restart();
@@ -91,9 +90,10 @@ describe("the delta path's hazards", { skip }, () => {
   });
 
   // A run's WatchLocks on rows spread over many pages, a few on each, take its table whole past a number of rows: the table's every change then reaches the query, through its filter.
-  test("a run that reads more rows of a table than its WatchLocks keep, a few on each page, watches the table whole", async (t) => {
-    if (!(await onRing(sql))) return t.skip("logical decoding takes no WatchLocks");
-    const escalations = async () => JSON.parse(((await sql.query<{ c: string }>("select kyber.core_info() as c")) as [{ c: string }])[0].c).watch_total_escalations as number;
+  test("a run that reads more rows of a table than its WatchLocks keep, a few on each page, watches the table whole", async () => {
+    // Logical decoding takes no WatchLocks: there the same writes reach the query through its read set.
+    const ring = await onRing(sql);
+    const escalations = async () => (ring ? (JSON.parse(((await sql.query<{ c: string }>("select kyber.core_info() as c")) as [{ c: string }])[0].c).watch_total_escalations as number) : 0);
     const before = await escalations();
     // Five rows a page on 250 pages: too few on any page to take the page, and too few pages to take the table by its pages.
     await scenario(
@@ -103,7 +103,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
       { role: "kyber_hazard_user", settings: { enable_seqscan: "off", enable_bitmapscan: "off" } },
     );
-    assert.ok((await escalations()) > before, "its WatchLocks took the table whole");
+    if (ring) assert.ok((await escalations()) > before, "its WatchLocks took the table whole");
   });
 
   test("a new join partner is read, then changes", () =>
@@ -255,6 +255,45 @@ describe("the delta path's hazards", { skip }, () => {
     } finally {
       commit();
       await open.catch(() => {});
+      await live.close();
+    }
+  });
+
+  test("a row written during a run that more than a thousand other transactions outlast", { timeout: 60_000 }, async () => {
+    await sql.query("create table lw1 (id int primary key, v int not null)");
+    await sql.query("insert into lw1 values (1, 0)");
+    await sql.query("create table lw_nap (s float8 not null)");
+    await sql.query("insert into lw_nap values (0)");
+    // An assignment's expression is no plan the query's are, so the sleep is no part of what the statement reads.
+    await sql.query("create function lw_nap() returns int language plpgsql as $$ declare s float8; slept text; begin select n.s into s from lw_nap n; slept := pg_sleep(s)::text; return 0; end $$");
+    const text = "select id, v, lw_nap() as n from lw1 order by id";
+    const live = await sql.watch(text, []);
+    const burn = new Postgres(db, { max: 1, connection: { synchronous_commit: "off" } });
+    try {
+      // The next run naps for two seconds, which the commit that asks for it sets off.
+      await sql.query("update lw_nap set s = 2");
+      const running = `select 1 from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker' and state = 'active' and query like '%lw_nap()%'`;
+      for (const until = Date.now() + 10_000; (await sql.query(running)).length === 0 && Date.now() < until; ) await sleep(10);
+      assert.equal((await sql.query(running)).length, 1, "the run is under way");
+      // Transactions that end while it runs, more than the worker looks up one by one, and a row its snapshot does not show and its WatchLocks come too late for.
+      const [{ x: from }] = (await burn.query<{ x: string }>("select pg_current_xact_id()::text as x")) as [{ x: string }];
+      await burn.query("do $$ begin for i in 1..2000 loop perform pg_current_xact_id(); commit; end loop; end $$");
+      await sql.transaction(async (tx) => {
+        await tx.query("insert into lw1 values (2, 9)");
+        await tx.query("update lw_nap set s = 0");
+      });
+      const [{ x: to }] = (await burn.query<{ x: string }>("select pg_current_xact_id()::text as x")) as [{ x: string }];
+      assert.ok(Number(to) - Number(from) > 1024, `${Number(to) - Number(from)} transactions`);
+      assert.equal((await sql.query(running)).length, 1, "the run is still under way");
+      await live.sync({ timeout: 20_000 });
+      assert.deepEqual(live.data, await sql.query(text));
+      assert.deepEqual(live.data, [{ id: 1, v: 0, n: 0 }, { id: 2, v: 9, n: 0 }]);
+      await sql.query("update lw1 set v = 1 where id = 1");
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "and what follows");
+      assert.equal(live.repairCount, 0);
+    } finally {
+      await burn.end();
       await live.close();
     }
   });
