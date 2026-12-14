@@ -235,6 +235,52 @@ describe("delivery in shared memory", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
+  test("first results the area cannot hold at once come in the order they were asked for, whatever each costs to run", { timeout: 180_000 }, async () => {
+    await admin.query("alter system set kyber.delivery_memory = '8MB'");
+    await admin.query("select pg_reload_conf()");
+    // The worker takes the setting at its next pass.
+    await sql.query("update things set body = body where id = 200");
+    await sleep(500);
+    await sql.query("create table firsts (id int primary key, body text not null)");
+    await sql.query("insert into firsts select g, repeat('f', 100000) from generate_series(1, 15) g");
+    const lives: { id: string; channel: string; epoch: number; after: string }[] = [];
+    try {
+      // Thirty results of 1.5 MB, each on a channel of its own, all asked for before any is read: five fill the area. The sixth to the twentieth take longer to run than the
+      // worker counts as cheap, so its batches list them after the rest, which a room freed by a read used to go to.
+      for (let i = 0; i < 30; i++) {
+        const channel = String(7700003000 + i);
+        const cost = i >= 5 && i < 20 ? ", (select count(*) from generate_series(1, 400000)) as cost" : "";
+        lives.push({ channel, ...(await subscribe(channel, `select id, body, ${i} as who${cost} from firsts order by id`)), after: "0" });
+      }
+      await sleep(1000);
+      const before = await server();
+      // Each read in that order, one channel at a time: a later one given the room an earlier one waits for waits in turn for a read that comes after its own.
+      for (const [who, l] of lives.entries()) {
+        let body: string | undefined;
+        for (const until = Date.now() + 20_000; body === undefined && Date.now() < until; ) {
+          for (const r of await next(l.channel, l.after, 200, l.epoch)) {
+            l.after = r.seq;
+            if (r.sub === l.id) body = r.body;
+          }
+        }
+        assert.ok(body?.includes('"rows"'), `who ${who}'s first result, with ${(await server()).undelivered_bytes} bytes undelivered: ${body?.slice(0, 100)}`);
+        await sql.query("select kyber.unsubscribe($1)", [l.id]);
+        await next(l.channel, l.after, 0, l.epoch);
+      }
+      assert.equal((await server()).evictions, before.evictions);
+    } finally {
+      for (const l of lives) {
+        await sql.query("select kyber.unsubscribe($1)", [l.id]);
+        for (let rows = await next(l.channel, l.after, 1, l.epoch); rows.length > 0; rows = await next(l.channel, l.after, 1, l.epoch)) l.after = rows.at(-1)!.seq;
+      }
+      await sql.query("drop table firsts");
+      await admin.query("alter system reset kyber.delivery_memory");
+      await admin.query("select pg_reload_conf()");
+      await sql.query("update things set body = body where id = 200");
+      await sleep(500);
+    }
+  });
+
   test("a first result going to many new subscribers of one query is stored once", { timeout: 120_000 }, async () => {
     // Five times shared memory's size, were each given its own copy.
     const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + i));

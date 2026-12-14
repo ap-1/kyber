@@ -1022,13 +1022,36 @@ kyber_channel_lease(int64 channel, Oid owner)
 	return lease;
 }
 
+/* Whether a channel's own share has room for a first result `need` bytes long: if so, a first result held for it waits for the server's. */
+bool
+kyber_channel_holds(int64 channel, Oid owner, uint64 lease, Size need)
+{
+	ChannelKey	key;
+	KyberChannel *c;
+	bool		holds = false;
+
+	make_key(&key, channel, owner);
+	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	c = lookup(&key);
+	if (c)
+	{
+		LWLockAcquire(&c->lock, LW_SHARED);
+		holds = c->lease == lease && (c->bytes == 0 || c->bytes + need < channel_budget());
+		LWLockRelease(&c->lock);
+	}
+	LWLockRelease(&table->channels_lock);
+	return holds;
+}
+
 /*
  * Whether a first result `need` bytes long (0 when it is not known yet) may be made for this
  * channel now. Told no, the worker holds it. Its channel's own room comes back as its client reads,
  * which wakes the worker. The server's, it may take from a tenant holding more than its own would.
+ * `reserve` is the server's room kept for a first result its tenant asked for earlier: this one
+ * fits only beside it.
  */
 KyberRoom
-kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need)
+kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need, Size reserve)
 {
 	ChannelKey	key;
 	KyberChannel *c;
@@ -1053,14 +1076,14 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need)
 		LWLockRelease(&c->lock);
 	}
 	LWLockRelease(&table->channels_lock);
-	while (room == KYBER_ROOM && pg_atomic_read_u64(&delivery->bytes) + need > area_limit())
+	while (room == KYBER_ROOM && pg_atomic_read_u64(&delivery->bytes) + need + reserve > area_limit())
 	{
 		ChannelKey	victim_key;
 		KyberChannel *victim;
 		bool		mine = false;
 
 		LWLockAcquire(&table->channels_lock, LW_SHARED);
-		victim = choose_channel(&key, true, need, &victim_key, &mine);
+		victim = choose_channel(&key, true, need + reserve, &victim_key, &mine);
 		LWLockRelease(&table->channels_lock);
 		if (victim == NULL || mine)
 			room = KYBER_ROOM_NONE;

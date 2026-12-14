@@ -11091,6 +11091,86 @@ static int64 full_channel = 0;
 static Oid	full_owner = InvalidOid;
 
 /*
+ * The first result each role has waited longest for the area's room, as this batch began. The room
+ * the area frees goes to it before any first result its role asked for later, whichever the batch
+ * lists first, so that first results that do not fit at once come in the order they were asked
+ * for. Else a cheap query asked for later took the room, and a client that reads its channels one
+ * at a time, in the order it subscribed, waited for a first result held until it read the later
+ * one. A first result its own channel has no room for is no role's to wait for: its client makes
+ * the room by reading. In the batch's memory.
+ */
+typedef struct RoomOwed
+{
+	Oid			owner;
+	int64		sub;			/* its subscription */
+	int64		query;			/* its query's id */
+	Size		need;			/* its size, as its last run found it; 0 before one */
+} RoomOwed;
+
+static List *room_owed = NIL;
+
+/* Each role's oldest subscription whose first result waits for the area's room (room_owed), from the queries held for room. */
+static void
+owe_room(MemoryContext batch)
+{
+	MemoryContext old = MemoryContextSwitchTo(batch);
+	dlist_iter	iter;
+
+	room_owed = NIL;
+	dlist_foreach(iter, &dirty_queue)
+	{
+		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+		ListCell   *lc;
+
+		if (!q->held || q->dead)
+			continue;
+		foreach(lc, q->members)
+		{
+			Sub		   *s = lfirst(lc);
+			RoomOwed   *o = NULL;
+			ListCell   *oc;
+
+			foreach(oc, room_owed)
+			{
+				if (((RoomOwed *) lfirst(oc))->owner == s->owner)
+				{
+					o = lfirst(oc);
+					break;
+				}
+			}
+			if (!s->fresh || (o != NULL && o->sub < s->id) || !kyber_channel_holds(s->channel, s->owner, s->lease, q->need))
+				continue;
+			if (o == NULL)
+			{
+				o = palloc(sizeof(RoomOwed));
+				o->owner = s->owner;
+				room_owed = lappend(room_owed, o);
+			}
+			o->sub = s->id;
+			o->query = q->id;
+			o->need = q->need;
+		}
+	}
+	MemoryContextSwitchTo(old);
+}
+
+/* The first result s's role is owed room for, where that is another query's, asked for before s; NULL for none. */
+static RoomOwed *
+room_owed_before(LiveQuery *q, Sub *s)
+{
+	ListCell   *lc;
+
+	foreach(lc, room_owed)
+	{
+		RoomOwed   *o = lfirst(lc);
+
+		if (o->owner == s->owner)
+			return o->sub < s->id && o->query != q->id ? o : NULL;
+	}
+	return NULL;
+}
+
+/*
  * Whether q goes in this batch so that a commit's results reach each client together: a commit the
  * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
  * channels, which shows it beside q's held result, which does not. Cheap queries only: an
@@ -11233,6 +11313,7 @@ can_run(LiveQuery *q)
 	foreach(lc, q->members)
 	{
 		Sub		   *s = lfirst(lc);
+		RoomOwed   *owed;
 
 		if (!s->fresh)
 		{
@@ -11242,13 +11323,21 @@ can_run(LiveQuery *q)
 		}
 		if (s->channel == full_channel && s->owner == full_owner)
 			continue;
-		switch (kyber_channel_room(s->channel, s->owner, s->lease, q->need))
+		/* Beside an older one the area owes room to, it fits only where both do: of a size not known yet, either could take what the other needs. */
+		owed = room_owed_before(q, s);
+		if (owed != NULL && (owed->need == 0 || q->need == 0))
+			continue;
+		switch (kyber_channel_room(s->channel, s->owner, s->lease, q->need, owed ? owed->need : 0))
 		{
 			case KYBER_ROOM:
 				return true;
 			case KYBER_ROOM_NONE:
-				full_channel = s->channel;
-				full_owner = s->owner;
+				/* Full beside what an older one is owed, the channel may still have room for that one. */
+				if (owed == NULL)
+				{
+					full_channel = s->channel;
+					full_owner = s->owner;
+				}
 				break;
 			default:
 				break;
@@ -17051,6 +17140,7 @@ run_batch(void)
 	snap = batch_snapshot;
 	full_channel = 0;
 	full_owner = InvalidOid;
+	owe_room(batch);
 	batch_number++;
 	foreach(lc, dirty)
 		((LiveQuery *) lfirst(lc))->listed = batch_number;
@@ -17245,6 +17335,7 @@ run_batch(void)
 			pgstat_report_activity(STATE_IDLE, NULL);
 			MemoryContextSwitchTo(outer);
 			MemoryContextDelete(batch);
+			room_owed = NIL;
 			list_free(dirty);
 			return true;
 		}
@@ -17638,6 +17729,7 @@ again:
 	pgstat_report_activity(STATE_IDLE, NULL);
 	MemoryContextSwitchTo(outer);
 	MemoryContextDelete(batch);
+	room_owed = NIL;
 	/* A warning alone also closes a publication. */
 	wake_clients();
 
