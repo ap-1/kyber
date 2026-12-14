@@ -189,6 +189,7 @@ extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
+extern int kyber_decoder_novel(struct LogicalDecodingContext *ctx, int64 id, StringInfo readset);
 extern bool kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
@@ -533,6 +534,7 @@ extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struc
 extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
 extern void kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr);
 extern bool kyber_delta_eval_corr_missed(DeltaEval *ev);
+extern bool kyber_delta_eval_image_moved(DeltaEval *ev);
 extern bool kyber_delta_sec_mappable(DeltaPlan *plan, int sec_idx);
 extern struct PlannedStmt *kyber_corr_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
 extern bool kyber_corr_seed_row(DeltaPlan *plan, int sec_idx, KyberMembers *map, struct TupleTableSlot *slot);
@@ -604,6 +606,7 @@ typedef struct KyberProbed
 {
 	char	   *key;
 	Datum		values[INDEX_MAX_KEYS];
+	uint32		nulls;			/* which of a joined table's values (kyber_sec_probe_keys) are null, a bit each */
 	int			nrows;
 	char	  **rows;
 	KyberRowHash *keyed;

@@ -1742,6 +1742,169 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 	return e->sub->delta;
 }
 
+/*
+ * What a probe's read set says that its query's does not already: `readset` cut down to that, under its snapshot, and how many bytes of it are left past the snapshot. A group's probe reads its joined tables' rows by their indexes, a key for each row, where the run that read every row of those tables holds each key already: a table whose every change reaches the read set (coarse, or one that logs old rows whole under a range with no term) is left out whole, a keyed table under a range with no term keeps no range, every new row being in that one, and no key the read set holds is said again. A text this cannot read is left as it is, for the parse to refuse.
+ */
+int
+kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	const char *p = readset->data;
+	const char *end = readset->data + readset->len;
+	Snap		snap = {0};
+	StringInfoData out;
+	MemoryContext old;
+	char		line[1024];
+	const char *head = NULL;	/* the table's own line, written before the first thing kept under it */
+	int			headlen = 0;
+	bool		whole = false;	/* the read set takes every change to this table */
+	bool		open = false;	/* and every new row of it */
+	bool		range = false;	/* the range being read is kept */
+	List	   *holders = NIL;	/* the read set's entries for this table that hold keys of its shape */
+	int			body;
+	bool		bad = false;
+
+	if (e == NULL || e->sub->all || !read_snapshot(&p, end, &snap))
+		return readset->len;
+	list_free(snap.xip);
+	body = (int) (p - readset->data);
+	initStringInfo(&out);
+	appendBinaryStringInfo(&out, readset->data, body);
+	MemoryContextReset(st->parse_cxt);
+	old = MemoryContextSwitchTo(st->parse_cxt);
+	while (p < end && !bad)
+	{
+		const char *start = p;
+		bool		keep = true;
+
+		next_line(&p, end, line, sizeof(line));
+		if (line[0] == '\0')
+			continue;
+		switch (line[0])
+		{
+			case 'R':
+				{
+					unsigned int relid;
+					char		mode;
+					int			off = 0;
+					int			nkeyatts = 0;
+					AttrNumber	keyatts[INDEX_MAX_KEYS];
+					Oid			keytypes[INDEX_MAX_KEYS];
+					ListCell   *lc;
+
+					if (sscanf(line, "R %u %c%n", &relid, &mode, &off) < 2)
+					{
+						bad = true;
+						break;
+					}
+					if (mode == 'K')
+					{
+						char	   *s = line + off;
+
+						while (*s == ' ')
+							s++;
+						while (*s && nkeyatts < INDEX_MAX_KEYS && !bad)
+						{
+							keyatts[nkeyatts] = (AttrNumber) strtol(s, &s, 10);
+							if (*s != ':')
+								bad = true;
+							else
+								keytypes[nkeyatts++] = (Oid) strtoul(s + 1, &s, 10);
+							if (*s == ',')
+								s++;
+						}
+					}
+					whole = open = range = false;
+					holders = NIL;
+					foreach(lc, e->sub->rels)
+					{
+						DRel	   *held = lfirst(lc);
+						bool		all = false;
+						ListCell   *rc;
+
+						if (held->relid != relid)
+							continue;
+						foreach(rc, held->ranges)
+							all |= ((DRange *) lfirst(rc))->nterms == 0;
+						whole |= held->coarse || (all && held->mode == 'F');
+						open |= all && held->mode == 'K' && mode == 'K';
+						if (held->mode == 'K' && mode == 'K' && held->keyed && !held->coarse && held->nkeyatts == nkeyatts &&
+							memcmp(held->keyatts, keyatts, sizeof(AttrNumber) * nkeyatts) == 0 && memcmp(held->keytypes, keytypes, sizeof(Oid) * nkeyatts) == 0)
+							holders = lappend(holders, held);
+					}
+					head = start;
+					headlen = (int) (p - start);
+					/* A table read whole says so in its own line, with nothing under it. */
+					keep = mode == 'C' && !whole;
+					if (keep)
+						head = NULL;
+					break;
+				}
+			case 'G':
+				range = !whole && !open;
+				keep = range;
+				break;
+			case 'T':
+				{
+					int			att;
+					unsigned int coltype,
+								fn,
+								coll,
+								type;
+					char		kind;
+					size_t		len;
+
+					if (sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &kind, &len) < 7 || read_value(&p, end, len) == NULL)
+						bad = true;
+					keep = range;
+					break;
+				}
+			case 'I':
+				{
+					size_t		len;
+					char	   *key;
+					PackedKey	k;
+					ListCell   *lc;
+
+					if (sscanf(line, "I %zu", &len) < 1 || (key = read_value(&p, end, len)) == NULL)
+					{
+						bad = true;
+						break;
+					}
+					keep = !whole;
+					if (keep && pack_key(key, len, &k))
+						foreach(lc, holders)
+							if (keyset_has(&((DRel *) lfirst(lc))->keys, &k))
+								keep = false;
+					break;
+				}
+			default:
+				break;
+		}
+		if (bad || !keep)
+			continue;
+		if (head != NULL && line[0] != 'R')
+		{
+			appendBinaryStringInfo(&out, head, headlen);
+			head = NULL;
+		}
+		appendBinaryStringInfo(&out, start, (int) (p - start));
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextReset(st->parse_cxt);
+	if (bad)
+	{
+		pfree(out.data);
+		return readset->len;
+	}
+	body = out.len - body;
+	resetStringInfo(readset);
+	appendBinaryStringInfo(readset, out.data, out.len);
+	pfree(out.data);
+	return body;
+}
+
 /* Marks a secondary joined table's relations on a delta-path read set so its changes are probed too. */
 bool
 kyber_decoder_delta_sec(LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)

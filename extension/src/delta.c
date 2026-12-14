@@ -44,6 +44,8 @@
 #include "optimizer/optimizer.h"
 #include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"
+#include "parser/parse_oper.h"
+#include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
 #include "storage/lmgr.h"
@@ -106,6 +108,10 @@ typedef struct DeltaSecondary
 	 */
 	bool		null_reaches_all;
 	bool		corrnulls[INDEX_MAX_KEYS];
+	/*
+	 * A table joined in the FROM of an aggregate statement (classify_images): a sublink's table in everything but how its rows reach the result. corratts are the columns of it the statement's joins and WHERE read, and a change reaches the groups of the join rows its row was in and is in: what the statement returns, its aggregation gone and this table one row of those values (kyber_sec_probe_stmt), as the grouping columns. A null among the values is the row's own, and is handed over as one.
+	 */
+	bool		image;
 	/*
 	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
 	 */
@@ -260,6 +266,7 @@ struct DeltaEval
 	bool		missed;			/* a change's old group was not known, and members would have said */
 	KyberMembers **corr;		/* the query's whose turn it is, per secondary: a sublink table's rows' values on its equalities, where the log does not say an old row's; NULL for none held */
 	bool		corr_missed;	/* a change's old values were not known, and a map would have said */
+	bool		image_moved;	/* a change to a joined table of an aggregate statement took its row out of join rows it was in: a deletion, or an update of a column the joins and WHERE read */
 	List	   *keyed;			/* the changes `keys` was made for */
 	KyberChangeKeys keys;
 	ExprContext *econtext;
@@ -1482,6 +1489,262 @@ classify_sublinks(DeltaPlan *p, Query *q)
 	}
 	list_free(links);
 	list_free(positive);
+}
+
+/* A query that reads one table of a statement's FROM alone, as the statement reads it: its entry, with the policies and the permission it is read under, the table's range table index 1. Its targets are the caller's to give. */
+static Query *
+table_alone(Query *q, int rt)
+{
+	RangeTblEntry *rte = rt_fetch(rt, q->rtable);
+	Query	   *alone = makeNode(Query);
+	RangeTblEntry *own = copyObject(rte);
+	RangeTblRef *rtr = makeNode(RangeTblRef);
+
+	ChangeVarNodes((Node *) own->securityQuals, rt, 1, 0);
+#if PG_VERSION_NUM >= 160000
+	if (own->perminfoindex != 0)
+	{
+		alone->rteperminfos = list_make1(copyObject(getRTEPermissionInfo(q->rteperminfos, rte)));
+		own->perminfoindex = 1;
+	}
+#endif
+	rtr->rtindex = 1;
+	alone->commandType = CMD_SELECT;
+	alone->querySource = q->querySource;
+	alone->canSetTag = true;
+	alone->rtable = list_make1(own);
+	alone->jointree = makeFromExpr(list_make1(rtr), NULL);
+	alone->hasSubLinks = own->securityQuals != NIL && q->hasSubLinks;
+	alone->hasRowSecurity = q->hasRowSecurity;
+	return alone;
+}
+
+/* The columns of one table that a statement reads outside its targets: in its joins, its WHERE, and whatever else is in its FROM, at any depth. */
+typedef struct ReadCols
+{
+	Query	   *q;
+	int			target;
+	int			level;
+	Bitmapset  *atts;
+	bool		whole;			/* a reference that is not one of its columns: the row whole, a system column, or a join's row */
+} ReadCols;
+
+static bool
+read_cols_walker(Node *node, void *context)
+{
+	ReadCols   *rc = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if ((int) v->varlevelsup != rc->level || v->varno <= 0 || v->varno > list_length(rc->q->rtable))
+			return false;
+		if (v->varno == rc->target)
+		{
+			if (v->varattno <= 0)
+				rc->whole = true;
+			else
+				rc->atts = bms_add_member(rc->atts, v->varattno);
+		}
+		else if (rt_fetch(v->varno, rc->q->rtable)->rtekind == RTE_JOIN)
+		{
+			/* A join's column is its tables' underneath, at the statement's own level. */
+			RangeTblEntry *j = rt_fetch(v->varno, rc->q->rtable);
+
+			if (v->varattno <= 0 || v->varattno > list_length(j->joinaliasvars))
+				rc->whole = true;
+			else
+			{
+				int			level = rc->level;
+
+				rc->level = 0;
+				(void) read_cols_walker(list_nth(j->joinaliasvars, v->varattno - 1), rc);
+				rc->level = level;
+			}
+		}
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		rc->level++;
+		(void) query_tree_walker((Query *) node, read_cols_walker, context, 0);
+		rc->level--;
+		return false;
+	}
+	return expression_tree_walker(node, read_cols_walker, context);
+}
+
+/*
+ * The tables joined in an aggregate statement's FROM, beside the one its groups are of: each a secondary whose changes reach groups rather than rows. A group's row is made of every join row of the group, and a join row is one row of each table, so a change to a joined table's row reaches the groups of the join rows that row was in and is in. Which those are is the statement's own to say, with that table one row: the changed row's values in the columns the joins and WHERE read, which is all of the row they see (kyber_sec_probe_stmt). The row as it was is in the log where those columns are the replica identity's or the identity is FULL, and else the worker's map of the table says it, as for a sublink's table. A table read twice, one that is not a plain table of the statement's own FROM, one on the nullable side of an outer join that something above the join reads (an anti-join's IS NULL shows a row for the very change that takes its join row away), and one whose row the statement reads whole stay a run's.
+ */
+static void
+classify_images(DeltaPlan *p, Query *q)
+{
+	List	   *inner = NIL;
+	List	   *nullable = NIL;
+	ListCell   *lc;
+	int			pass;
+
+	if (!p->grouped || p->windowed || p->nkeys == 0 || p->outer != 0 || p->outer_cte != 0 || q->setOperations != NULL)
+		return;
+	secondary_rels((Node *) q->jointree, false, &inner, &nullable);
+	for (pass = 0; pass < 2; pass++)
+	{
+		foreach(lc, pass == 0 ? inner : nullable)
+		{
+			int			rt = lfirst_int(lc);
+			RangeTblEntry *rte = rt_fetch(rt, q->rtable);
+			ReadCols	rc = {q, rt, 0, NULL, false};
+			Bitmapset  *nulling = NULL;
+			bool		seen_null_join = false;
+			bool		outer_ref = false;
+			CountRel	count;
+			DeltaSecondary s;
+			Relation	rel;
+			Oid			identity;
+			ListCell   *rtc;
+			bool		ok;
+			int			att;
+			int			i,
+						j;
+
+			if (rt == p->rtindex || p->nsec >= KYBER_DELTA_MAX_SEC)
+				continue;
+			if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+				continue;
+			(void) analyze_sec_join((Node *) q->jointree, rt, &nulling, &seen_null_join, &outer_ref);
+			bms_free(nulling);
+			if (pass == 1 && outer_ref)
+				continue;
+			count.relid = rte->relid;
+			count.n = 0;
+			(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
+			if (count.n != 1)
+				continue;
+			(void) read_cols_walker((Node *) q->jointree, &rc);
+			foreach(rtc, q->rtable)
+			{
+				RangeTblEntry *other = lfirst_node(RangeTblEntry, rtc);
+
+				if (foreach_current_index(rtc) + 1 == rt || other->rtekind == RTE_JOIN || other->rtekind == RTE_RELATION)
+					continue;
+#if PG_VERSION_NUM >= 180000
+				if (other->rtekind == RTE_GROUP)
+					continue;
+#endif
+				(void) range_table_entry_walker(other, read_cols_walker, &rc, 0);
+			}
+			if (rc.whole || bms_is_empty(rc.atts) || bms_num_members(rc.atts) > INDEX_MAX_KEYS)
+			{
+				bms_free(rc.atts);
+				continue;
+			}
+			memset(&s, 0, sizeof(s));
+			rel = table_open(rte->relid, AccessShareLock);
+			identity = identity_index(rel);
+			ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && OidIsValid(identity) &&
+				(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !rel->rd_rel->relhassubclass);
+			if (ok)
+			{
+				Relation	index = index_open(identity, AccessShareLock);
+
+				ok = index->rd_index->indisvalid && index->rd_index->indnkeyatts <= INDEX_MAX_KEYS;
+				s.nkeys = ok ? index->rd_index->indnkeyatts : 0;
+				for (i = 0; i < s.nkeys; i++)
+				{
+					AttrNumber	katt = index->rd_index->indkey.values[i];
+					int			at = i;
+
+					if (katt <= 0)
+						ok = false;
+					for (; at > 0 && s.keyatts[at - 1] > katt; at--)
+						s.keyatts[at] = s.keyatts[at - 1];
+					s.keyatts[at] = katt;
+				}
+				index_close(index, AccessShareLock);
+			}
+			if (ok)
+			{
+				List	   *rels = driving_relations(rel, s.nkeys, s.keyatts, NULL);
+				ListCell   *rlc;
+
+				ok = rels != NIL;
+				s.nrels = list_length(rels);
+				s.rels = palloc(sizeof(Oid) * Max(s.nrels, 1));
+				foreach(rlc, rels)
+					s.rels[foreach_current_index(rlc)] = lfirst_oid(rlc);
+				list_free(rels);
+			}
+			for (i = 0; ok && i < s.nkeys; i++)
+			{
+				Oid			base;
+
+				s.keytypes[i] = TupleDescAttr(RelationGetDescr(rel), s.keyatts[i] - 1)->atttypid;
+				base = getBaseType(s.keytypes[i]);
+				if (base >= FirstNormalObjectId && !type_is_enum(base))
+					ok = false;
+				s.keycols[i] = -1;
+			}
+			/* Each column the statement reads is one a change's row holds, of a type whose values a map can hold and hand back: Postgres's own, or an enum. */
+			s.corr_in_identity = true;
+			att = -1;
+			while (ok && (att = bms_next_member(rc.atts, att)) >= 0)
+			{
+				Form_pg_attribute a = att <= RelationGetDescr(rel)->natts ? TupleDescAttr(RelationGetDescr(rel), att - 1) : NULL;
+				bool		in_identity = false;
+				Oid			base;
+
+				if (a == NULL || a->attisdropped)
+				{
+					ok = false;
+					break;
+				}
+#if PG_VERSION_NUM >= 180000
+				if (a->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+				{
+					ok = false;
+					break;
+				}
+#endif
+				base = getBaseType(a->atttypid);
+				if (base >= FirstNormalObjectId && !type_is_enum(base))
+				{
+					ok = false;
+					break;
+				}
+				s.corratts[s.ncorr] = att;
+				s.corrtypes[s.ncorr] = a->atttypid;
+				s.ncorr++;
+				for (j = 0; j < s.nkeys; j++)
+					in_identity |= s.keyatts[j] == att;
+				s.corr_in_identity &= in_identity;
+			}
+			if (ok)
+			{
+				s.sublink = true;
+				s.image = true;
+				s.rtindex = rt;
+				s.relid = rte->relid;
+				s.keyindex = identity;
+				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+				s.corr_logged = s.corr_in_identity || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+				/* The statement its map is made from (kyber_corr_stmt) reads this table alone, as the statement reads it. A table that logs every old row whole has no use for one; a partitioned table's partitions each log as they are set to. */
+				if (!s.corr_in_identity && !(s.corr_logged && rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE))
+				{
+					s.corrq = table_alone(q, rt);
+					s.corrrt = 1;
+				}
+				p->sec[p->nsec++] = s;
+			}
+			table_close(rel, AccessShareLock);
+			bms_free(rc.atts);
+		}
+	}
+	list_free(inner);
+	list_free(nullable);
 }
 
 /* The arms of a UNION or a UNION ALL, left to right: the range table entries of the subqueries its set operations combine. False where one of them is another set operation, or where UNION and UNION ALL are mixed; `all` says which it is, -1 until one is met. */
@@ -2792,12 +3055,14 @@ classify(DeltaPlan *p, Query *q)
 	if (!found)
 		return false;
 
-	/* Classify secondary joined tables for non-driving join probes, then the tables its sublinks read. A group's row can change with any row a joined table's change reaches, which is a run's to say. */
+	/* Classify secondary joined tables for non-driving join probes, then the tables its sublinks read. A group's row can change with any row a joined table's change reaches: the groups such a change reaches are the statement's to say (classify_images). */
 	if (!p->grouped && q->setOperations == NULL)
 	{
 		classify_secondaries(p, q);
 		classify_sublinks(p, q);
 	}
+	else
+		classify_images(p, q);
 
 	/* Collect TOAST relation OIDs of driving & secondary tables so Gear 2 ring delta skips TOAST chunks (the main table tuple is in the same frame). */
 	{
@@ -3946,6 +4211,8 @@ plan_probe(Query *q, const char *query_string)
 #endif
 }
 
+static void strip_aggregation(Query *q, List *tl);
+
 /*
  * Full seeding statement with hidden extra_targets appended as non-junk trailing columns, used only when the user's
  * SELECT list did not already project its PK, ORDER BY, or secondary join keys.
@@ -4015,6 +4282,122 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber sec probe plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
+	if (sec->image)
+	{
+		/*
+		 * The groups of the join rows one row of this table is in: the statement with its aggregation gone and this table a single row, the changed row's values in the columns the joins and WHERE read and a null in every other, which nothing left reads. Each group once, since a row of a parent joins as many rows as it has children. The table's own policies go with it: a row they hide reaches groups it is not in, and each group's probe is the statement whole.
+		 */
+		RangeTblEntry *rte = rt_fetch(sec->rtindex, q->rtable);
+		Bitmapset  *nulling = NULL;
+		bool		seen_null = false;
+		bool		outer_ref = false;
+		List	   *row = NIL;
+		List	   *names = NIL;
+		List	   *types = NIL;
+		List	   *typmods = NIL;
+		List	   *collations = NIL;
+		List	   *distinct = NIL;
+		int			live = sec->desc->natts + 1;
+		int			i;
+
+		for (i = 0; i < sec->desc->natts; i++)
+		{
+			Form_pg_attribute a = TupleDescAttr(sec->desc, i);
+			Oid			type = a->attisdropped ? INT4OID : a->atttypid;
+			int32		typmod = a->attisdropped ? -1 : a->atttypmod;
+			Oid			coll = a->attisdropped ? InvalidOid : a->attcollation;
+			Node	   *value = NULL;
+			int			c;
+
+			for (c = 0; c < sec->ncorr && value == NULL; c++)
+				if (sec->corratts[c] == i + 1)
+				{
+					Param	   *prm = makeNode(Param);
+
+					prm->paramkind = PARAM_EXTERN;
+					prm->paramid = nparams + c + 1;
+					prm->paramtype = type;
+					prm->paramtypmod = typmod;
+					prm->paramcollid = coll;
+					prm->location = -1;
+					value = (Node *) prm;
+				}
+			if (value == NULL)
+				value = (Node *) makeNullConst(type, typmod, coll);
+			row = lappend(row, value);
+			names = lappend(names, makeString(pstrdup(NameStr(a->attname))));
+			types = lappend_oid(types, type);
+			typmods = lappend_int(typmods, typmod);
+			collations = lappend_oid(collations, coll);
+		}
+		/* And a column that is never null, which says a join row has this row in it. */
+		row = lappend(row, makeBoolConst(true, false));
+		names = lappend(names, makeString(pstrdup("kyber_live")));
+		types = lappend_oid(types, BOOLOID);
+		typmods = lappend_int(typmods, -1);
+		collations = lappend_oid(collations, InvalidOid);
+		rte->rtekind = RTE_VALUES;
+		rte->values_lists = list_make1(row);
+		rte->coltypes = types;
+		rte->coltypmods = typmods;
+		rte->colcollations = collations;
+		rte->eref = makeAlias(rte->eref->aliasname, names);
+		rte->relid = InvalidOid;
+		rte->relkind = 0;
+		rte->rellockmode = 0;
+		rte->tablesample = NULL;
+		rte->inh = false;
+		rte->lateral = false;
+		rte->securityQuals = NIL;
+#if PG_VERSION_NUM >= 160000
+		rte->perminfoindex = 0;
+#else
+		rte->requiredPerms = 0;
+		rte->checkAsUser = InvalidOid;
+		rte->selectedCols = NULL;
+		rte->insertedCols = NULL;
+		rte->updatedCols = NULL;
+		rte->extraUpdatedCols = NULL;
+#endif
+		/* On the nullable side of an outer join, the rows the join fills with nulls have no row of this table in them: a strict test above the join leaves only those that do, and makes the join an inner one. */
+		(void) analyze_sec_join((Node *) q->jointree, sec->rtindex, &nulling, &seen_null, &outer_ref);
+		if (seen_null)
+		{
+			Var		   *v = makeVar(sec->rtindex, live, BOOLOID, -1, InvalidOid, 0);
+			NullTest   *nt = makeNode(NullTest);
+
+#if PG_VERSION_NUM >= 160000
+			v->varnullingrels = bms_copy(nulling);
+#endif
+			nt->arg = (Expr *) v;
+			nt->nulltesttype = IS_NOT_NULL;
+			nt->argisrow = false;
+			nt->location = -1;
+			q->jointree->quals = q->jointree->quals == NULL ? (Node *) nt : (Node *) makeBoolExpr(AND_EXPR, list_make2(q->jointree->quals, nt), -1);
+		}
+		bms_free(nulling);
+		for (k = 0; k < p->nkeys; k++)
+		{
+			Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
+			TargetEntry *tle = makeTargetEntry((Expr *) makeVar(p->rtindex, p->keyatts[k], a->atttypid, a->atttypmod, a->attcollation, 0), k + 1, NULL, false);
+			SortGroupClause *sgc = makeNode(SortGroupClause);
+
+			tle->ressortgroupref = k + 1;
+			sgc->tleSortGroupRef = k + 1;
+			get_sort_group_operators(a->atttypid, false, true, false, &sgc->sortop, &sgc->eqop, NULL, &sgc->hashable);
+			sgc->nulls_first = false;
+#if PG_VERSION_NUM >= 180000
+			sgc->reverse_sort = false;
+#endif
+			tl = lappend(tl, tle);
+			distinct = lappend(distinct, sgc);
+		}
+		strip_aggregation(q, tl);
+		q->distinctClause = distinct;
+		q->hasTargetSRFs = false;
+		stmt = plan_probe(q, ps->query_string);
+		goto planned;
+	}
 	if (sec->sublink)
 	{
 		/* The driving rows whose columns equal the changed row's, each equality its own operator, the changed row's values parameters: all the statement's sublink could have read that row for. Where an IN tells false from null, its rows whose side is null as well. */
@@ -4109,6 +4492,7 @@ targets:
 	}
 	else
 		stmt = plan_probe(q, ps->query_string);
+planned:
 	sec->stmt_cxt = AllocSetContextCreate(p->cxt, "kyber sec probe", ALLOCSET_SMALL_SIZES);
 	MemoryContextSwitchTo(sec->stmt_cxt);
 	sec->stmt = copyObject(stmt);
@@ -4480,6 +4864,7 @@ kyber_members_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	List	   *tl = NIL;
 	PlannedStmt *stmt;
 	bool		inner;
+	bool		alone;
 	int			i;
 
 	if (ps->gplan == NULL)
@@ -4498,14 +4883,22 @@ kyber_members_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	inner = p->windowed || q->setOperations != NULL;
 	if (inner)
 		(void) driving_rte(p, q, &q);
+	/*
+	 * Where a joined table's changes reach groups (classify_images), which rows of the driving table the joins pass changes with no change to that table, and no run in between: the map holds every row of the table the query's role can read, as a joined table's does (kyber_corr_stmt), so that a row it lacks was never in a group. A row it holds that the joins leave out names a group its change reads again for nothing.
+	 */
+	alone = !inner && p->nsec > 0 && p->sec[0].image;
+	if (alone)
+		q = table_alone(q, p->rtindex);
 	for (i = 0; i < p->nid + p->nkeys; i++)
 	{
 		AttrNumber	att = i < p->nid ? p->idatts[i] : p->keyatts[i - p->nid];
 		Form_pg_attribute a = TupleDescAttr(p->desc, att - 1);
 
-		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(p->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0), i + 1, NULL, false));
+		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(alone ? 1 : p->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0), i + 1, NULL, false));
 	}
-	if (inner)
+	if (alone)
+		q->targetList = tl;
+	else if (inner)
 	{
 		q->targetList = tl;
 		q->hasWindowFuncs = false;
@@ -5257,12 +5650,23 @@ kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr)
 {
 	ev->corr = corr;
 	ev->corr_missed = false;
+	ev->image_moved = false;
 }
 
 bool
 kyber_delta_eval_corr_missed(DeltaEval *ev)
 {
 	return ev->corr_missed;
+}
+
+/* Whether a change to a joined table of an aggregate statement, among those kyber_sec_probe_keys last read, took its row out of join rows it was in; asking forgets it. */
+bool
+kyber_delta_eval_image_moved(DeltaEval *ev)
+{
+	bool		moved = ev->image_moved;
+
+	ev->image_moved = false;
+	return moved;
 }
 
 bool
@@ -6889,6 +7293,7 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 		Datum		mapped[INDEX_MAX_KEYS];
 		bool		mapped_null[INDEX_MAX_KEYS];
 		bool		from_map = false;
+		int			at[3];
 		int			t;
 
 		if (!sublink_change_known(sec, c))
@@ -6950,10 +7355,12 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 				moved = lappend(moved, gone);
 			}
 		}
+		at[0] = at[1] = at[2] = -1;
 		for (t = 0; t < 3; t++)
 		{
 			Datum		values[INDEX_MAX_KEYS];
 			bool		reaches = true;
+			uint32		nulls = 0;
 			int			i,
 						j;
 
@@ -7002,7 +7409,13 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 					values[i] = heap_getattr(tuples[t], sec->corratts[i], sec->desc, &isnull);
 				if (isnull && sec->null_reaches_all)
 					return -1;
-				if (isnull)
+				/* A joined table's row is handed over as it is, its nulls among it: what they reach is the statement's to say. */
+				if (isnull && sec->image)
+				{
+					values[i] = (Datum) 0;
+					nulls |= (uint32) 1 << i;
+				}
+				else if (isnull)
 					reaches = false;
 				else if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(values[i])))
 					return -1;
@@ -7011,22 +7424,29 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 				continue;
 			for (j = 0; j < n; j++)
 			{
+				if (keys[j].nulls != nulls)
+					continue;
 				for (i = 0; i < sec->ncorr; i++)
 				{
 					Form_pg_attribute a = TupleDescAttr(sec->desc, sec->corratts[i] - 1);
 
-					if (!datumIsEqual(values[i], keys[j].values[i], a->attbyval, a->attlen))
+					if (!(nulls & ((uint32) 1 << i)) && !datumIsEqual(values[i], keys[j].values[i], a->attbyval, a->attlen))
 						break;
 				}
 				if (i == sec->ncorr)
 					break;
 			}
+			at[t] = j;
 			if (j < n)
 				continue;
 			keys[n].key = pstrdup("");
 			memcpy(keys[n].values, values, sizeof(Datum) * sec->ncorr);
+			keys[n].nulls = nulls;
 			n++;
 		}
+		/* A row that is gone, or whose values here are others now, was in join rows it is in no more. */
+		if (sec->image && (c->newt == NULL || (at[1] >= 0 && (at[0] >= 0 ? at[0] : at[2]) >= 0 && (at[0] >= 0 ? at[0] : at[2]) != at[1])))
+			ev->image_moved = true;
 	}
 	*out = keys;
 	return n;

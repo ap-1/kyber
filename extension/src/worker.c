@@ -12608,6 +12608,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			if (answered && any_sec_visible)
 			{
 				SecKeyDest	sdest;
+				int			moved_secs = 0;
 				int			kidx;
 
 				memset(&sdest, 0, sizeof(sdest));
@@ -12663,6 +12664,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 							m->delta->want_corr = true;
 							m->delta->eager_skip &= 1;
 						}
+						answered = false;
+						break;
+					}
+					/*
+					 * A join row two joined tables' changes both took a row out of is found through neither: each is tried against the other table as it is now, where the other's row is gone or changed too. A cascade's deletions are such a turn, and it is a run's.
+					 */
+					if (kyber_delta_eval_image_moved(ev) && ++moved_secs > 1)
+					{
 						answered = false;
 						break;
 					}
@@ -12763,7 +12772,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						for (i = 0; i < nskeys && !sdest.overflow; i++)
 						{
 							for (j = 0; j < snkeys; j++)
+							{
 								sparams->params[q->nptypes + j].value = skeys[i].values[j];
+								sparams->params[q->nptypes + j].isnull = (skeys[i].nulls >> j) & 1;
+							}
 							if (sran)
 							{
 								if (!using_core_ring)
@@ -12822,20 +12834,28 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 									if (!seen_h)
 									{
 										StringInfoData set;
+										bool		novel;
 
 										initStringInfo(&set);
 										kyber_capture_snapshot(&set);
 										appendBinaryStringInfo(&set, others.data, others.len);
-										if (!extend_room(m->delta, pending_bytes, set.len))
+										/* Only what the read set does not hold already is added to it, and counted. */
+										novel = kyber_decoder_novel(dctx, m->id, &set) > 0;
+										if (novel && !extend_room(m->delta, pending_bytes, set.len))
 										{
 											sdest.overflow = true;
 											break;
 										}
 										pending_others = pending_others ? repalloc(pending_others, sizeof(RowHash) * (npending + 1)) : palloc(sizeof(RowHash));
 										pending_others[npending++] = h;
-										pending_bytes += set.len;
-										extend = lappend(extend, set.data);
-										extend_len = lappend_int(extend_len, set.len);
+										if (novel)
+										{
+											pending_bytes += set.len;
+											extend = lappend(extend, set.data);
+											extend_len = lappend_int(extend_len, set.len);
+										}
+										else
+											pfree(set.data);
 									}
 								}
 							}
@@ -13147,21 +13167,29 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						if (!seen_h)
 						{
 							StringInfoData set;
+							bool		novel;
 
 							initStringInfo(&set);
 							kyber_capture_snapshot(&set);
 							appendBinaryStringInfo(&set, others.data, others.len);
+							/* Only what the read set does not hold already is added to it, and counted: a group's probe reads its joined tables' rows by key, which the run that read them all holds. */
+							novel = kyber_decoder_novel(dctx, m->id, &set) > 0;
 							/* A read set that would grow past its room is made again by a run. */
-							if (!extend_room(m->delta, pending_bytes, set.len))
+							if (novel && !extend_room(m->delta, pending_bytes, set.len))
 							{
 								answered = false;
 								break;
 							}
 							pending_others = pending_others ? repalloc(pending_others, sizeof(RowHash) * (npending + 1)) : palloc(sizeof(RowHash));
 							pending_others[npending++] = h;
-							pending_bytes += set.len;
-							extend = lappend(extend, set.data);
-							extend_len = lappend_int(extend_len, set.len);
+							if (novel)
+							{
+								pending_bytes += set.len;
+								extend = lappend(extend, set.data);
+								extend_len = lappend_int(extend_len, set.len);
+							}
+							else
+								pfree(set.data);
 						}
 					}
 				}

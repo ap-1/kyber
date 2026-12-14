@@ -944,6 +944,10 @@ const BENCH_WORKLOADS: BenchWorkload[] = [
   { name: "leaderboard", sql: "select usr, sum(amount) as s from m group by usr order by s desc, usr limit 10", params: [], ordered: true },
   { name: "room_minmax", sql: "select room, min(price) as lo, max(price) as hi from m group by room order by room", params: [], ordered: true },
   { name: "float_total", sql: "select sum(score) as s from m where ok", params: [], ordered: false },
+  // Aggregates over joins, the writes all to m, the joined table with the many rows: each write reaches a group of about rows / 1000 join rows.
+  { name: "join_teams", sql: "select u.team, count(*) as c, sum(m.amount) as s from m join u on u.id = m.usr group by u.team order by u.team", params: [], ordered: true },
+  { name: "join_rooms", sql: "select r.title, count(*) as c, sum(m.price) as s from m join r on r.id = m.room group by r.title order by r.title", params: [], ordered: true },
+  { name: "join_three", sql: "select r.title, count(*) as c, sum(m.amount) as s from m join r on r.id = m.room join u on u.id = m.usr where u.team <= 100 group by r.title order by r.title", params: [], ordered: true },
 ];
 
 const USERS = 100_000;
@@ -1134,6 +1138,16 @@ async function bench(): Promise<void> {
     let t0 = process.hrtime.bigint();
     const base = await loadBase(c, rows, rooms, cap);
     console.log(`loaded m_base: ${rows} rows in ${ms(since(t0))} ms`);
+    // What the join workloads join m to: its users, 100 to a team, and its rooms.
+    await c.writer.query("drop table if exists u, r");
+    await c.writer.query("create table u (id int primary key, name text not null, team int not null)");
+    await c.writer.query("create table r (id int primary key, title text not null)");
+    await c.writer.query(`insert into u select g, 'user ' || g, 1 + g % ${USERS / 100} from generate_series(1, ${USERS}) g`);
+    await c.writer.query(`insert into r select g, 'room ' || g from generate_series(1, ${rooms}) g`);
+    await c.writer.query("create index on u (team)");
+    if (IDENTITY === "full") for (const t of ["u", "r"]) await c.writer.query(`alter table ${t} replica identity full`);
+    await c.writer.query("analyze u");
+    await c.writer.query("analyze r");
     const results: BenchResult[] = [];
     for (const w of selected(BENCH_WORKLOADS)) {
       for (const engine of engines) {
