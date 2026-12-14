@@ -156,6 +156,7 @@ declare
   wide_error text;
   workers text := (select reset_val from pg_catalog.pg_settings where name = 'max_parallel_workers_per_gather');
   attempt int;
+  variation text[];
   later text;
   later_detail text;
   first_live text[];
@@ -258,9 +259,10 @@ begin
   -- A run alone may plan in parallel instead, as a client's query would with no index-only scan, under the server's
   -- max_parallel_workers_per_gather, which no session's setting changes (worker.c). Which of its workers' rows come first
   -- is a race no fresh run repeats on demand, so a result its plan decides is the plan's when the statement plans with a
-  -- Gather as the worker would, and a serial run planned as the worker plans, or one of up to ten fresh runs in parallel
-  -- with the server's workers or with one, returns other rows than the first, or the live rows. A statement whose result
-  -- every plan agrees on is judged as before.
+  -- Gather as the worker would, and a serial run planned as the worker plans, one of up to twenty fresh runs in parallel
+  -- with the server's workers or with four and no leader, or a serial run with hash aggregation, sorts, sequential scans
+  -- or index scans off returns other rows than the first, or the live rows. A statement whose result every plan agrees
+  -- on is judged as before.
   if verdict = 'differs' then
     select * into again, again_error from kyber_corpus.fresh(q, as_role, settings || array['max_parallel_workers_per_gather', '0', 'enable_indexonlyscan', 'off']);
     if again_error is null and again = live_ then
@@ -269,15 +271,28 @@ begin
       if again_error is null and again is distinct from f.rows then
         verdict := 'parallel';
       else
-        for attempt in 1 .. 10 loop
-          select * into wide, wide_error from kyber_corpus.fresh(q, as_role, settings || case when attempt % 2 = 1
-            then array['enable_indexonlyscan', 'off', 'max_parallel_workers_per_gather', workers]
-            else array['enable_indexonlyscan', 'off', 'max_parallel_workers_per_gather', '1', 'parallel_leader_participation', 'off'] end, true);
+        -- The leader stays out, as a worker that started first would otherwise read every row itself: on a table of a
+        -- few pages, workers that each take some of its blocks are what the race needs.
+        for attempt in 1 .. 20 loop
+          select * into wide, wide_error from kyber_corpus.fresh(q, as_role, settings || array['enable_indexonlyscan', 'off',
+            'max_parallel_workers_per_gather', case when attempt % 2 = 1 then workers else '4' end, 'parallel_leader_participation', 'off'], true);
           if wide_error is null and (wide = live_ or wide is distinct from f.rows) then
             verdict := 'parallel';
             exit;
           end if;
         end loop;
+        -- Tries in parallel can all lose the race the same way. A result serial plans disagree on, reading the rows in
+        -- another order, as a LIMIT over ties does, depends on its plan all the same.
+        if verdict = 'differs' then
+          foreach variation slice 1 in array array[['enable_hashagg', 'off', 'enable_hashagg', 'off'], ['enable_sort', 'off', 'enable_sort', 'off'],
+            ['enable_seqscan', 'off', 'enable_seqscan', 'off'], ['enable_indexscan', 'off', 'enable_bitmapscan', 'off']] loop
+            select * into wide, wide_error from kyber_corpus.fresh(q, as_role, settings || array['max_parallel_workers_per_gather', '0'] || variation);
+            if wide_error is null and wide is distinct from f.rows then
+              verdict := 'parallel';
+              exit;
+            end if;
+          end loop;
+        end if;
       end if;
     end if;
   end if;
