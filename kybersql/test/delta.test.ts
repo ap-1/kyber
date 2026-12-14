@@ -1777,6 +1777,37 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  faultsTest("a statement whose commits keep changing every row of its results rests off the path though its first run, which planned, was slow, as a busy machine makes one", { timeout: 120_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const t = await table();
+    const text = `select id, title, n from ${t} where owner = $1 order by id`;
+    // The first run measured is the query's first, which planned: slowed, it reads dearer than probing, and its probes would never let it run again to be measured anew.
+    await admin.query("alter database kyber_test_delta set kyber.run_cost_faults = 1");
+    await restart();
+    try {
+      const live = await sql.watch<{ id: number }>(text, [25], { key: (r) => r.id });
+      await live.sync();
+      const first = await server();
+      for (let i = 1, rested = false; !rested; i++) {
+        const a = await server();
+        await sql.query(`update ${t} set n = n + 1 where owner = 25`);
+        await live.sync({ timeout: 10_000 });
+        const b = await server();
+        assert.deepEqual(live.data, await sql.query(text, [25]), `write ${i}: the result is a fresh run's`);
+        rested = b.delta_rests > a.delta_rests;
+        assert.ok(rested || i < 40, `rested within 40 writes: ${b.deltas - first.deltas} deltas, ${b.reruns - first.reruns} runs`);
+        if (rested) assert.ok(b.deltas > first.deltas && b.reruns > first.reruns, `on the path, with runs to measure: ${b.deltas - first.deltas} deltas, ${b.reruns - first.reruns} runs`);
+      }
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.run_cost_faults");
+      await restart();
+    }
+  });
+
   faultsTest("a run on probation puts its query off for nothing under kyber.rerun_max_share, and any other run as ever", { timeout: 60_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");

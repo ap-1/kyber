@@ -2361,6 +2361,7 @@ typedef struct DeltaQuery
 	bool		run_cold;		/* that run planned, which the next will not: it is the first */
 	float8		run_least;		/* what its cheapest run on the path has cost, likewise: noise only adds to a run's CPU time, so this is what the rest rule weighs (weigh_whole_turn) */
 	bool		run_least_cold; /* that run planned */
+	bool		measure;		/* its next turn runs, to give the rest rule a run that did not plan (weigh_whole_turn) */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
 	int			cost_probes;	/* the probes change_cost has taken in */
 	bool		weighed;		/* the rule has counted the turn it waits for, which has not come yet */
@@ -12155,10 +12156,19 @@ delta_usable(LiveQuery *q)
 /*
  * Where every commit that reaches a statement's queries changes every row they hold (a tick that moves every position, one row read alone), the path probes a key for each row, which a run reads about as cheaply, and pays besides for each change handed over, each merge, and the seeds each run keeps: a quarter to a third of the worker's time, measured on ticks of 1,000 rows. So after REST_TURNS turns in a row like that among the queries of one kept plan, they rest: off the path, each query's next turn is a run that seeds nothing, and from then on they run as any other, in families. A run's result is what Postgres returned, so a rest risks nothing.
  *
- * A turn counts once three of its query's probes are measured, and only where its cheapest run on the path cost at most REST_RUN_PROBES times what probing its rows did: a run that reads far more than it returns ends the count. The cheapest, as probing's cost is its least of late: a run's CPU time only grows with what else the machine runs, and no run on the path follows the last to correct one that a busy moment slowed, which alone kept a plan that should rest from ever resting. A run that planned costs more than the next will, so it stands for one that did not only where it is cheap enough itself; dearer, it ends nothing.
+ * A turn counts once three of its query's probes are measured, and only where its cheapest run on the path cost at most REST_RUN_PROBES times what probing its rows did: a run that reads far more than it returns ends the count. The cheapest, as probing's cost is its least of late: a run's CPU time only grows with what else the machine runs, and no run on the path follows the last to correct one that a busy moment slowed, which alone kept a plan that should rest from ever resting. A run that planned costs more than the next will, so it stands for one that did not only where it is cheap enough itself; dearer, it ends nothing, and the query's next turn runs to measure one that does not plan: its probes never would, and a first run a busy machine slowed would keep the plan on the path for good. The runs after it plan too until the plan cache has chosen its generic plan (kept_plan_may_warm), each one bringing that choice nearer; where the cache plans every run, planning is part of what a run costs, and no turn runs for this.
  *
  * One turn on the path: its commits changed `gone` of the `had` rows the query held.
  */
+static bool generic_plan_chosen(CachedPlanSource *ps, int mode);
+
+/* Whether a run of the kept plan may yet not plan: the plan cache has not chosen between its generic plan and custom ones, or has chosen the generic one. */
+static bool
+kept_plan_may_warm(KeptPlan *k)
+{
+	return k->plan != NULL && (!kept_plan_settled(k) || generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode));
+}
+
 static void
 weigh_whole_turn(LiveQuery *q, int had, int gone)
 {
@@ -12178,6 +12188,8 @@ weigh_whole_turn(LiveQuery *q, int had, int gone)
 	{
 		if (!d->run_least_cold)
 			k->whole_turns = 0;
+		else if (kept_plan_may_warm(k))
+			d->measure = true;
 		return;
 	}
 	if (++k->whole_turns < REST_TURNS)
@@ -17169,6 +17181,15 @@ run_batch(void)
 			}
 			if (q->delta == NULL || q->delta->rerun || !delta_has_changes(q->delta) || q->kept == NULL || q->kept->delta == NULL || q->kept->resting)
 				continue;
+			/* The run the rest rule asked for, on the path as the breaker's are. */
+			if (q->delta->measure)
+			{
+				q->delta->measure = false;
+				q->delta->rerun = true;
+				if (q->delta->members != NULL || corr_held(q->delta))
+					will_probe = true;
+				continue;
+			}
 			/*
 			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
 			 */
