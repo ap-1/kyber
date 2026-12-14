@@ -94,7 +94,6 @@ typedef struct DeltaSecondary
 	PlannedStmt *stmt;			/* secondary probe: sec.pk = $param -> driving PK cols */
 	int			stmt_generation;
 	int			stmt_params;
-	bool		unprobeable;
 	/*
 	 * A table a sublink reads (classify_sublinks) rather than one joined in FROM: none of its columns is a target, and its rows reach a driving row through equalities of its columns to the driving row's. A change to one of its rows reaches the driving rows whose columns equal its values, as it was and as it is, and those are probed.
 	 */
@@ -150,6 +149,26 @@ typedef struct DeltaSecondary
 	Oid			corrioparam[INDEX_MAX_KEYS];
 	bool		corrio_ready;
 } DeltaSecondary;
+
+/*
+ * What runs and probes found of a classification, which no classification can see in the statement. Every such fact lives here and nowhere else: a classification made again that says the same takes all of it on (kyber_delta_succeed), and the marks from the classification a run made of its own (kyber_delta_take_marks), so a fact kept beside it would be lost each time the statement is classified again. A classification starts with nothing learned but its probations.
+ */
+typedef struct DeltaLearned
+{
+	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
+	int			family_probation;	/* how many more outcomes a family probe builds are run as well, and held against what it worked out (kyber.delta_probation) */
+	uint32		marks;			/* LEARNED_*: each only ever goes on */
+} DeltaLearned;
+
+/* Its probe's plan cannot serve several keys on one executor: its queries run. */
+#define LEARNED_UNPROBEABLE		0x01
+/* Its probes read through executors of their own, which only a capture sees. */
+#define LEARNED_CAPTURE			0x02
+/* Its family probe cannot be made, or failed: its queries are probed one at a time. */
+#define LEARNED_FAMILY_OFF		0x04
+/* Something else in the statement also scanned secondary s, a function's own query of it, which reads it under keys the path does not name (note_probe_run): a change to it runs. */
+#define LEARNED_SEC_UNPROBEABLE(s)	((uint32) 0x100 << (s))
+StaticAssertDecl(KYBER_DELTA_MAX_SEC <= 24, "a mark for each secondary fits in DeltaLearned.marks");
 
 struct DeltaPlan
 {
@@ -220,8 +239,6 @@ struct DeltaPlan
 	PlannedStmt *fstmt[2];
 	int			fstmt_generation[2];
 	int			fstmt_params[2];
-	bool		family_off;		/* its family probe cannot be made, or failed: its queries are probed one at a time */
-	int			family_probation;	/* how many more outcomes a family probe builds are run as well, and held against what it worked out (kyber.delta_probation) */
 	/* The row just past a LIMIT's window (kyber_delta_edge_stmt), planned beside the kept plan */
 	MemoryContext edge_cxt;
 	PlannedStmt *edge_stmt;
@@ -231,9 +248,7 @@ struct DeltaPlan
 	MemoryContext seed_cxt;
 	PlannedStmt *seed_stmt;
 	int			seed_generation;
-	bool		unprobeable;	/* its probe's plan cannot serve several keys on one executor: its queries run */
-	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
-	bool		capture;		/* its probes read through executors of their own, which only a capture sees */
+	DeltaLearned learned;
 	/* An aggregate statement's: its key is its GROUP BY's columns, a group's row under each, and no column for a statement that is one group */
 	bool		grouped;
 	bool		windowed;		/* a window statement's: grouped, its key the columns every window partitions by, each a partition's rows under it */
@@ -3627,8 +3642,8 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->source = copyObject(q);
 	p->query = copyObject(q);
 	classified_form(p->query);
-	p->probation = kyber_delta_probation;
-	p->family_probation = kyber_delta_probation;
+	p->learned.probation = kyber_delta_probation;
+	p->learned.family_probation = kyber_delta_probation;
 	ok = probe_shape(p->query, false) && classify(p, p->query);
 	MemoryContextSwitchTo(old);
 	if (!ok)
@@ -3782,17 +3797,17 @@ kyber_delta_tie(DeltaPlan *p, SPIPlanPtr plan)
 	return true;
 }
 
-/* Its probe's plan cannot serve several keys on one executor (a partition pruned as the executor starts, a function in FROM): its queries run, until it is classified again. */
+/* Its probe's plan cannot serve several keys on one executor (a partition pruned as the executor starts, a function in FROM): its queries run, until the statement is classified otherwise. */
 void
 kyber_delta_unprobeable(DeltaPlan *p)
 {
-	p->unprobeable = true;
+	p->learned.marks |= LEARNED_UNPROBEABLE;
 }
 
 bool
 kyber_delta_probeable(DeltaPlan *p)
 {
-	return !p->unprobeable;
+	return (p->learned.marks & LEARNED_UNPROBEABLE) == 0;
 }
 
 /* Whether two classifications say the same, so that rows seeded under one serve under the other. */
@@ -3821,99 +3836,89 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 	return true;
 }
 
-/* A classification takes over another's identity: rows seeded under the old serve under the new, which says the same, and what runs and probes found of the old holds for it (kyber_delta_take_marks). */
+/* A classification takes over another's identity: rows seeded under the old serve under the new, which says the same, and everything runs and probes found of the old holds for it (DeltaLearned). */
 void
 kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 {
+	uint32		marks = fresh->learned.marks | old->learned.marks;
+
 	fresh->gen = old->gen;
-	fresh->probation = old->probation;
-	fresh->family_probation = old->family_probation;
-	fresh->family_off = old->family_off;
-	kyber_delta_take_marks(fresh, old);
+	fresh->learned = old->learned;
+	fresh->learned.marks = marks;
 }
 
-/*
- * What runs and probes found of a classification, which no classification can see in the statement, taken
- * on by another that says the same: a secondary table something else in the statement also scanned (a
- * function's own query of it, note_probe_run), so that a change to it runs; a probe that cannot serve
- * several keys on one executor; probes that start executors of their own and must be captured. Each only
- * ever goes on, until a classification that says otherwise.
- */
+/* The marks a run left on the classification it made of its own (note_probe_run), taken on by another that says the same: its probations stay its own. */
 void
 kyber_delta_take_marks(DeltaPlan *to, DeltaPlan *from)
 {
-	int			s;
-
-	to->unprobeable |= from->unprobeable;
-	to->capture |= from->capture;
-	if (to->nsec == from->nsec)
-		for (s = 0; s < to->nsec; s++)
-			to->sec[s].unprobeable |= from->sec[s].unprobeable;
+	/* Saying the same, they number their secondaries alike (kyber_delta_same). */
+	Assert(to->nsec == from->nsec);
+	to->learned.marks |= from->learned.marks;
 }
 
 /* How many more of its changes are run as well as worked out. */
 int
 kyber_delta_on_probation(DeltaPlan *plan)
 {
-	return plan->probation;
+	return plan->learned.probation;
 }
 
 /* Its probes start executors of their own, which only a capture accounts for: each is captured from now on. */
 void
 kyber_delta_must_capture(DeltaPlan *plan)
 {
-	plan->capture = true;
+	plan->learned.marks |= LEARNED_CAPTURE;
 }
 
 bool
 kyber_delta_captures(DeltaPlan *plan)
 {
-	return plan->capture;
+	return (plan->learned.marks & LEARNED_CAPTURE) != 0;
 }
 
 /* A change worked out as its run returned it. */
 void
 kyber_delta_passed(DeltaPlan *plan)
 {
-	if (plan->probation > 0)
-		plan->probation--;
+	if (plan->learned.probation > 0)
+		plan->learned.probation--;
 }
 
 /* Its queries come back to the path after a rest: their next changes are on probation again, as a new classification's are. */
 void
 kyber_delta_reprobe(DeltaPlan *plan)
 {
-	plan->probation = kyber_delta_probation;
-	plan->family_probation = kyber_delta_probation;
+	plan->learned.probation = kyber_delta_probation;
+	plan->learned.family_probation = kyber_delta_probation;
 }
 
 /* How many more of its family probes have a member run as well: a family probe is a statement of its own, held to runs as a new classification is. */
 int
 kyber_delta_family_on_probation(DeltaPlan *plan)
 {
-	return plan->family_probation;
+	return plan->learned.family_probation;
 }
 
 /* An outcome a family probe worked out, as its run returned it. */
 void
 kyber_delta_family_passed(DeltaPlan *plan)
 {
-	if (plan->family_probation > 0)
-		plan->family_probation--;
+	if (plan->learned.family_probation > 0)
+		plan->learned.family_probation--;
 }
 
 /* Whether its queries may be probed as a family, by one executor pass over their parameters. */
 bool
 kyber_delta_family_usable(DeltaPlan *plan)
 {
-	return !plan->family_off;
+	return (plan->learned.marks & LEARNED_FAMILY_OFF) == 0;
 }
 
 /* A family probe failed, or could not be made: from now on its queries are probed one at a time, as they would be without families. */
 void
 kyber_delta_family_unusable(DeltaPlan *plan)
 {
-	plan->family_off = true;
+	plan->learned.marks |= LEARNED_FAMILY_OFF;
 }
 
 void
@@ -4060,7 +4065,7 @@ void
 kyber_delta_sec_unprobeable(DeltaPlan *plan, int sec_idx)
 {
 	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
-	plan->sec[sec_idx].unprobeable = true;
+	plan->learned.marks |= LEARNED_SEC_UNPROBEABLE(sec_idx);
 }
 
 bool
@@ -4068,7 +4073,7 @@ kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx)
 {
 	if (sec_idx < 0 || sec_idx >= plan->nsec)
 		return false;
-	return !plan->sec[sec_idx].unprobeable;
+	return (plan->learned.marks & LEARNED_SEC_UNPROBEABLE(sec_idx)) == 0;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -5147,11 +5152,11 @@ kyber_family_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, const Oid *p
 	PlannedStmt *stmt;
 
 	/* A keyless table's key can hold a NULL, which no equality finds: its probes go one at a time, and such a key runs. */
-	if (p->family_off || p->grouped || p->keyless || p->nsec > 0 || (batch && !OidIsValid(kyber_delta_batch_type(p))))
+	if (!kyber_delta_family_usable(p) || p->grouped || p->keyless || p->nsec > 0 || (batch && !OidIsValid(kyber_delta_batch_type(p))))
 		return NULL;
 	stmt = family_stmt(p, plan, nparams, ptypes, batch);
 	if (stmt == NULL)
-		p->family_off = true;
+		kyber_delta_family_unusable(p);
 	return stmt;
 }
 

@@ -3330,7 +3330,7 @@ describe("the delta path", { skip }, () => {
     assert.equal((await server()).member_seeds, seeds, "no map made of a table that logs its rows whole");
   });
 
-  test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, and still runs after the function is made again", async () => {
+  test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, from the first run on and after each event that classifies the statement again", async () => {
     await sql.query("create table delta_uf_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_uf_b (id int primary key, a_id int, w int) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_uf_b (a_id)");
@@ -3346,17 +3346,92 @@ describe("the delta path", { skip }, () => {
       "select id from delta_uf_a a where delta_uf_count(a.id) > 4 union select id from delta_uf_b where w = 8 order by 1",
       "select a.id, b.w from delta_uf_a a left join delta_uf_b b on b.id = a.id + 1000 where delta_uf_count(a.id) > 4 order by 1",
     ];
+    let made = 0;
+    let granted = false;
+    let held = false;
+    // What a run found of the table is the classification's. The function made again and a reload drop the statement's plan and classification, and the run each causes classifies it as the first did; a grant, which reruns it, and an ANALYZE make the plan cache analyze it again, and the classification, found the same, goes on.
+    const events: [string, () => Promise<void>][] = [
+      ["the function is made again", async () => void (await sql.query(fn(++made)))],
+      ["a grant on the table", async () => {
+        await sql.query(granted ? "revoke select on delta_uf_b from public" : "grant select on delta_uf_b to public");
+        granted = !granted;
+      }],
+      ["an ANALYZE of the table", async () => void (await sql.query("analyze delta_uf_b"))],
+      ["a reload", async () => {
+        const a = await server();
+        await admin.query("select pg_reload_conf()");
+        // Its sweep is a run of every query: it has happened once the worker has gotten past a position after it.
+        const deadline = Date.now() + 5000;
+        while ((await server()).reruns === a.reruns && Date.now() < deadline) await sleep(20);
+      }],
+    ];
     for (const text of statements) {
-      await sql.query(fn(0));
+      await sql.query(fn(made));
       const live = await sql.watch<Record<string, unknown>>(text, []);
-      // Rows only the function reads, under keys no row of the result has: 6 comes into the result.
-      await same(live, text, [], () => sql.query("insert into delta_uf_b values (2001, 6, 1), (2002, 6, 1)"), rerun, `${text}: rows only the function reads`);
-      // Made again, the function makes the statement's plan new, and its classification with it.
-      await sql.query(fn(1));
-      await live.sync();
-      await same(live, text, [], () => sql.query("delete from delta_uf_b where id in (2001, 2002)"), rerun, `${text}: the same after the function is made again`);
+      // Rows only the function reads, under keys no row of the result has: 6 comes into the result, and goes out again.
+      const flip = (what: string) =>
+        same(live, text, [], async () => {
+          await sql.query(held ? "delete from delta_uf_b where id in (2001, 2002)" : "insert into delta_uf_b values (2001, 6, 1), (2002, 6, 1)");
+          held = !held;
+        }, rerun, `${text}: ${what}`);
+      await flip("rows only the function reads, after the first run");
+      for (const [what, event] of events) {
+        await event();
+        await live.sync();
+        await flip(`after ${what}`);
+        await flip(`and again after ${what}`);
+      }
       await live.close();
     }
+  });
+
+  test("a table the path probes by its key that a function in the statement also reads by another column: a change to it still runs once the statement has rested off the path and come back", { timeout: 120_000 }, async () => {
+    await sql.query("create table delta_ur_a (id int primary key, n int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_ur_b (id int primary key, a_id int, w int, n int not null default 0) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_ur_b (a_id)");
+    await sql.query("alter table delta_ur_b replica identity full");
+    await sql.query("insert into delta_ur_a select x, 0 from generate_series(1, 50) x");
+    // Two rows for each a_id but 6, and none with w = 8 in the second arm: a write to every row of delta_ur_a changes every row of the result.
+    await sql.query("insert into delta_ur_b select x, x % 50, 1 from generate_series(1, 100) x where x % 50 <> 6");
+    await sql.query("analyze delta_ur_a, delta_ur_b");
+    await sql.query("create function delta_ur_count(int) returns bigint language plpgsql stable as $$ begin return (select count(*) from delta_ur_b where a_id = $1); end $$");
+    const text = "select id, n, delta_ur_count(id) as c from delta_ur_a union all select id, n, 0::bigint from delta_ur_b where w = 8 order by 1";
+    const live = await sql.watch<{ id: number }>(text, []);
+    await live.sync();
+    const write = async (statement: string, what: string) => {
+      const a = await server();
+      await sql.query(statement);
+      await live.sync({ timeout: 10_000 });
+      const b = await server();
+      assert.deepEqual(live.data, await sql.query(text), `${what}: the result is a fresh run's`);
+      return { a, b };
+    };
+    // Rows only the function reads, under keys no row of the result has: 6's count goes from 0 to 2, and back, each a run. Their runs, planned already, are what the path weighs its probes against.
+    const flip = async (what: string) => {
+      await same(live, text, [], () => sql.query("insert into delta_ur_b values (3001, 6, 1), (3002, 6, 1)"), rerun, `rows only the function reads, ${what}`);
+      await same(live, text, [], () => sql.query("delete from delta_ur_b where id in (3001, 3002)"), rerun, `and gone again, ${what}`);
+    };
+    await flip("before the rest");
+    await flip("before the rest, its plans made");
+    // Sixteen turns in a row that change every row it holds rest the statement.
+    for (let i = 1; ; i++) {
+      const { a, b } = await write("update delta_ur_a set n = n + 1", `whole write ${i}`);
+      if (b.delta_rests > a.delta_rests) break;
+      assert.ok(i < 40, `rested within 40 writes: ${b.deltas - a.deltas} deltas`);
+    }
+    // Sixteen runs in a row that change part of it bring it back, and its next run seeds it on the path again.
+    for (let j = 0, back = false; !back; j++) {
+      const { a, b } = await write(`update delta_ur_a set n = n + 1 where id = ${1 + (j % 50)}`, `partial write ${j + 1}`);
+      back = b.delta_returns > a.delta_returns;
+      assert.ok(back || j < 24, "came back within 24 writes");
+    }
+    for (let j = 0, probed = false; !probed; j++) {
+      const { a, b } = await write(`update delta_ur_a set n = n + 1 where id = ${1 + (j % 50)}`, `partial write back ${j + 1}`);
+      probed = b.deltas > a.deltas;
+      assert.ok(probed || j < 16, "on the path again within 16 writes");
+    }
+    await flip("after the rest");
+    await live.close();
   });
 
   test("a UNION ALL: a change to any arm's table probes its key in every arm, and the rows of other arms under that key come back as they were", async () => {
