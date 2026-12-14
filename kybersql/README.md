@@ -21,7 +21,7 @@ The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgre
 
 ## What kybersql adds
 
-Beside postgres.js's API, the client has `.watch()`, `as()`, `query()`, `openConnection()` and three options.
+The client adds live queries, identities, Standard Queries, and connections to postgres.js:
 
 ```ts
 const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
@@ -245,6 +245,35 @@ Each replica URL must reach one server for each connection. A transaction pooler
 
 ## Live queries
 
+For row changes alone, use `.changes()`:
+
+```ts
+type Todo = { id: number; title: string };
+const todos = sql<Todo[]>`select id, title from todos where owner = ${owner} order by id`;
+const key = (row: Todo) => row.id;
+
+for await (const change of todos.changes({ key })) {
+  console.log(change.kind, change.row);
+  break;                                          // closes only this loop
+}
+```
+
+Each loop starts on its first read and skips the initial result. A write during startup can already be in that result.
+
+For the current rows and every change after the first result, use one watch:
+
+```ts
+await using live = await todos.watch({ key, onValue: rows => console.log(rows) });
+console.log(live.initialData);                     // the callback only sees later changes
+for await (const change of live) {
+  console.log(change.kind, live.data);             // current rows
+}
+```
+
+Start the loop before the next `await`. A separate call to `.changes()` starts from its own snapshot.
+
+### Watch options
+
 `sql.watch` watches a tagged template, a plain SQL string, a `sql\`…\`` query, or a Standard Query, resolving once its first result is in with a handle to it. Every `sql\`…\`` query also carries `.watch(options)`.
 
 ```ts
@@ -288,7 +317,7 @@ live.data[0] === other; // true
 
 A one-row result, `null`, or a value such as a count is replaced when it changes. `onValue` gets a new array each time, and `initialData` never changes. A result read again (a batch's `resynced`) keeps its array, but every row in it is a new object.
 
-A `watch()` rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
+A watch rejects with the query's error or a refusal. The first result is not a change event. The driver delivers changes in order to the handlers, `data` and the handle's readers. Delivery waits until the handle is out, so a handler can use it. With several watches awaited together (`Promise.all`), a handler can run before the others resolve.
 
 The live queries of one client that a commit reached deliver it together, so its handlers see the commit in all of them at once. A cheap query waits for a slower one, up to 50 ms, and one whose runs take 10 ms or more delivers on its own. A commit whose queries on one client take longer than 50 ms to run between them can arrive in more than one delivery ([../docs/design.md](../docs/design.md#delivery)). To deliver each commit as soon as one query has it:
 
@@ -331,7 +360,7 @@ The worker's first slot in a database waits for every transaction running then t
 
 ### Shared subscriptions
 
-The `watch()`es of one client with the same query, parameters and identity share one subscription:
+Within a client, `.watch()` and `.changes()` share one subscription for the same query, parameters and identity:
 
 ```ts
 // one per socket: one subscription for the room, however many sockets watch it

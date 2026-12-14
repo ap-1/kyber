@@ -229,8 +229,11 @@ export type WatchHandlers<T, L extends boolean = ListOf<T>> = [L] extends [true]
 /** What `watch()` takes: the live query's options and its handlers. */
 export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T, L> & WatchHandlers<T, L>;
 
+/** A changes() loop owns the watch: if the loop falls behind, no other reader can use it. */
+export const closeOnOverflow = Symbol("closeOnOverflow");
+
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> } };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> }; [closeOnOverflow]?: boolean };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -606,8 +609,12 @@ class LiveHandle<T> implements LiveQuery<T> {
         c.queue = [];
         c.costs = [];
         c.held = 0;
-        c.failure = { reason: new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`) };
+        const stream = this.#options[closeOnOverflow];
+        const action = stream ? "Start a new watch for the current result." : "The live query goes on: its data is current, and a new loop reads the changes from there.";
+        c.failure = { reason: new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. ${action}`) };
         this.#consumers.delete(c);
+        // A changes() loop has no other owner. It may never ask for the error.
+        if (stream) void this.close();
       }
       c.wake?.();
     }

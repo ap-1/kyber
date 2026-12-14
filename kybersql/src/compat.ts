@@ -1,6 +1,6 @@
 // The postgres.js-compatible client, kybersql's default export: `postgres(url, options)` makes a
 // postgres.js instance from the options as postgres.js reads them, and hands it back with four
-// additions: `.watch()` on every query, `sql.as(identity)`, Standard Queries through `sql.query()` and
+// additions: live queries, `sql.as(identity)`, Standard Queries through `sql.query()` and
 // `sql.watch()`, and `replicas`, which sends a read to a read replica once that replica has what the
 // primary had. Everything else is postgres.js's own code, so a codebase written for postgres.js
 // changes its import and nothing else.
@@ -12,7 +12,7 @@
 //   await sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims } })`select * from todos`;
 //
 // kybersql changes no prototype of postgres.js's. Each `sql` it hands out is a function of its own
-// that calls postgres.js's and passes on what it returns, a query given `watch` as an own property.
+// that calls postgres.js's and gives each query its own `watch` and `changes` methods.
 // A query that has to run somewhere postgres.js would not send it (on a replica, or behind an
 // identity's role and settings) gets a handler of kybersql's before it runs, and a copy of it runs
 // there: the same text, values and modifiers, made by the postgres.js instance it runs on, whose
@@ -31,7 +31,7 @@ import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
 import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
-import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
+import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
@@ -64,7 +64,8 @@ interface Query extends Promise<any> {
   active?: boolean;
   aborts?: (() => void) | null;
   cancel?: () => Promise<void>;
-  watch?: unknown;
+  watch?: WatchFn;
+  changes?: typeof changes;
   build(): Built;
   resolve(x: unknown): void;
   reject(e: unknown): void;
@@ -144,6 +145,8 @@ export type PendingQuery<T extends readonly pg.MaybeRow[]> = pg.PendingQuery<T> 
    * instance's parsers, `types` and `transform`.
    */
   watch(options?: WatchOptions<T>): Promise<LiveQuery<T>>;
+  /** Row changes after the first result. Each loop starts on its first read and closes on exit. */
+  changes(options?: LiveQueryOptions<T>): AsyncIterable<LiveEvent<T>>;
 };
 
 /** postgres.js's `types` option, as the types of the values `sql.typed` takes: postgres.js's own reading of it. */
@@ -562,7 +565,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
   const route = as || p.replicas || p.isolateCancels || !p.prepareWrites ? router(p, as) : undefined;
   const inner = p.pg;
   const mark = <Q extends Query>(q: Q): Q => {
-    q.watch = watch;
+    watchable(q, watch);
     if (route) q.handler = route;
     return q;
   };
@@ -602,6 +605,45 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
 type Fn = (sql: PgSql) => unknown;
 type WatchFn = (this: Query, options?: object) => Promise<LiveQuery<unknown>>;
 
+/** A change stream uses the query's watch, including its routing and transaction checks. */
+function watchable<Q extends Query>(q: Q, watch: WatchFn): Q {
+  q.watch = watch;
+  q.changes = changes;
+  return q;
+}
+
+function changes(this: Query, options?: { signal?: AbortSignal }): AsyncIterable<unknown> {
+  const query = this;
+  return {
+    [Symbol.asyncIterator]() {
+      // An async generator alone queues return() behind a pending next(), possibly forever.
+      const cancel = new AbortController();
+      let live: LiveQuery<unknown> | undefined;
+      async function* read() {
+        const signal = options?.signal ? AbortSignal.any([options.signal, cancel.signal]) : cancel.signal;
+        try {
+          live = await query.watch!({ ...options, [closeOnOverflow]: true, signal });
+          yield* live;
+        } catch (error) {
+          if (error !== cancel.signal.reason || !cancel.signal.aborted) throw error;
+        } finally {
+          await live?.close();
+          live = undefined;
+        }
+      }
+      const reader = read();
+      return {
+        next: () => reader.next(),
+        async return() {
+          if (live) await live.close();
+          else cancel.abort();
+          return reader.return(undefined);
+        },
+      };
+    },
+  };
+}
+
 function isQuery(x: unknown): x is Query {
   return typeof x === "object" && x !== null && typeof (x as Query).build === "function" && "handler" in x;
 }
@@ -618,7 +660,7 @@ function inTransaction(p: Parts, fn: Fn): Fn {
 
 /** postgres.js's transaction or savepoint, its queries given `watch` (which refuses), and Standard Queries. */
 function transaction(p: Parts, tx: PgSql): PgSql {
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = inTransactionWatch), afresh(p, q));
+  const mark = <Q extends Query>(q: Q): Q => afresh(p, watchable(q, inTransactionWatch));
   const nested = (f: (...a: unknown[]) => unknown) => (...a: unknown[]) => f(...a.map((x) => (typeof x === "function" ? inTransaction(p, x as Fn) : x)));
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
@@ -650,7 +692,7 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended
     q.handler = Object.assign((x: Query) => (ended() ? fail(x, generic("UNSAFE_TRANSACTION", "The reserve has ended")) : next(x)), { options: next.options, debug: next.debug, cancel: next.cancel });
     return q;
   };
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = watch), gate(afresh(p, q)));
+  const mark = <Q extends Query>(q: Q): Q => gate(afresh(p, watchable(q, watch)));
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const x = r(strings, ...args);
@@ -683,7 +725,7 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
     const options = (hasParams ? second : first) as object | undefined;
     return watch.call(inner.unsafe(q, params), options);
   }
-  if (isQuery(q)) return (q.watch as WatchFn).call(q, rest[0] as object | undefined);
+  if (isQuery(q)) return q.watch!.call(q, rest[0] as object | undefined);
   try {
     const options = identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>);
     return p.manager.subscribe(standardStatement(q, rest[0]), options);
@@ -1578,7 +1620,7 @@ function identifier(x: string): string {
  */
 function sqlOf(p: Parts, handler: Handler): PgSql {
   const inner = p.pg;
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = inTransactionWatch), q);
+  const mark = <Q extends Query>(q: Q): Q => watchable(q, inTransactionWatch);
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(new p.Query(strings as string[], args, handler))) : inner(strings, ...args);

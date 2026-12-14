@@ -1,7 +1,7 @@
 // Live queries of one client with the same statement, parameters and identity share one subscription, and each handle is still its own: its data, events, readers, counts and end. A database of its own, whose worker these tests restart.
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, test } from "node:test";
-import { LiveError, type LiveQuery, Postgres, type RowEvent, type StandardQueryV1 } from "../src/index.ts";
+import { liveChannel, LiveError, type LiveQuery, type LiveTrace, Postgres, postgres, type RowEvent, type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
@@ -10,6 +10,12 @@ const skip = await liveSkip(url);
 const dbUrl = (name: string) => Object.assign(new URL(url!), { pathname: `/${name}` }).href;
 
 type Message = { id: number; body: string };
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+}
 
 /** A Standard Query of one room's messages, as a query library would make it. */
 type Room = StandardQueryV1<{ room: number }, Message[], "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "many"; readonly ordered: true } } };
@@ -33,7 +39,7 @@ const roomQuery = (): Room =>
 describe("live queries shared within a client", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   let db: Postgres;
-  const server = async () => JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { subscriptions: number; queries: number; worker: number };
+  const server = async () => JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { subscriptions: number; queries: number; worker: number; reruns: number };
   /** Waits for the worker to hold this many subscriptions: an unsubscribe reaches it between the records it decodes. */
   const subscriptions = async (n: number) => {
     for (let t = 0; t < 500; t++) {
@@ -43,6 +49,16 @@ describe("live queries shared within a client", { skip }, () => {
     assert.equal((await server()).subscriptions, n);
   };
   const text = "select id, body from chat where room = $1 order by id";
+
+  /** Wait for an event-only consumer's initial result without introducing a second live query. */
+  function starting() {
+    const ready = gate();
+    const listen = (event: unknown) => {
+      if ((event as LiveTrace).event === "start") ready.resolve();
+    };
+    liveChannel.subscribe(listen);
+    return { ready: ready.promise, [Symbol.dispose]() { liveChannel.unsubscribe(listen); } };
+  }
 
   before(async () => {
     await dropWithWorker(admin, "kyber_test_share");
@@ -131,6 +147,279 @@ describe("live queries shared within a client", { skip }, () => {
     assert.deepEqual(first.data.map((r) => r.id), [1, 2, 6, 7]);
     assert.ok(first.runCount > second.runCount || first.runCount === second.runCount + 1);
     await Promise.all([first.close(), second.close()]);
+    await subscriptions(0);
+  });
+
+  test("leaving both loops on a reserved query closes only the stream's watch", { timeout: 15000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const reserved = await sql.reserve();
+    try {
+      const q = reserved<Message[]>`select id, body from chat where room = 1 order by id`;
+      await using live = await q.watch();
+      const fromHandle = (async () => {
+        for await (const e of live) return e;
+      })();
+      using start = starting();
+      const fromQuery = (async () => {
+        for await (const e of q.changes()) return e;
+      })();
+      await start.ready;
+      await subscriptions(1);
+      await db.query("insert into chat values (4, 1, 'd')");
+      const [a, b] = await Promise.all([fromHandle, fromQuery]);
+      assert.deepEqual(a?.row, { id: 4, body: "d" });
+      assert.deepEqual(a, b);
+      await db.query("insert into chat values (5, 1, 'e')");
+      await live.sync();
+      assert.deepEqual(live.data.map((r) => r.id), [1, 2, 4, 5]);
+    } finally {
+      reserved.release();
+    }
+    await subscriptions(0);
+  });
+
+  test("a late watch catches up to a change stream even with the listener stopped", { timeout: 30000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = ${1} order by id`;
+    const key = (row: Message) => row.id;
+    using start = starting();
+    const events = q.changes({ key })[Symbol.asyncIterator]();
+    const first = events.next();
+    await start.ready;
+    const paused = gate();
+    const resume = gate();
+    faults.listen = () => {
+      paused.resolve();
+      return resume.promise;
+    };
+    try {
+      await paused.promise;
+      await db.query("insert into chat values (4, 1, 'd')");
+      const before = await server();
+      const seen: number[][] = [];
+      await using watch = await q.watch({ key, onValue: (rows) => seen.push(rows.map((r) => r.id)) });
+      await watch.sync();
+      assert.equal((await first).value.row.id, 4);
+      assert.deepEqual(watch.initialData.map((r) => r.id), [1, 2, 4]);
+      assert.deepEqual(seen, []);
+      const caught = await server();
+      await using late = await q.watch({ key });
+      const changes = late[Symbol.asyncIterator]();
+      await subscriptions(1);
+      assert.equal(before.subscriptions, 1);
+      assert.deepEqual(late.initialData, watch.data);
+      assert.equal(late.runCount, 1);
+      assert.equal(typeof caught.reruns, "number");
+      assert.equal((await server()).reruns, caught.reruns);
+      await db.query("insert into chat values (5, 1, 'e')");
+      await late.sync();
+      assert.equal((await changes.next()).value.row.id, 5);
+      assert.deepEqual(seen, [[1, 2, 4, 5]]);
+      await watch.close();
+      await events.return!();
+      await db.query("insert into chat values (6, 1, 'f')");
+      await late.sync();
+      assert.equal((await changes.next()).value.row.id, 6);
+      assert.equal(seen.length, 1);
+      assert.equal(late.repairCount, 0);
+    } finally {
+      faults.listen = undefined;
+      resume.resolve();
+      await events.return!();
+    }
+    await subscriptions(0);
+  });
+
+  test("concurrent joins partition a run of commits into one seed and its exact suffix", { timeout: 30000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = 1 and id >= 10 order by id`;
+    const readers: Promise<LiveQuery<Message[]>>[] = [];
+    const histories: number[][] = [];
+    const additions: number[][] = [];
+    const delivered: number[] = [];
+    await using first = await q.watch({ onValue: (rows) => delivered.push(rows.length) });
+    using start = starting();
+    const streamed = (async () => {
+      const ids: number[] = [];
+      for await (const e of q.changes()) {
+        assert.equal(e.kind, "added");
+        ids.push(e.row.id);
+        if (e.row.id === 34) break;
+      }
+      return ids;
+    })();
+    await start.ready;
+    try {
+      for (let i = 0; i < 24; i++) {
+        const write = db.query("insert into chat values ($1, 1, 'x')", [10 + i]);
+        const sizes: number[] = [];
+        const ids: number[] = [];
+        histories.push(sizes);
+        additions.push(ids);
+        readers.push(q.watch({ onValue: (rows) => sizes.push(rows.length) }), q.watch({ onAdded: (e) => ids.push(e.row.id) }));
+        await write;
+      }
+      const handles = await Promise.all(readers);
+      await db.query("insert into chat values (34, 1, 'last')");
+      await first.sync();
+      await Promise.all(handles.map((h) => h.sync()));
+      await subscriptions(1);
+      const expected = Array.from({ length: 25 }, (_, j) => j + 10);
+      assert.deepEqual(await streamed, expected);
+      for (const [i, h] of handles.entries()) {
+        const round = Math.floor(i / 2);
+        const seed = h.initialData.length;
+        assert.ok(seed >= round && seed <= 24);
+        assert.deepEqual(h.initialData.map((r) => r.id), expected.slice(0, seed));
+        // One delivery may cover several commits. Every row still belongs to exactly one side of the join.
+        if (i % 2) assert.deepEqual(additions[round], expected.slice(seed));
+        else assert.deepEqual(histories[round], delivered.filter((size) => size > seed));
+        assert.deepEqual(h.data.map((r) => r.id), expected);
+        assert.equal(h.repairCount, 0);
+      }
+    } finally {
+      await Promise.all(readers.map(async (r) => (await r).close()));
+    }
+  });
+
+  test("a change stream owns only its loop, including return during a pending read", { timeout: 15000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql.unsafe<Message[]>(text, [1]);
+    const stream = q.changes();
+    const unopened = stream[Symbol.asyncIterator]();
+    await unopened.return!();
+    await subscriptions(0);
+    using start = starting();
+    const idle = stream[Symbol.asyncIterator]();
+    const pending = idle.next();
+    await start.ready;
+    await idle.return!();
+    assert.equal((await pending).done, true);
+    await subscriptions(0);
+    using again = starting();
+    const one = (async () => {
+      for await (const e of stream) return e;
+    })();
+    await again.ready;
+    await db.query("insert into chat values (4, 1, 'd')");
+    assert.equal((await one)?.row.id, 4);
+    await subscriptions(0);
+  });
+
+  test("aborting a separate change stream wakes a pending read and leaves the watch open", { timeout: 15000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
+    await using live = await q.watch();
+    const cancel = new AbortController();
+    using start = starting();
+    const stream = q.changes({ share: false, signal: cancel.signal })[Symbol.asyncIterator]();
+    const pending = stream.next();
+    await start.ready;
+    await subscriptions(2);
+    cancel.abort();
+    assert.equal((await pending).done, true);
+    await subscriptions(1);
+    await db.query("insert into chat values (4, 1, 'd')");
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.id), [1, 2, 4]);
+  });
+
+  test("abort before opening, return while opening and a slow reader release only their own handles", { timeout: 15000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
+    await using active = await q.watch();
+    const signal = AbortSignal.abort(Error("cancelled"));
+    await assert.rejects(q.changes({ signal })[Symbol.asyncIterator]().next(), /cancelled/);
+    const opening = q.changes()[Symbol.asyncIterator]();
+    const pending = opening.next();
+    await opening.return!();
+    assert.equal((await pending).done, true);
+    using start = starting();
+    const slow = q.changes()[Symbol.asyncIterator]();
+    const next = slow.next();
+    await start.ready;
+    try {
+      await db.query("insert into chat values (4, 1, 'd')");
+      assert.equal((await next).value.row.id, 4);
+      faults.readerMaxBytes = 1;
+      await db.query("insert into chat values (5, 1, 'e')");
+      await active.sync();
+      assert.deepEqual(active.data.map((r) => r.id), [1, 2, 4, 5]);
+      await active.close();
+      // No pending next() to receive the error: the loop must already have released its watch.
+      await subscriptions(0);
+      await assert.rejects(slow.next(), /fell behind/);
+    } finally {
+      faults.readerMaxBytes = undefined;
+      await slow.return!();
+    }
+  });
+
+  test("a late join after lost deliveries starts at the recovered result, without replaying it", { timeout: 30000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
+    const key = (row: Message) => row.id;
+    const seen: string[][] = [];
+    await using watch = await q.watch({ key, onValue: (rows) => seen.push(rows.map((r) => r.body)) });
+    const batches = watch.batches()[Symbol.asyncIterator]();
+    using start = starting();
+    const changes = q.changes({ key })[Symbol.asyncIterator]();
+    const pending = changes.next();
+    await start.ready;
+    const paused = gate();
+    const resume = gate();
+    faults.listen = () => {
+      paused.resolve();
+      return resume.promise;
+    };
+    try {
+      await paused.promise;
+      const { worker } = await server();
+      await db.query("select pg_terminate_backend($1, 5000)", [worker]);
+      await db.query("update chat set body = 'B' where id = 2");
+      await db.query("delete from chat where id = 1");
+      const joining = q.watch({ key });
+      resume.resolve();
+      await using late = await joining;
+      const next = late[Symbol.asyncIterator]();
+      assert.deepEqual(late.initialData, [{ id: 2, body: "B" }]);
+      const recovered = (await batches.next()).value;
+      assert.equal(recovered.resynced, true);
+      assert.deepEqual(recovered.value, late.initialData);
+      assert.deepEqual([(await pending).value, (await changes.next()).value], recovered.events);
+      await db.query("insert into chat values (4, 1, 'd')");
+      await late.sync();
+      assert.equal((await next.next()).value.row.id, 4);
+      assert.equal((await changes.next()).value.row.id, 4);
+      assert.deepEqual(seen, [["B"], ["B", "d"]]);
+      await subscriptions(1);
+    } finally {
+      resume.resolve();
+      faults.listen = undefined;
+      await changes.return!();
+    }
+  });
+
+  test("a throwing watch callback does not stop the query's change stream", { timeout: 15000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
+    const errors: unknown[] = [];
+    await using bad = await q.watch({ onValue: () => { throw Error("callback"); }, onError: (e) => errors.push(e) });
+    using start = starting();
+    const events = q.changes()[Symbol.asyncIterator]();
+    try {
+      const next = events.next();
+      await start.ready;
+      await db.query("insert into chat values (4, 1, 'd')");
+      assert.equal((await next).value.row.id, 4);
+      await assert.rejects(bad.sync(), /callback/);
+      assert.equal(errors.length, 1);
+      assert.equal(bad.status, "error");
+      await db.query("insert into chat values (5, 1, 'e')");
+      assert.equal((await events.next()).value.row.id, 5);
+    } finally {
+      await events.return!();
+    }
     await subscriptions(0);
   });
 

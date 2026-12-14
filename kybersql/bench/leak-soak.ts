@@ -493,6 +493,33 @@ const scenarios: Scenario[] = [
     return st.sql.unsafe(text).watch({ key: (r: { id: number }) => r.id, onChanged: () => void st.seen++ });
   }),
   {
+    // One long-lived handle and signal. Repeatedly add watches and stop idle change streams.
+    name: "compat-shared-readers",
+    async setup(c, st) {
+      await table(c, "lk_readers", 20);
+      st.sql = postgres(c.url, { max: 4, onnotice: () => {} });
+      st.query = st.sql`select id, n from lk_readers order by id`;
+      st.live = await st.query.watch();
+      st.signal = new AbortController().signal;
+    },
+    async round(_c, st) {
+      await Promise.all(Array.from({ length: 8 }, async () => {
+        const stream = st.query.changes({ signal: st.signal })[Symbol.asyncIterator]();
+        const pending = stream.next();
+        await using watch = await st.query.watch({ signal: st.signal });
+        await watch.sync();
+        await stream.return();
+        if (!(await pending).done) throw new Error("Unexpected change on an idle stream");
+      }));
+      if (getEventListeners(st.signal, "abort").length) throw new Error("An abort listener outlived its handle");
+      return 16;
+    },
+    async done(_c, st) {
+      await st.live.close();
+      await st.sql.end();
+    },
+  },
+  {
     // The postgres.js-compatible sql: live queries with typed parameters, started and closed, whose texts are cast where postgres.js types a value.
     name: "compat-churn",
     async setup(c, st) {

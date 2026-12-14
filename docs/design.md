@@ -558,6 +558,30 @@ The 8 were older than the mask's 64 bits by the time a proof came. With a synchr
 
 The visibility rules below apply: a commit the worker decodes is skipped for a subscription whose snapshot already shows it, and a registration reports every recent commit its snapshot does not show.
 
+## Joining a running query
+
+For a snapshot and the changes that follow it, open the iterator before the next `await`:
+
+```ts
+const query = sql`select id, title from todos order by id`;
+await using live = await query.watch({ key: row => row.id });
+const batches = live.batches()[Symbol.asyncIterator]();
+const snapshot = live.initialData;
+const next = await batches.next();
+```
+
+The client already holds the latest rows, even if the first reader asked only for `.changes()`. A late reader waits for the subscription to catch up to a fresh WAL position. Readers arriving during that wait join the next round. If the worker restarts, the client waits for the replacement result.
+
+The driver decodes the rows and attaches the reader without yielding. Concurrent commits may already be in the snapshot. A normal join needs no rerun or edit history.
+
+| Reader | First result | After a lost stream |
+| --- | --- | --- |
+| `query.watch({ onValue })` | On the handle as `initialData` | Calls `onValue` if the result changed |
+| `query.changes()` | Omitted, including writes visible at startup | Emits the edits from the last result to the recovered one |
+| `live.batches()` | On the handle as `initialData` | Delivers a batch with `resynced: true`, even without edits |
+
+Separate calls share the server subscription by default, but each has its own starting point and decoded rows. Applying a separately opened change stream to an earlier snapshot can skip or repeat edits. A change stream describes result differences, not a record of every commit.
+
 ## Commits and snapshots
 
 Each run has a snapshot, shared by its batch, and each commit the worker decodes either is shown by a query's last snapshot, and skipped, or reaches it, and makes it dirty. So no commit is missed between two runs, and none counts twice.
