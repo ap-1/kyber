@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
@@ -309,16 +309,22 @@ test("a commit a batch's snapshot does not show, which writes what a run in that
   }
 });
 
-test("a commit a batch's snapshot does not show, which writes a joined table's row that a probe in that batch reads for the first time, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, async (t) => {
+/**
+ * A commit the batch's snapshot does not show writes the org a probe in that batch reads for the first time. Made while
+ * the batch stops before it catches up (`catch_up_pause`), it renames the org, and the catch-up reads it before the
+ * probe. Made while the probe stops before it reads (`probe_pause`), it inserts the org the probe then finds missing:
+ * it met none of the probe's WatchLocks, no row the query holds names that org, and its frame comes after the batch.
+ */
+const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => async (t: TestContext) => {
+  const missing = pause === "probe_pause";
   const admin = new Postgres(url!, { max: 1 });
-  const name = "kyber_test_probed";
   try {
-    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.catch_up_pause', true) as setting")) as [{ setting: string | null }];
+    const [{ setting }] = (await admin.query<{ setting: string | null }>(`select current_setting('kyber.${pause}', true) as setting`)) as [{ setting: string | null }];
     if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
-    // Each batch that catches up stops first, after its snapshot: a commit made then is one the snapshot does not show, and the catch-up reads it before the batch's probes.
-    await admin.query(`alter database ${name} set kyber.catch_up_pause = 1000`);
+    // Each batch stops after its snapshot, before it catches up or before its probes read: a commit made then is one the snapshot does not show.
+    await admin.query(`alter database ${name} set kyber.${pause} = 1000`);
     const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
     try {
       await db.query("create extension kyber");
@@ -342,24 +348,24 @@ test("a commit a batch's snapshot does not show, which writes a joined table's r
         await first.sync({ timeout: 30_000 });
       }
       assert.ok(n < 20, "the statement's changes were never probed");
-      /** The worker's stops before a batch catches up, counted from its start, or 0. */
+      /** The worker's stops, counted from its start, or 0 while it is not stopped. */
       const stop = async () => {
         const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
-        return Number(/^kyber\.catch_up_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+        return row?.query.startsWith(`kyber.${pause} `) ? Number(row.query.slice(pause.length + 7)) : 0;
       };
-      // Each owner's query is new, so no probe has read an org for it since its run: its first change moves a row to an org, and while the batch that probes it is stopped, that org is renamed.
+      // Each owner's query is new, so no probe has read an org for it since its run: its first change moves a row to an org, and while the batch that probes it is stopped, that org is renamed, or inserted.
       for (const owner of [1, 2, 3, 4]) {
         const live = await scan.watch<{ id: number; name: string }>(text, [owner], { key: (r) => r.id });
         await live.sync({ timeout: 30_000 });
-        const org = 100 + owner;
+        const org = (missing ? 3000 : 100) + owner;
         const before = await stop();
         await db.query("update item set org = $1 where id = $2", [org, owner]);
         let at = 0;
         for (let i = 0; i < 2000 && (at = await stop()) <= before; i++) await sleep(10);
-        assert.ok(at > before, "the worker never stopped before a batch's catch-up");
-        await db.query("update org set name = 'renamed' where id = $1", [org]);
+        assert.ok(at > before, `the worker never stopped (${pause})`);
+        await db.query(missing ? "insert into org values ($1, 'renamed')" : "update org set name = 'renamed' where id = $1", [org]);
         await live.sync({ timeout: 30_000 });
-        assert.deepEqual(live.data, await scan.query(text, [owner]), `owner ${owner}: the rename after the probe's snapshot reached the query`);
+        assert.deepEqual(live.data, await scan.query(text, [owner]), `owner ${owner}: the org written after the probe's snapshot reached the query`);
         assert.deepEqual(live.data.find((r) => r.id === owner), { id: owner, name: "renamed" });
         await live.close();
       }
@@ -371,4 +377,8 @@ test("a commit a batch's snapshot does not show, which writes a joined table's r
   } finally {
     await admin.end();
   }
-});
+};
+
+test("a commit a batch's snapshot does not show, which writes a joined table's row that a probe in that batch reads for the first time, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, probedFirst("catch_up_pause", "kyber_test_probed"));
+
+test("a commit made while a probe waits to read, which inserts the joined row the probe then finds missing, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, probedFirst("probe_pause", "kyber_test_probed_late"));
