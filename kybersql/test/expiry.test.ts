@@ -554,7 +554,8 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await admin.query("select pg_log_backend_memory_contexts($1)", [pid]);
     let used = -1;
     await until("the sweeper's memory contexts logged", 5000, async () => {
-      const m = new RegExp(`\\[${pid}\\][^\\n]*level: 1; TopMemoryContext: [^\\n]*?(\\d+) used`).exec(readFileSync(server.log, "utf8").slice(start));
+      // Its level is 0 before Postgres 18, and 1 from it.
+      const m = new RegExp(`\\[${pid}\\][^\\n]*level: [01]; TopMemoryContext: [^\\n]*?(\\d+) used`).exec(readFileSync(server.log, "utf8").slice(start));
       used = m ? Number(m[1]) : -1;
       return used >= 0;
     });
@@ -565,19 +566,23 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await admin.query("create table ex_long_locked (ends timestamptz)");
     await admin.query("create index on ex_long_locked (ends)");
     await admin.query("select kyber.expiry('ex_long_locked', 'ends')");
-    const holder = client(server.url, { max: 1 });
-    const locked = (ms: number) =>
-      holder.transaction(async (tx) => {
-        await tx.query("lock table ex_long_locked in access exclusive mode");
-        await sleep(ms);
-      });
-    // The first wait's allocations are kept for the next ones.
-    await locked(2500);
-    const before = await sweeperTopMemory();
-    // Five sweeps or so, each passing the table over after the lock timeout.
-    await locked(5500);
-    assert.equal(await sweeperTopMemory(), before, "the sweeper's TopMemoryContext held more after the table was passed over again and again");
-    await admin.query("select kyber.expiry('ex_long_locked', null)");
+    // Ended whatever happens: a table left expiring keeps this database's sweeper, which the test of one slot needs free.
+    try {
+      const holder = client(server.url, { max: 1 });
+      const locked = (ms: number) =>
+        holder.transaction(async (tx) => {
+          await tx.query("lock table ex_long_locked in access exclusive mode");
+          await sleep(ms);
+        });
+      // The first wait's allocations are kept for the next ones.
+      await locked(2500);
+      const before = await sweeperTopMemory();
+      // Five sweeps or so, each passing the table over after the lock timeout.
+      await locked(5500);
+      assert.equal(await sweeperTopMemory(), before, "the sweeper's TopMemoryContext held more after the table was passed over again and again");
+    } finally {
+      await admin.query("select kyber.expiry('ex_long_locked', null)");
+    }
   });
 
   test("a row a foreign key holds stays, and the rest go: a connection referenced without a cascade holds its proxy alone", async () => {
