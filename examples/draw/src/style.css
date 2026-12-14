@@ -1,15 +1,14 @@
-/* The shared canvas fills the window 14px in from each edge, with its toolbar inside its top edge. */
+/* The shared canvas fills the window, with its toolbar floating inside its top edge. */
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body {
-  padding: 14px;
   overflow: hidden;
   color-scheme: light;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-  background: #f4f4f3;
+  background: #fff;
   overscroll-behavior: none;
 }
-.app { position: relative; height: 100%; overflow: hidden; border-radius: 14px; background: #fff; box-shadow: inset 0 0 0 1px #e4e4e2; }
+.app { position: relative; height: 100%; overflow: hidden; background: #fff; }
 /* Over the canvas: only the controls take the pointer, so a stroke can start in the gaps between them. */
 .bar { position: absolute; top: 10px; left: 10px; right: 10px; z-index: 2; display: flex; flex-wrap: wrap; gap: 10px; pointer-events: none; }
 .bar > * { pointer-events: auto; }
