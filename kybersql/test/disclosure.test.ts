@@ -61,7 +61,8 @@ describe("what kyber.server() shows of another role's statements", { skip }, () 
     }
   });
 
-  const text = `select id from dz where note <> '${secret}' order by id`;
+  // A table read whole whichever way the worker learns of commits: a sequential scan, whose OR no read set term or filter weighs.
+  const text = `select id from dz where note <> '${secret}' or id < 0`;
 
   test("a statement's text and tables reach only who pg_stat_activity would show them to", async () => {
     const live = await as(A).watch<{ id: number }>(text);

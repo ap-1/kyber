@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres, type Transaction } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -20,6 +20,8 @@ describe("tracked unlogged tables", { skip }, () => {
   const sql = new Postgres(db, { max: 4 });
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
   let preloaded = false;
+  /** On the commit ring, which reads a write to an unlogged table from the heap as it reads a logged table's: no trigger is any part of it. */
+  let ring = false;
   before(async () => {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
@@ -27,6 +29,7 @@ describe("tracked unlogged tables", { skip }, () => {
     for (const setting of ["kyber.delta_probation = 0", "kyber.delta_check_seconds = 0", "kyber.delta_scrub_share = 0"]) await admin.query(`alter database ${name} set ${setting}`);
     await sql.query("create extension kyber");
     preloaded = (await server()).preloaded;
+    ring = await onRing(sql);
   });
   after(async () => {
     try {
@@ -64,6 +67,13 @@ describe("tracked unlogged tables", { skip }, () => {
 
   test("an unlogged table is refused until kyber.track tracks it, with the call that does", async () => {
     await sql.query("create unlogged table u0 (id int primary key, v int)");
+    if (ring) {
+      // Live untracked, as a logged table is.
+      await scenario([], "select id, v from u0 order by id", ["insert into u0 values (1, 1)", "update u0 set v = 2 where id = 1"]);
+      await sql.query("select kyber.track('u0')");
+      await scenario([], "select id, v from u0 order by id", ["insert into u0 values (2, 1)", "delete from u0 where id = 1"]);
+      return;
+    }
     await assert.rejects(sql.watch("select id, v from u0", []), (e) => e instanceof LiveError && /u0, an unlogged table, .*select kyber\.track\('public\.u0'\) tracks it/.test(e.message));
     await sql.query("select kyber.track('u0')");
     await scenario([], "select id, v from u0 order by id", ["insert into u0 values (1, 1)", "update u0 set v = 2 where id = 1"]);
@@ -138,7 +148,9 @@ describe("tracked unlogged tables", { skip }, () => {
     assert.equal(b.reruns + b.deltas, a.reruns + a.deltas, "no write reached either query");
     assert.ok(b.tracked!.queued >= a.tracked!.queued + 6, "every transaction's rows went through shared memory");
     assert.equal(b.tracked!.whole, a.tracked!.whole);
-    assert.equal(b.tracked!.waiting, 0, "and the worker took every one");
+    // The ring carries the rows itself, and the worker lets go of what the triggers queued once a second (sweep_tracked).
+    for (let i = 0; ring && i < 60 && (await server()).tracked!.waiting > 0; i++) await sleep(50);
+    assert.equal((ring ? await server() : b).tracked!.waiting, 0, "and the worker took every one");
     await sql.query("update u4 set who = 'moved' where who = 'w1'");
     await sql.query("delete from u3 where id = 401");
     await keyed.sync();
@@ -198,6 +210,13 @@ describe("tracked unlogged tables", { skip }, () => {
     const live = new Reader(await sql.watch<{ id: number }>("select id from u5 order by id", []));
     await live.next();
     await sql.query("alter table u5 disable trigger kyber_capture");
+    if (ring) {
+      // The worker does not need the trigger: the query goes on, and another is taken.
+      await sql.query("insert into u5 values (1)");
+      assert.deepEqual((await live.next()).value, [{ id: 1 }]);
+      await scenario([], "select id from u5 order by id", ["insert into u5 values (2)", "delete from u5 where id = 1"]);
+      return;
+    }
     await assert.rejects(live.next(), (e) => e instanceof LiveError && /u5, an unlogged table/.test(e.message));
     await sql.query("insert into u5 values (1)");
     await assert.rejects(sql.watch("select id from u5", []), (e) => e instanceof LiveError && /kyber\.track/.test(e.message));

@@ -238,8 +238,26 @@ describe("on a server of its own", { skip }, () => {
     // From Postgres 19 a slot switches logical WAL on at replica, so only minimal is too low there.
     const probe = new Postgres(server.url, { max: 1 });
     const replicaWorks = Number((await probe.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) >= 190000;
+    const ring = (JSON.parse((await probe.query<{ c: string }>("select kyber.core_info() as c"))[0]!.c) as { core_hooks: boolean }).core_hooks;
     await probe.end();
-    server.restart(replicaWorks ? { wal_level: "minimal", max_wal_senders: "0" } : { wal_level: "replica" });
+    if (ring) {
+      // On the commit ring a live query reads no WAL: at replica it starts and hears a write. Decoding the WAL instead still needs logical WAL, and says so.
+      server.restart({ wal_level: "replica" });
+      const db = new Postgres(server.url, { max: 2 });
+      try {
+        await db.query("drop table if exists low");
+        await db.query("create table low (id int primary key)");
+        const live = await db.watch<{ id: number }>("select id from low order by id");
+        await db.query("insert into low values (1)");
+        await live.sync();
+        assert.deepEqual(live.data, [{ id: 1 }]);
+        await live.close();
+        await db.query("drop table low");
+      } finally {
+        await db.end();
+      }
+    }
+    server.restart({ ...(replicaWorks ? { wal_level: "minimal", max_wal_senders: "0" } : { wal_level: "replica" }), ...(ring ? { "kyber.core_mode": "logical" } : {}) });
     const db = new Postgres(server.url, { max: 2 });
     try {
       await assert.rejects(db.watch("select 1 as one"), (e) => e instanceof LiveError && /wal_level = logical/.test(e.message) && /restart/.test(e.message));
