@@ -4,7 +4,8 @@
 // indexed column; grow is one live query whose LIMIT a control row raises, the worker holding its
 // window; pages keeps a live query per page; slide is watchPages. Each mode's writes are spread over
 // the table (half past what is loaded) or all within what is loaded. Then one commit changes every
-// row loaded and as many past it: bulkMs is from its start until every loaded row shows it.
+// row loaded and as many past it: bulkMs is from its start until every loaded row shows it. Last, what
+// the worker holds per feed, over 100 feeds of one statement in each order.
 import assert from "node:assert/strict";
 import { createServer, connect } from "node:net";
 import postgres, { watchPages, type LiveFeed, type LivePages, type LiveQuery } from "../src/index.ts";
@@ -143,6 +144,19 @@ async function run(mode: Mode, hot: boolean) {
   for (const h of handles) await h.close();
 }
 
+// What the worker holds per feed, 100 feeds of one statement: each opened with a page of 100, then each loaded to 1,000.
+async function many(ordered: boolean) {
+  const text = ordered ? "select * from items order by rank desc" : "select * from items";
+  const before = await held();
+  const feeds: LiveFeed<Row>[] = [];
+  for (let i = 0; i < 100; i++) feeds.push(await read.feed<Row>(text, { pageSize: size }));
+  const opened = await held();
+  for (const f of feeds) for (let page = 1; page < 10; page++) assert.equal(await f.loadMore(), true);
+  const loaded = await held();
+  console.log(JSON.stringify({ mode: "many", ordered, feeds: feeds.length, perFeed: Math.round((opened - before) / feeds.length), perLoadedRow: Number(((loaded - opened) / feeds.length / (9 * size)).toFixed(1)) }));
+  for (const f of feeds) await f.close();
+}
+
 try {
   await admin.unsafe("create database " + db);
   await writer`create extension kyber`;
@@ -154,6 +168,7 @@ try {
   await (await read`select id from items where id = 0`.watch()).close();
   const modes = (process.env.PAGES_MODES ?? "feed,ordered,grow,pages,slide").split(",") as Mode[];
   for (const mode of modes) for (const hot of [false, true]) await run(mode, hot);
+  if (process.env.PAGES_MANY !== "0") for (const ordered of [false, true]) await many(ordered);
 } finally {
   await Promise.all([writer.end(), read.end()]);
   relay.close();
