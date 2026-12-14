@@ -820,7 +820,7 @@ A feed's order is the statement's `ORDER BY`, then the driving table's key, whic
 
 ### What the worker keeps
 
-For each page the client loaded, the worker keeps one place: the sort values and key of the page's last row. In a statement's own order, it also keeps a hash of each loaded key, in a 16-byte entry. A change can move a row out of what is loaded without saying where it was, and the hash says whether it was loaded. `kyber.max_worker_memory` counts both. A feed whose reads take the worker past it is told, and ends, as a query that grows does.
+For each page the client loaded, the worker keeps one place: the sort values and key of the page's last row. In a statement's own order, it also keeps a hash of each loaded key, in a 16-byte entry. The feeds of one statement, role and settings share its classification and the statements it plans, as live queries do. A change can move a row out of what is loaded without saying where it was, and the hash says whether it was loaded. `kyber.max_worker_memory` counts both. A feed whose reads take the worker past it is told, and ends, as a query that grows does.
 
 ### Reads, cut by visibility
 
@@ -866,6 +866,18 @@ A feed starts over when its classification goes stale, after DDL or an invalidat
 ### Refused, with the reason
 
 A feed takes what the delta path takes, on one table, with no `LIMIT`, aggregate, `GROUP BY` or window function. Each `ORDER BY` value needs a binary form and a btree operator. Anything else is refused with the reason, as is a feed on a standby, whose worker does not decode the WAL itself. To page through a join, use [`watchPages`](#live-windows).
+
+### Beside Neon's on-demand subscriptions
+
+Neon's proposed on-demand subscriptions ([neondatabase/neon-pkgs#1363](https://github.com/neondatabase/neon-pkgs/pull/1363) and [neondatabase/neon-pkgs#1367](https://github.com/neondatabase/neon-pkgs/pull/1367), open on 2026-12-13) cut each page's read into the stream by a sequence number, as a feed's read is cut by its place in the stream. Where the work happens differs:
+
+| | Kyber's live feeds | Neon's on-demand subscriptions |
+| --- | --- | --- |
+| Order | The statement's `ORDER BY`, by its own operators and collations, in the server | Columns of six types, by code point, compared in the browser, or a comparator the app writes |
+| A change to a row not loaded | Let go in the worker | Sent |
+| A commit that changes more rows than are loaded | One read of what is loaded | Every change sent |
+| A loaded row deleted | A feed's range shrinks, and `watchPages` refills its window from Postgres | The range shrinks, with no refill |
+| The statement | One table, its `ORDER BY` the feed's order | No `ORDER BY`, `LIMIT` or `OFFSET`; each page's own query orders and limits it |
 
 ## Live windows
 

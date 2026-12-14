@@ -251,7 +251,7 @@ await messages.loadAll();   // every row left
 A feed is in the query's ORDER BY. Ties go to the table's key, in the direction of the last ORDER BY item, so an index on `(sent_at, id)` serves the feed above. With no ORDER BY, a feed is in its key's order.
 
 - **What is loaded** is always the first rows of that order. A commit that moves a row past the last one loaded takes it out of `data`, and one that moves a row in adds it where it goes.
-- **The worker** holds none of the rows, only where each read ended.
+- **The worker** holds none of the rows: only where each read ended, and in a statement's own order a hash of each loaded key.
 - **`loadMore(rows)`** resolves `false` once nothing is left, and `complete` says the last row is loaded. From then on, a row added past it is loaded too.
 - **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `LIMIT`, aggregate or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
 
