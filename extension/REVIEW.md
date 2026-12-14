@@ -288,6 +288,15 @@ On the commit ring, a commit shows in snapshots once it leaves the proc array, a
   - A position taken for a commit after `RecordTransactionCommit` is `XactLastCommitEnd`.
   - A frame whose commit is not flushed waits in the worker, and nothing after it is read (`ring_held`).
 
+### What a frame says a transaction wrote
+
+A frame on the commit ring holds the rows the core patch's heapam hooks staged. It says what a transaction wrote only if every function that writes or takes back a row stages it.
+
+- **Taught by:** Postgres's `heap_abort_speculative` takes back an upsert's insert when another session inserted the same key first. It staged nothing, so the frame carried an insert that never committed, and a kept aggregate counted the row. In the ephemeral chaos bench, the count of a room whose rows are written in pairs went odd under concurrent upserts (6661c5f4). Redo already staged that take-back, since it replays a delete record.
+- **Check:**
+  - Both builds of the patched Postgres run `scripts/check-core-hooks.py`. It fails unless each function of `heapam.c` that logs an insert, a delete or a multi-insert, or calls `log_heap_update`, calls a `KyberRingRecord*` hook.
+  - A function that changes a row in a way those records don't name stages it by hand, and goes into the script.
+
 ### What a probe reads
 
 A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, the probe's WatchLocks go in beside its last run's.
