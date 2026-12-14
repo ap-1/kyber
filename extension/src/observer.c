@@ -1424,12 +1424,13 @@ observe(PlanState *node)
 		CapHookState *st = h->state;
 		int			i;
 
-		if (st != NULL && st->use_qual && !st->qual_recorded)
+		/* On the commit ring a scan is hooked for its Limit's watermark alone: it records no read set. */
+		if (st != NULL && st->use_qual && !st->qual_recorded && !cap_core_mode)
 		{
 			record_qual_range(h->rel, (ScanState *) node, heap);
 			st->qual_recorded = true;
 		}
-		for (i = 0; i < h->nsources && !h->rel->coarse; i++)
+		for (i = 0; i < h->nsources && !h->rel->coarse && !cap_core_mode; i++)
 		{
 			ScanKey		keys;
 			Relation	index;
@@ -1453,7 +1454,8 @@ observe(PlanState *node)
 		{
 			TupleTableSlot *scanslot = ((ScanState *) node)->ss_ScanTupleSlot;
 
-			record_key(h->rel, scanslot);
+			if (!cap_core_mode)
+				record_key(h->rel, scanslot);
 			if (h->wm_limit != NULL && st != NULL && st->wm_active && st->wm_att > 0 &&
 				scanslot != NULL && !TupIsNull(scanslot))
 			{
@@ -1826,9 +1828,13 @@ instrument(PlanState *ps, void *context)
 			 * up to the last row's value in the first index column whose rows are not all equal, and
 			 * no further: a row past it sorts after the Nth. Without keys the watermark is the range
 			 * read; with them it narrows the range the scan recorded, a cursor's page to a window.
+			 * On the commit ring, the statement's own Limit's watermark is one more term of its scan's
+			 * filter (kyber_capture_hybrid_filter): the scan locked the index's leaf pages it read, and a
+			 * row past the watermark on one of them is in no window but a run's after a row of the
+			 * window leaves it, which reaches the query by the row that left.
 			 */
-			if (!cap_core_mode && kyber_qual_capture &&
-				ps == eh->root &&
+			if (kyber_qual_capture &&
+				ps == eh->root && (!cap_core_mode || (ps == cap_hybrid_root && !cap_hybrid_root_ended)) &&
 				((Limit *) ps->plan)->limitOffset == NULL &&
 				outerPlanState(ps) != NULL &&
 				IsA(outerPlanState(ps), IndexScanState))
@@ -1873,7 +1879,7 @@ instrument(PlanState *ps, void *context)
 						{
 							NodeHook   *h;
 
-							hook_node((PlanState *) iss, rel, list_make1(iss), eh);
+							hook_node((PlanState *) iss, rel, cap_core_mode ? NIL : list_make1(iss), eh);
 							h = hash_search(node_hooks, &iss, HASH_FIND, NULL);
 							if (h != NULL && h->state != NULL)
 							{
@@ -4132,6 +4138,15 @@ void
 kyber_capture_begin_core(void)
 {
 	kyber_capture_reset();
+	if (node_hooks == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(PlanState *);
+		ctl.entrysize = sizeof(NodeHook);
+		ctl.hcxt = TopMemoryContext;
+		node_hooks = hash_create("kyber plan nodes", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
 	cap_cxt = AllocSetContextCreate(TopTransactionContext, "kyber capture", ALLOCSET_DEFAULT_SIZES);
 	cap_run_cxt = AllocSetContextCreate(cap_cxt, "kyber capture run", ALLOCSET_DEFAULT_SIZES);
 	generation = ++next_generation;
@@ -4535,6 +4550,29 @@ kyber_capture_refusal(void)
 	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active");
 }
 
+
+/*
+ * The watermark of the statement's own ORDER BY ... LIMIT N over this table's index scan, where the Limit filled its
+ * window with a row whose value is not NULL: a row past it sorts after the Nth (the Limit's case in instrument). NULL
+ * for none.
+ */
+static CapHookState *
+hybrid_watermark(const CapHybridScan *h)
+{
+	ListCell   *lc;
+
+	foreach(lc, cap_hooks)
+	{
+		CapHookState *st = lfirst(lc);
+
+		if (st->wm_active && st->rel != NULL && st->rel->relid == h->rel && !st->rel->coarse &&
+			st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT && st->wm_count > 0 &&
+			Max(st->wm_position, st->wm_rows_seen) >= st->wm_count && st->wm_has_last && !st->wm_last_null)
+			return st;
+	}
+	return NULL;
+}
+
 /*
  * The filters of the tables the run read, one for each table one scan read with terms it can weigh a row by, linked
  * by `next`, in `cxt`; NULL for none. A plan that called a function with a body of its own has none: the body reads
@@ -4546,6 +4584,7 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 	KyberHybridFilter *head = NULL;
 	KyberHybridFilter **tail = &head;
 	ListCell   *lc;
+	CapHookState *wm;
 
 	if (!cap_core_mode || !kyber_qual_capture || cap_hybrid_disqualified || cap_calls_bodies)
 		return NULL;
@@ -4564,7 +4603,8 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 		if (h->lossy)
 			for (int i = 0; i < h->nterms; i++)
 				h->terms[i].indexed = false;
-		if (h->tupdesc == NULL || (h->nterms == 0 && !h->empty))
+		wm = hybrid_watermark(h);
+		if (h->tupdesc == NULL || (h->nterms == 0 && !h->empty && wm == NULL))
 			continue;
 		old = MemoryContextSwitchTo(cxt);
 		f = (KyberHybridFilter *) palloc0(sizeof(KyberHybridFilter));
@@ -4573,9 +4613,27 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 		f->tupdesc = CreateTupleDescCopy(h->tupdesc);
 		f->empty_always = h->empty;
 		f->nterms = h->nterms;
+		if (wm != NULL)
+		{
+			KyberQualTerm *t;
+
+			f->terms = (KyberQualTerm *) palloc0(sizeof(KyberQualTerm) * (h->nterms + 1));
+			t = &f->terms[f->nterms++];
+			t->att = wm->wm_att;
+			t->coltype = wm->wm_coltype;
+			t->opfn = wm->wm_opfn;
+			t->coll = wm->wm_coll;
+			t->kind = 'v';
+			t->indexed = !h->lossy;
+			t->val_byval = wm->wm_typbyval;
+			t->val_len = wm->wm_typlen;
+			t->val = wm->wm_typbyval ? wm->wm_last : datumCopy(wm->wm_last, false, wm->wm_typlen);
+			fmgr_info_cxt(wm->wm_opfn, &t->flinfo, cxt);
+		}
 		if (h->nterms > 0)
 		{
-			f->terms = (KyberQualTerm *) palloc0(sizeof(KyberQualTerm) * h->nterms);
+			if (f->terms == NULL)
+				f->terms = (KyberQualTerm *) palloc0(sizeof(KyberQualTerm) * h->nterms);
 			for (int i = 0; i < h->nterms; i++)
 			{
 				KyberQualTerm *src = &h->terms[i];

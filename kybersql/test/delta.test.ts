@@ -2052,15 +2052,16 @@ describe("the delta path", { skip }, () => {
     const back = await sql.watch<{ id: number }>(down, [900], { key: (r) => r.id });
     await same(page, up, [100], () => sql.query("update cursor_page set body = 'x' where id = 500"), skipped, "a row past the page changes");
     await same(page, up, [100], () => sql.query("insert into cursor_page values (3000, 'new')"), skipped, "a row arrives at the end");
-    // On the commit ring a run locks the index and heap pages it read, not a window: a row below the page, on one of them, reaches the query, whose probe finds it past the window still.
-    await same(back, down, [900], () => sql.query("update cursor_page set body = 'y' where id = 300"), ring ? delta : skipped, "a row below a descending page changes");
+    // The row's heap page has no room for its new version, which takes a new index entry on a leaf page the ascending page's scan read. On the commit ring that page's filter weighs it by the window's last row, its LIMIT watermark, as logical decoding's read set does: it reaches neither page.
+    await same(back, down, [900], () => sql.query("update cursor_page set body = 'y' where id = 300"), skipped, "a row below a descending page changes");
     await heard(page, up, [100], "update cursor_page set body = 'z' where id = 103", "a row in the page changes");
     await heard(page, up, [100], "delete from cursor_page where id = 102", "a row leaves the page, and the next comes in");
     await heard(page, up, [100], "update cursor_page set id = 4000 where id = 104", "a row in the page moves past it");
     await heard(page, up, [100], "insert into cursor_page values (102, 'back')", "a row arrives inside the page");
+    await heard(page, up, [100], "delete from cursor_page where id = 101", "a row leaves the page an arrival pushed a row out of, and that row comes back");
     await heard(back, down, [900], "delete from cursor_page where id = 897", "a row leaves the descending page");
     await heard(back, down, [900], "update cursor_page set id = 897 where id = 600", "a row moves into the descending page");
-    assert.deepEqual((page.data as { id: number }[]).map((r) => r.id), [101, 102, 103, 105, 106]);
+    assert.deepEqual((page.data as { id: number }[]).map((r) => r.id), [102, 103, 105, 106, 107]);
     assert.deepEqual((back.data as { id: number }[]).map((r) => r.id), [899, 898, 897, 896, 895]);
     await page.close();
     await back.close();
