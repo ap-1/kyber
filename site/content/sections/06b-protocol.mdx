@@ -1,0 +1,68 @@
+---
+title: "Protocol"
+---
+
+## Protocol
+
+A live query is a sequence of plain SQL function calls over an ordinary Postgres connection, so any language with a Postgres driver can build a Kyber client without a separate transport or proxy. Start a subscription and read its initial result directly in `psql`:
+
+```sql
+select * from kyber.subscribe(
+  42,
+  'select id, title from todos where owner = $1 order by id',
+  array['ada']
+);
+--  id |      epoch      | lease
+-- ----+-----------------+-------
+--   2 | 850540149151332 |     1
+
+select * from kyber.next(42, 0, 2000, 850540149151332);
+--  seq | sub | body
+-- -----+-----+----------------------------------------------------------------------------------------------------------------------------------------------------
+--    4 |   2 | {"cols":[["id",23],["title",25]],"rows":[["1","Write the docs"]],"txids":[],"n":1,"digest":"1:2b0949cfb3d91156:2b0949cfb3d91156:2b0949cfb3d91156"}
+```
+
+After a commit modifies matching rows, calling `kyber.next()` with the last applied `seq` acknowledges earlier deliveries and returns only row edits:
+
+```sql
+select * from kyber.next(42, 4, 2000, 850540149151332);
+--  seq | sub | body
+-- -----+-----+----------------------------------------------------------------------------------------------------------------------------------------------------
+--    5 |   2 | {"edits":[["a",1,["2","Ship it"]]],"txids":["756"],"n":2,"digest":"2:6b9f45d7f5c99a2e:2b0949cfb3d91156:40960c1846108b78"}
+--    6 |   2 | {"edits":[["r",0],["a",0,["1","Write the quickstart"]]],"txids":["757"],"n":3,"digest":"2:a794340e8a3844c6:e7023816cc28cfbe:40960c1846108b78"}
+```
+
+### SQL functions
+
+A client implements six SQL functions in the `kyber` schema (`kybersql/src/live.ts` is the reference implementation):
+
+| Function | Returns | Purpose |
+| --- | --- | --- |
+| `kyber.subscribe(channel, query, params, settings, as_role)` | `id`, `epoch`, `lease` | Start a live query under explicit text parameters, session settings, and role |
+| `kyber.next(channel, after, wait_ms, epoch, until_lsn, for_sub)` | `seq`, `sub`, `body` | Long-poll for results and acknowledge deliveries up to `after` |
+| `kyber.unsubscribe(id)` | nothing | End a subscription |
+| `kyber.position()` | `pg_lsn` | Capture a flushed WAL position past visible commits for `sync()` |
+| `kyber.server()` | JSON text | Inspect worker state and slot-wait progress |
+| `kyber.log_standby_snapshot()` | `pg_lsn` | Prompt a primary to log running transactions while a standby slot initializes |
+
+Each query's parameters are passed as Postgres text literals, and `settings` carries `TimeZone`, `DateStyle`, startup parameters, and identity GUCs so the worker formats values identically to the client's session.
+
+### Channels, leases, and epochs
+
+Every client process picks one random 64-bit channel ID (`1` to `2⁶³ − 1`) scoped to its database and calling role, and any pooled connection may issue calls for that channel:
+
+- **Leases:** If a channel makes no progress for 60 seconds with unread bodies or falls past memory limits, Kyber starts a new lease and delivers `{"expired":true,"told":<lease>,"epoch":<epoch>}` on sub `0`. The client unsubscribes and resubscribes its active queries.
+- **Epochs:** Subscriptions live in the database worker's memory and carry the worker's `epoch`. When the worker restarts, `kyber.next()` reports `{"epoch":<epoch>}` on sub `0`; the client resets `after` and `told` to `0` and resubscribes.
+- **Publications and aliases:** Bodies from one rerun batch share a publication (`"continues":true` on all but the last) and apply atomically once the final body arrives. Identical bodies across subscriptions on the same channel are sent once and referenced on sub `-2` via `{"same":"<seq> <sub>:<n>"}`.
+
+### Delivery bodies and digests
+
+Deliveries arrive as JSON strings tagged by `sub` (a subscription ID, `0` for channel notices, `-1` for `sync()`/`proofs` markers, or `-2` for aliases):
+
+- **Whole results** include `cols` (`[name, oid]`) and `rows` (text-formatted column values or `null`) on the first delivery or whenever result columns change.
+- **Edits** apply in order to the client's current row list: `["r", i]` removes row `i`, `["a", i, row]` inserts `row` at `i`, and `["m", from, to]` moves a row. Keyed `added`/`changed`/`removed` diff events are computed client-side.
+- **Integrity checks:** Every result carries a monotonic delivery counter `n` and a `digest` (`<rows>:<xor>:<first>:<last>`) computed from 64-bit FNV-1a hashes of each row's values. Any gap in `n`, out-of-range edit, or digest mismatch triggers a clean unsubscribe/resubscribe repair.
+
+### Conformance vectors
+
+The full specification (including `sync()`, `awaitTxId()`, standby split-routing, optional transaction proofs, and live feeds) lives in [`docs/protocol.md`](https://github.com/reylosql/kyber/blob/main/docs/protocol.md). Every client implementation can verify its parser, edit application, and FNV-1a row digest against the server-generated test vectors in [`conformance/`](https://github.com/reylosql/kyber/tree/main/conformance).
