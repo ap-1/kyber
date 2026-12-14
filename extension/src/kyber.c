@@ -72,6 +72,8 @@ bool		kyber_qual_capture = true;
 int			kyber_delta_faults = 0;
 /* How long, in ms, a worker that is ending sleeps once it has given up its pid: a descheduled process, made long. */
 int			kyber_exit_delay = 0;
+/* The OID of the database whose workers end as they start, before they reach kyber's shared memory, as one that loads another build of kyber does. */
+int			kyber_start_faults = 0;
 /* Which part of a proof of progress the worker leaves out: 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off. */
 int			kyber_progress_faults = 0;
 /* After how many runs a batch ends, as at its cap: the queries one commit reached, made certain to span two. */
@@ -216,6 +218,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a worker that is ending sleeps once it has given up its pid.",
 							NULL,
 							&kyber_exit_delay, 0, 0, PG_INT32_MAX, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.start_faults",
+							"A build for tests only: the OID of the database whose workers end as they start, before they reach kyber's shared memory.",
+							"As a worker does that loads another build of kyber than its server's sessions, so that a test sees its live queries refused rather than kept waiting. Never in a release build.",
+							&kyber_start_faults, 0, 0, PG_INT32_MAX, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.memory_faults",
 							"A build for tests only: how many MB the worker loses outside any memory context each second.",
 							"Leaks on purpose, so that a test sees the worker notice and end. Never in a release build.",

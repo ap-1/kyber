@@ -307,6 +307,7 @@ typedef struct KyberDb
 	Oid			dboid;
 	pid_t		pid;
 	bool		starting;
+	uint64		launched;		/* counts the workers launched for this slot: `starting` is the latest's, which a launcher, or a worker that never had the slot, gives up only for its own */
 	pid_t		owner;			/* the one worker that has this slot, from its first moment until it ends: no other may start or run for it meanwhile */
 	uint64		epoch;
 	SlotState	slot;
@@ -399,7 +400,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 7
+#define KYBER_SHARED_VERSION 8
 
 typedef struct KyberShared
 {
@@ -580,6 +581,8 @@ require_shared(void)
 }
 
 static KyberDb *my_db = NULL;
+/* Which launch of its slot this worker is (KyberDb.launched), from its launcher. */
+static uint64 my_launch = 0;
 
 /* A live query that calls kyber's own functions would have the worker wait on itself, or subscribe in its own batch; and what the others read (the worker's state, the WAL's end) changes with no write. */
 static void
@@ -719,11 +722,11 @@ claim_slot(KyberDb *db, Oid dboid)
  * slot is taken, one whose database runs no worker (it ended when idle, or its database was
  * dropped), so a server that has seen more databases than slots keeps working; and *launch says
  * whether the caller starts the worker, the slot marked as starting in the same critical section,
- * so no other database can take it over in between. A client still waiting on a slot taken over
- * finds another database's name on it and subscribes again.
+ * so no other database can take it over in between, and *launched which launch that is. A client
+ * still waiting on a slot taken over finds another database's name on it and subscribes again.
  */
 static KyberDb *
-find_db(Oid dboid, bool *launch)
+find_db(Oid dboid, bool *launch, uint64 *launched)
 {
 	KyberDb    *db = NULL;
 	TimestampTz now = launch ? GetCurrentTimestamp() : 0;
@@ -747,6 +750,7 @@ find_db(Oid dboid, bool *launch)
 	if (db != NULL && launch && db->pid == 0 && !db->starting && db->owner == 0 && db->closing_until <= now)
 	{
 		db->starting = true;
+		*launched = ++db->launched;
 		db->failure[0] = '\0';
 		pg_atomic_write_u64(&db->client_seen, (uint64) now);
 		*launch = true;
@@ -807,29 +811,123 @@ refuse_no_worker(void)
 /* How many workers a subscription starts, each ended before it said it runs, before that is a failure. */
 #define START_ATTEMPTS 5
 
+/* How a wait for the database's worker to say it runs ended. */
+typedef enum WorkerWait
+{
+	WORKER_READY,				/* it said so */
+	WORKER_ENDED,				/* it ended first, and gave up `starting` itself */
+	WORKER_LOST,				/* the one this backend launched ended before it could give `starting` up */
+} WorkerWait;
+
+/* A launch this backend made, which it ends if it leaves before its worker has the slot. */
+typedef struct Launch
+{
+	KyberDb    *db;
+	BackgroundWorkerHandle *handle;
+	uint64		launched;
+} Launch;
+
+/* Gives up `starting` for a launch whose worker never had the slot, unless a later launch has it now. */
+static void
+end_launch(KyberDb *db, uint64 launched)
+{
+	SpinLockAcquire(&shared->mutex);
+	if (db->launched == launched && db->pid == 0 && db->owner == 0)
+		db->starting = false;
+	SpinLockRelease(&shared->mutex);
+}
+
+/*
+ * A launcher that leaves while its worker starts (cancelled, ended, or its client gone) is the one that
+ * would learn the worker never started (the postmaster could not fork it) or ended before it could give
+ * up `starting`, and the slot would stay marked, with every later subscriber waiting on it. So the worker
+ * goes too, and the next subscriber starts another. A worker that has the slot stays: its own exit gives
+ * the mark up.
+ */
+static void
+abandon_launch(int code, Datum arg)
+{
+	Launch	   *l = (Launch *) DatumGetPointer(arg);
+	bool		taken;
+
+	SpinLockAcquire(&shared->mutex);
+	taken = l->db->pid != 0 || l->db->owner != 0;
+	SpinLockRelease(&shared->mutex);
+	if (taken)
+		return;
+	TerminateBackgroundWorker(l->handle);
+	end_launch(l->db, l->launched);
+}
+
+/*
+ * Waits for the database's worker to say it runs. A launcher also asks the postmaster about the worker it
+ * launched: one that ends as it starts, before it reaches kyber's shared memory (it loaded another build
+ * of kyber than this session's), cannot give up `starting`, and nothing else would.
+ */
+static WorkerWait
+await_worker(KyberDb *db, BackgroundWorkerHandle *handle, uint64 launched)
+{
+	for (;;)
+	{
+		pid_t		pid;
+		pid_t		forked;
+		bool		ended;
+		bool		starting;
+		bool		mine;
+		char		failure[sizeof(db->failure)];
+
+		/* Asked first: a worker that has ended by now gave up `starting` before it did, if it could. */
+		ended = handle != NULL && GetBackgroundWorkerPid(handle, &forked) == BGWH_STOPPED;
+		SpinLockAcquire(&shared->mutex);
+		pid = db->pid;
+		starting = db->starting || db->owner != 0;
+		mine = db->starting && db->launched == launched && db->owner == 0;
+		memcpy(failure, db->failure, sizeof(failure));
+		SpinLockRelease(&shared->mutex);
+		if (pid != 0)
+			return WORKER_READY;
+		if (failure[0] != '\0')
+			ereport(ERROR, (errmsg("kyber's worker could not start: %s", failure)));
+		if (ended && mine)
+		{
+			end_launch(db, launched);
+			return WORKER_LOST;
+		}
+		if (!starting)
+			return WORKER_ENDED;
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
 static KyberDb *
 ensure_worker(void)
 {
 	bool		launch;
 	KyberDb    *db;
+	uint64		launched = 0;
 	int			attempts = 0;
+	int			lost = 0;
 	TimestampTz full_until = 0;
+	WorkerWait	outcome;
 
 	refuse_no_worker();
 again:
 	launch = false;
-	db = find_db(MyDatabaseId, &launch);
+	db = find_db(MyDatabaseId, &launch, &launched);
 	if (db == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 				 errmsg("live queries are running in %d databases, the most kyber.max_databases allows", kyber_max_databases),
 				 errhint("Close them in a database with none to spare, or raise kyber.max_databases and restart: each takes a little over 2 kB of shared memory, and a worker, so max_worker_processes must allow for it too.")));
 	pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
-	if (launch)
+	if (!launch)
+		outcome = await_worker(db, NULL, 0);
+	else
 	{
 		BackgroundWorker w;
-		BackgroundWorkerHandle *handle;
-		pid_t		pid;
+		Launch		l;
 
 		memset(&w, 0, sizeof(w));
 		snprintf(w.bgw_name, BGW_MAXLEN, "kyber worker for database %u", MyDatabaseId);
@@ -847,87 +945,53 @@ again:
 		snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_worker_main");
 		w.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
 		w.bgw_notify_pid = MyProcPid;
+		/* Which launch it is: one whose launcher gave up on it leaves the next launch's mark alone. */
+		memcpy(w.bgw_extra, &launched, sizeof(launched));
+		if (!RegisterDynamicBackgroundWorker(&w, &l.handle))
 		{
-			BgwHandleStatus status = BGWH_STOPPED;
+			end_launch(db, launched);
 
-			if (RegisterDynamicBackgroundWorker(&w, &handle))
+			/*
+			 * A worker that has ended keeps its slot until the postmaster reaps it. On a standby a
+			 * run of recovery conflicts can end this database's worker several times in a moment,
+			 * each launched by a subscriber the conflict cancelled as it waited, and every slot is
+			 * then held for a moment by workers that are going. So the slots have 2 s to come back.
+			 */
+			if (full_until == 0)
+				full_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 2000);
+			if (GetCurrentTimestamp() < full_until)
 			{
-				/*
-				 * Cancelled here, this backend is the one that would learn the worker never started
-				 * (the postmaster could not fork it), and the slot would stay marked as starting, with
-				 * every later subscriber waiting on it. So the worker goes too, and the next subscriber
-				 * starts another.
-				 */
-				PG_TRY();
-				{
-					status = WaitForBackgroundWorkerStartup(handle, &pid);
-				}
-				PG_CATCH();
-				{
-					TerminateBackgroundWorker(handle);
-					SpinLockAcquire(&shared->mutex);
-					db->starting = false;
-					SpinLockRelease(&shared->mutex);
-					PG_RE_THROW();
-				}
-				PG_END_TRY();
+				(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 50, PG_WAIT_EXTENSION);
+				ResetLatch(MyLatch);
+				CHECK_FOR_INTERRUPTS();
+				goto again;
 			}
-			if (status != BGWH_STARTED)
-			{
-				SpinLockAcquire(&shared->mutex);
-				db->starting = false;
-				SpinLockRelease(&shared->mutex);
-
-				/*
-				 * A worker that has ended keeps its slot until the postmaster reaps it. On a standby a
-				 * run of recovery conflicts can end this database's worker several times in a moment,
-				 * each launched by a subscriber the conflict cancelled as it waited, and every slot is
-				 * then held for a moment by workers that are going. So the slots have 2 s to come back.
-				 */
-				if (full_until == 0)
-					full_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 2000);
-				if (GetCurrentTimestamp() < full_until)
-				{
-					(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 50, PG_WAIT_EXTENSION);
-					ResetLatch(MyLatch);
-					CHECK_FOR_INTERRUPTS();
-					goto again;
-				}
-				ereport(ERROR,
-						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-						 errmsg("could not start kyber's worker: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
-						 errhint("Raise max_worker_processes and restart: each database with live queries runs one worker, beside the server's others.")));
-			}
+			ereport(ERROR,
+					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+					 errmsg("could not start kyber's worker: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
+					 errhint("Raise max_worker_processes and restart: each database with live queries runs one worker, beside the server's others.")));
 		}
+		l.db = db;
+		l.launched = launched;
+		PG_ENSURE_ERROR_CLEANUP(abandon_launch, PointerGetDatum(&l));
+		{
+			outcome = await_worker(db, l.handle, launched);
+		}
+		PG_END_ENSURE_ERROR_CLEANUP(abandon_launch, PointerGetDatum(&l));
 	}
-	/* Ready once it has said so, by its pid. */
-	for (;;)
-	{
-		pid_t		pid;
-		bool		starting;
-		char		failure[sizeof(db->failure)];
+	if (outcome == WORKER_READY)
+		return db;
 
-		SpinLockAcquire(&shared->mutex);
-		pid = db->pid;
-		starting = db->starting || db->owner != 0;
-		memcpy(failure, db->failure, sizeof(failure));
-		SpinLockRelease(&shared->mutex);
-		if (pid != 0)
-			break;
-		if (failure[0] != '\0')
-			ereport(ERROR, (errmsg("kyber's worker could not start: %s", failure)));
-		/*
-		 * Ended before it said it runs, with no failure of its own to report: the backend that started it was cancelled and took it down (on a standby, by a recovery conflict), or it was ended, or a conflict met it as it read the catalogs. None of that is this subscription's: another worker starts, a few times before it is called a failure.
-		 */
-		if (!starting && ++attempts < START_ATTEMPTS)
-			goto again;
-		if (!starting)
-			ereport(ERROR, (errmsg("kyber's worker did not start; the server log says why")));
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
-		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-	}
-	return db;
+	/*
+	 * Ended before it said it runs, with no failure of its own to report: the backend that started it was cancelled and took it down (on a standby, by a recovery conflict), or it was ended, or a conflict met it as it read the catalogs, or it could not read kyber's shared memory. None of that is this subscription's: another worker starts, a few times before it is called a failure.
+	 */
+	if (outcome == WORKER_LOST)
+		lost++;
+	if (++attempts < START_ATTEMPTS)
+		goto again;
+	ereport(ERROR,
+			(errmsg("kyber's worker did not start; the server log says why"),
+			 lost == attempts ? errhint("If kyber was installed or updated while the server ran, restart the server: a worker that loads the new build cannot share memory with sessions that run the old one.") : 0));
 }
 
 static struct config_generic **every_setting(int *n);
@@ -1241,7 +1305,7 @@ refuse_waiting_on_self(void)
 
 	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		return;
-	db = find_db(MyDatabaseId, NULL);
+	db = find_db(MyDatabaseId, NULL, NULL);
 	if (db != NULL)
 	{
 		SpinLockAcquire(&shared->mutex);
@@ -1338,7 +1402,7 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 
 	require_shared();
 	refuse_in_worker();
-	db = find_db(MyDatabaseId, NULL);
+	db = find_db(MyDatabaseId, NULL, NULL);
 	if (db == NULL)
 		PG_RETURN_VOID();
 	SpinLockAcquire(&shared->mutex);
@@ -1551,7 +1615,7 @@ kyber_next(PG_FUNCTION_ARGS)
 	rsinfo->setDesc = tupdesc;
 	MemoryContextSwitchTo(old);
 
-	db = find_db(MyDatabaseId, NULL);
+	db = find_db(MyDatabaseId, NULL, NULL);
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), Max(wait_ms, 0));
 	for (;;)
 	{
@@ -2037,7 +2101,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	refuse_in_worker();
 	require_shared();
 	initStringInfo(&s);
-	db = find_db(MyDatabaseId, NULL);
+	db = find_db(MyDatabaseId, NULL, NULL);
 	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
 	/* Copied under the lock and written out after it: an allocation that fails under a spinlock would leave it held. */
 	memset(&copy, 0, sizeof(copy));
@@ -15872,7 +15936,8 @@ worker_exit(int code, Datum arg)
 		if (!announced)
 			db->starting = false;
 	}
-	else if (!announced && db->owner == 0)
+	/* One that never had the slot gives up its own launch's mark: its launcher may have given up on it, and launched the next. */
+	else if (!announced && db->owner == 0 && db->launched == my_launch)
 		db->starting = false;
 	/* A worker that never ran a query (its connection refused, or no slot) leaves the last one's mark for the next. */
 	if (dctx != NULL || using_core_ring)
@@ -16100,8 +16165,18 @@ kyber_worker_main(Datum arg)
 	pqsignal(SIGTERM, die);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
+	memcpy(&my_launch, MyBgworkerEntry->bgw_extra, sizeof(my_launch));
+#ifdef KYBER_FAULTS
+	/* A second first, so that a test can end the session that launched it meanwhile. */
+	if (kyber_start_faults != 0 && (Oid) kyber_start_faults == dboid)
+	{
+		pg_usleep(1000000L);
+		elog(ERROR, "kyber: kyber.start_faults ends this worker before it reaches shared memory");
+	}
+#endif
+	/* A worker that ends here, its build's memory not the sessions' (KYBER_SHARED_VERSION), cannot give up `starting`: the backend that launched it does (await_worker). */
 	require_shared();
-	my_db = find_db(dboid, NULL);
+	my_db = find_db(dboid, NULL, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */

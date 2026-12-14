@@ -371,6 +371,51 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await again.close();
   });
 
+  test("a worker that ends as it starts, before it reaches kyber's shared memory, as one that loads a newer build does: a live query is refused with what to do, whether its launcher waits, is cancelled or is terminated", { timeout: 180_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    // The setting is a fault build's, defined once the library loads in the session that asks.
+    const one = client(at(name), { max: 1 });
+    await one.query("select kyber.version()");
+    if ((await one.query<{ f: string | null }>("select current_setting('kyber.start_faults', true) as f"))[0]!.f === null) return t.skip("kyber was built without -DKYBER_FAULTS, which this test needs");
+    const oid = (await admin.query<{ oid: string }>("select oid::text from pg_database where datname = $1", [name]))[0]!.oid;
+    const refused = async (what: Promise<unknown>, ms = 30_000): Promise<Error & { hint?: string }> => {
+      const e = await Promise.race([what.then(() => undefined, (e: Error) => e), sleep(ms).then(() => assert.fail(`kept waiting for ${ms} ms`))]);
+      assert.ok(e, "refused");
+      return e;
+    };
+    await admin.query(`alter system set kyber.start_faults = ${oid}`);
+    await admin.query("select pg_reload_conf()");
+    try {
+      await sleep(200);
+      // Its launcher waits: each worker ends, another starts, and the last of them refuses it.
+      const waited = await refused(one.query("select kyber.subscribe(1, 'select v from t where id = 1')"));
+      assert.match(waited.message, /kyber's worker did not start; the server log says why/);
+      assert.match(waited.hint ?? "", /restart the server/);
+      // Its launcher is cancelled while its worker starts: the next live query has no worker to wait for.
+      await one.query("set statement_timeout = '300ms'");
+      await assert.rejects(one.query("select kyber.subscribe(2, 'select v from t where id = 1')"), (e: { code?: string }) => e.code === "57014");
+      await one.query("reset statement_timeout");
+      assert.match((await refused(one.query("select kyber.subscribe(3, 'select v from t where id = 1')"))).message, /kyber's worker did not start/);
+      // Its launcher is terminated while its worker starts: the same.
+      const victim = client(at(name), { max: 1 });
+      const pid = (await victim.query<{ pid: number }>("select pg_backend_pid() as pid"))[0]!.pid;
+      const ended = victim.query("select kyber.subscribe(4, 'select v from t where id = 1')").then(() => undefined, (e: Error) => e);
+      await sleep(300);
+      await admin.query("select pg_terminate_backend($1)", [String(pid)]);
+      assert.ok(await ended, "its launcher ended");
+      assert.match((await refused(one.query("select kyber.subscribe(5, 'select v from t where id = 1')"))).message, /kyber's worker did not start/);
+    } finally {
+      await admin.query("alter system reset kyber.start_faults");
+      await admin.query("select pg_reload_conf()");
+    }
+    await sleep(200);
+    const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    await sql.query("update t set v = 1 where id = 1");
+    await live.sync({ timeout: 30_000 });
+    assert.deepEqual(live.data, [{ v: 1 }]);
+    await live.close();
+  });
+
   test("every worker slot taken a moment longer, as by workers ending after a run of recovery conflicts: a live query waits for one", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();
     // The seven slots a default server has free, each taken by another database's worker.

@@ -79,6 +79,8 @@ extern bool kyber_core_hooks_available(void);
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
+/* The database whose workers end as they start, before they reach kyber's shared memory, from kyber.start_faults. */
+extern int kyber_start_faults;
 /* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
 extern int kyber_progress_faults;
 /* After how many runs a batch ends, as at its cap, from kyber.batch_faults. */
