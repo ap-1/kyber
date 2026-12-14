@@ -1,4 +1,15 @@
 -- Which committed transactions reach which live query, through the worker's decoding: each write is followed by the queries it reached, as the bodies kyber.next returns say.
+-- A commit the delta path applies that leaves a result as it was sends no body, so every query here runs. The worker reads kyber.delta_path when it starts, so the one capture.sql started ends first.
+DO $$ BEGIN
+  EXECUTE format('ALTER DATABASE %I SET kyber.delta_path = off', current_database());
+  PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'kyber worker';
+  FOR i IN 1..100 LOOP
+    PERFORM pg_stat_clear_snapshot();
+    EXIT WHEN NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'kyber worker')
+      AND NOT EXISTS (SELECT FROM pg_replication_slots WHERE database = current_database() AND active);
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END $$;
 CREATE TEMP TABLE reader (after bigint NOT NULL, epoch bigint NOT NULL);
 CREATE TEMP TABLE watching (id bigint PRIMARY KEY, label text NOT NULL);
 
@@ -160,8 +171,12 @@ SELECT reached();                                     -- no 5: nothing
 INSERT INTO checked VALUES (9002, ARRAY[5]);
 SELECT reached();                                     -- 5: checked
 
+-- Every query here ran.
+SELECT (kyber.server()::jsonb->>'deltas')::bigint AS deltas;
+
 -- Its slot would keep the next run's DROP DATABASE out.
 DO $$ BEGIN
+  EXECUTE format('ALTER DATABASE %I RESET kyber.delta_path', current_database());
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'kyber worker';
   FOR i IN 1..100 LOOP
     EXIT WHEN NOT EXISTS (SELECT FROM pg_replication_slots WHERE database = current_database() AND active);
