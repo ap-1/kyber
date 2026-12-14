@@ -62,7 +62,9 @@ describe("the delta path's hazards", { skip }, () => {
       assert.deepEqual(live.data, await fresh(), `after ${write}`);
     }
     const b = await server();
-    if (path) assert.ok(b.deltas > a.deltas, "the path took some of them");
+    // What the worker counted besides, so that a write that ran says why: an invalidation it took in, a probe that broke, a rest.
+    const counted = ["reruns", "probes", "delta_revalidations", "delta_breaks", "delta_rests", "delta_queries"].map((k) => `${k} ${(b as Record<string, number>)[k]! - (a as Record<string, number>)[k]!}`).join(", ");
+    if (path) assert.ok(b.deltas > a.deltas, `the path took some of them: ${counted}`);
     else assert.equal(b.probes, a.probes, "the statement stays on runs");
     assert.equal(live.repairCount, 0);
     await live.close();
