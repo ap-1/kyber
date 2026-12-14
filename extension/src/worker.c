@@ -4246,6 +4246,110 @@ static int	catch_up_waits = 0;
 /* Whether this batch's catch-up decoded every commit its snapshot shows, so that its runs name every commit they show. */
 static bool batch_caught_up = false;
 
+/*
+ * A list of commits by xid, as a query's `txids` and `late` and a channel's queued ones are: in xid order, each once.
+ * A query can wait through thousands of commits, and a list searched from the front made each of them cost a pass over
+ * the ones before: the worker fell behind, its queries waited longer, and their lists grew. In order, adding one is a
+ * search, and joining or meeting two is one walk. Commits come near xid order, so most go at the end. A list spans far
+ * fewer than 2^31 xids, over which xids compare as TransactionIdPrecedes does.
+ */
+static inline int
+xid_cmp(TransactionId a, TransactionId b)
+{
+	int32		d = (int32) (a - b);
+
+	return d < 0 ? -1 : d > 0;
+}
+
+/* Adds `xid` to `xids` unless it is there. */
+static List *
+xids_add(List *xids, TransactionId xid)
+{
+	int			lo = 0;
+	int			hi = list_length(xids);
+
+	if (hi > 0 && xid_cmp((TransactionId) llast_int(xids), xid) >= 0)
+	{
+		while (lo < hi)
+		{
+			int			mid = lo + (hi - lo) / 2;
+			int			c = xid_cmp((TransactionId) list_nth_int(xids, mid), xid);
+
+			if (c == 0)
+				return xids;
+			if (c < 0)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		return list_insert_nth_int(xids, lo, (int) xid);
+	}
+	return lappend_int(xids, (int) xid);
+}
+
+/* The xids of both: `a` itself where it holds every one of `b`, as it does for each query after the first that a commit reached on a channel, else a new list. */
+static List *
+xids_union(List *a, List *b)
+{
+	List	   *both;
+	int			i = 0;
+	int			j = 0;
+	int			k = 0;
+	int			na = list_length(a);
+	int			nb = list_length(b);
+
+	while (i < na && j < nb)
+	{
+		int			c = xid_cmp((TransactionId) list_nth_int(a, i), (TransactionId) list_nth_int(b, j));
+
+		if (c > 0)
+			break;
+		i++;
+		if (c == 0)
+			j++;
+	}
+	if (j == nb)
+		return a;
+	/* Room for both, in one list, filled in again in order. */
+	both = list_concat_copy(a, b);
+	i = j = 0;
+	while (i < na || j < nb)
+	{
+		int			c = i == na ? 1 : j == nb ? -1 : xid_cmp((TransactionId) list_nth_int(a, i), (TransactionId) list_nth_int(b, j));
+
+		lfirst_int(list_nth_cell(both, k++)) = c <= 0 ? list_nth_int(a, i) : list_nth_int(b, j);
+		if (c <= 0)
+			i++;
+		if (c >= 0)
+			j++;
+	}
+	return list_truncate(both, k);
+}
+
+/* Whether a commit `snap` shows is in both. */
+static bool
+xids_meet_shown(List *a, List *b, Snapshot snap)
+{
+	int			i = 0;
+	int			j = 0;
+	int			na = list_length(a);
+	int			nb = list_length(b);
+
+	while (i < na && j < nb)
+	{
+		TransactionId x = (TransactionId) list_nth_int(a, i);
+		int			c = xid_cmp(x, (TransactionId) list_nth_int(b, j));
+
+		if (c == 0 && !XidInMVCCSnapshot(x, snap))
+			return true;
+		if (c <= 0)
+			i++;
+		if (c >= 0)
+			j++;
+	}
+	return false;
+}
+
 /* The queries with commits to name in a delivery of their own (name_late), by id, in the worker's context. */
 static List *late_queries = NIL;
 
@@ -4255,8 +4359,6 @@ note_late(LiveQuery *q, TransactionId xid)
 {
 	MemoryContext old;
 
-	if (list_member_int(q->late, (int) xid))
-		return;
 	if (q->late == NIL)
 	{
 		int64	   *id;
@@ -4268,7 +4370,7 @@ note_late(LiveQuery *q, TransactionId xid)
 		MemoryContextSwitchTo(old);
 	}
 	old = MemoryContextSwitchTo(q->cxt);
-	q->late = lappend_int(q->late, (int) xid);
+	q->late = xids_add(q->late, xid);
 	MemoryContextSwitchTo(old);
 }
 
@@ -4321,10 +4423,8 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	if (my_db->processed_free >= lsn)
 		my_db->processed_free = lsn - 1;
 	SpinLockRelease(&shared->mutex);
-	if (list_member_int(q->txids, (int) xid))
-		return;
 	old = MemoryContextSwitchTo(q->cxt);
-	q->txids = lappend_int(q->txids, (int) xid);
+	q->txids = xids_add(q->txids, xid);
 	MemoryContextSwitchTo(old);
 }
 
@@ -6253,6 +6353,8 @@ static Snapshot batch_caught = NULL;
  * Counts the batch's snapshots: on a standby an error, or a run of its own, takes another within the batch (batch_begin), and an outcome is applied only on the snapshot it was worked out on. On a standby too, the end of the record replay began last when the snapshot was taken, and the snapshot decoding last caught up with.
  */
 static uint64 snapshot_number = 0;
+/* On a primary, where the WAL's inserts stood just after the snapshot: every commit it shows ends before there (probe_catch_up). */
+static XLogRecPtr batch_insert_end = InvalidXLogRecPtr;
 #if PG_VERSION_NUM >= 160000
 static XLogRecPtr batch_replay_end = InvalidXLogRecPtr;
 static uint64 caught_up_snapshot = 0;
@@ -6518,6 +6620,8 @@ batch_begin(MemoryContext batch)
 	}
 #endif
 	batch_snapshot = GetTransactionSnapshot();
+	if (!in_recovery)
+		batch_insert_end = GetXLogInsertRecPtr();
 	batch_caught = NULL;
 	snapshot_number++;
 	turn_number++;
@@ -8547,7 +8651,7 @@ note_commits(const Sub *s, List *txids)
 	QueuedChannel *e;
 	bool		found;
 	MemoryContext old;
-	ListCell   *lc;
+	List	   *both;
 
 	/* A query apart from its client's others brings none of them into its turn. */
 	if (txids == NIL || stands_apart(s->query))
@@ -8574,9 +8678,11 @@ note_commits(const Sub *s, List *txids)
 		e->wake = wakes;
 	}
 	old = MemoryContextSwitchTo(worker_cxt);
-	foreach(lc, txids)
-		e->txids = list_append_unique_int(e->txids, lfirst_int(lc));
+	both = xids_union(e->txids, txids);
 	MemoryContextSwitchTo(old);
+	if (both != e->txids)
+		list_free(e->txids);
+	e->txids = both;
 }
 
 /* Whether a commit `snap` shows that reached q also reached a query whose result this batch queued to one of q's channels. */
@@ -8592,7 +8698,6 @@ shares_queued_commit(LiveQuery *q, Snapshot snap)
 		Sub		   *s = lfirst(lc);
 		ChannelOf	key;
 		QueuedChannel *e;
-		ListCell   *xc;
 
 		memset(&key, 0, sizeof(key));
 		key.channel = s->channel;
@@ -8600,9 +8705,8 @@ shares_queued_commit(LiveQuery *q, Snapshot snap)
 		e = hash_search(queued_channels, &key, HASH_FIND, NULL);
 		if (e == NULL || e->wake != wakes)
 			continue;
-		foreach(xc, q->txids)
-			if (list_member_int(e->txids, lfirst_int(xc)) && !XidInMVCCSnapshot((TransactionId) lfirst_int(xc), snap))
-				return true;
+		if (xids_meet_shown(q->txids, e->txids, snap))
+			return true;
 	}
 	return false;
 }
@@ -9023,12 +9127,7 @@ typedef struct ChannelQueries
 static bool
 share_shown_commit(LiveQuery *p, LiveQuery *q, Snapshot snap)
 {
-	ListCell   *lc;
-
-	foreach(lc, q->txids)
-		if (list_member_int(p->txids, lfirst_int(lc)) && !XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
-			return true;
-	return false;
+	return xids_meet_shown(q->txids, p->txids, snap);
 }
 
 /*
@@ -9352,9 +9451,14 @@ wait_for_successor(LiveQuery *q, RunTurn *turn, List *txids)
 	recycle_now = true;
 	if (turn)
 	{
+		List	   *both;
+
 		old = MemoryContextSwitchTo(q->cxt);
-		q->txids = list_concat(q->txids, txids);
+		both = xids_union(q->txids, txids);
 		MemoryContextSwitchTo(old);
+		if (both != q->txids)
+			list_free(q->txids);
+		q->txids = both;
 		if (!XLogRecPtrIsInvalid(turn->pending) && (XLogRecPtrIsInvalid(q->pending) || turn->pending < q->pending))
 			q->pending = turn->pending;
 	}
@@ -11274,19 +11378,26 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	MemoryContextSwitchTo(old);
 	/*
 	 * The commits it names are the ones this run shows; one it does not show yet is reported
-	 * again by kyber_decoder_set, and named by the run that shows it.
+	 * again by kyber_decoder_set, and named by the run that shows it. Its snapshot usually shows
+	 * every one, and then the list it was given is the list it names.
 	 */
 	foreach(mc, txids)
+		if (!snapshot_shows(q, (TransactionId) lfirst_int(mc)))
+			break;
+	if (mc != NULL)
 	{
-		TransactionId tx = (TransactionId) lfirst_int(mc);
+		foreach(mc, txids)
+		{
+			TransactionId tx = (TransactionId) lfirst_int(mc);
 
-		if (snapshot_shows(q, tx))
-			shown = lappend_int(shown, (int) tx);
-		else if (using_core_ring && !q->dead)
-			on_hit(q->id, tx, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : decoded_lsn(), false);
+			if (snapshot_shows(q, tx))
+				shown = lappend_int(shown, (int) tx);
+			else if (using_core_ring && !q->dead)
+				on_hit(q->id, tx, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : decoded_lsn(), false);
+		}
+		list_free(txids);
+		txids = shown;
 	}
-	list_free(txids);
-	txids = shown;
 	if (!using_core_ring && dctx != NULL)
 		kyber_decoder_set(dctx, q->id, readset->data, readset->len);
 #if HAVE_KYBER_CORE
@@ -12205,7 +12316,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 
 
 /*
- * Reads the WAL up to where it stands now, so that every commit this batch's snapshot shows, taken just before and flushed since (batch_begin), has reached the queries it reached: a commit's record is written before it becomes visible. On a standby, only up to `upto`, past which the snapshot shows nothing (standby_caught_up). False when it cannot: a catalog change is on its way through decoding, when decoding and running must not share caches, and this batch's queries run. Anything decoding took in here that moves the catalog does the same for what follows.
+ * Reads the WAL up to `upto`, past which this batch's snapshot shows nothing, or where it is flushed to if that is sooner, so that every commit the snapshot shows has reached the queries it reached. On a primary that is where the WAL's inserts stood just after the snapshot (batch_begin): a commit's record is written before it becomes visible. On a standby it is where replay stood (standby_caught_up). Not past it: a commit decoded past the snapshot reached its queries before their runs, which did not show it, and each run's registration reported it again, so each query held those commits as well as the next pass's, and a worker that fell behind its commits fell further. False when it cannot: a catalog change is on its way through decoding, when decoding and running must not share caches, and this batch's queries run. Anything decoding took in here that moves the catalog does the same for what follows.
  */
 static bool
 probe_catch_up(bool *advanced, XLogRecPtr upto)
@@ -14509,7 +14620,6 @@ run_batch(void)
 	full_channel = 0;
 	full_owner = InvalidOid;
 	batch_number++;
-	INSTR_TIME_SET_CURRENT(started);
 	foreach(lc, dirty)
 		((LiveQuery *) lfirst(lc))->listed = batch_number;
 	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
@@ -14655,7 +14765,7 @@ run_batch(void)
 	{
 		bool		advanced = false;
 
-		batch_caught_up = probe_catch_up(&advanced, InvalidXLogRecPtr);
+		batch_caught_up = probe_catch_up(&advanced, batch_insert_end);
 		/*
 		 * A catalog change on its way through decoding: decoding cannot catch up with this snapshot until the batch has ended, and its runs would show commits it had not decoded without naming them. The batch waits for the next pass, which decodes first; for CATCH_UP_PASSES at most, since a change in every pass would hold every batch back, and then such a commit is named in a delivery of its own (name_late).
 		 */
@@ -14717,6 +14827,14 @@ run_batch(void)
 		}
 	if (!in_recovery)
 		hold_back(dirty, snap, now);
+
+	/*
+	 * The batch's time starts with its runs: the time it is held to is how long a result waits for the others', and
+	 * none is made yet. Counted from before the catch-up, a worker whose decoding fell behind its commits spent the
+	 * batch catching up and then ran one query in it, so every other waited with its commits piling up, which made
+	 * the next catch-up longer still.
+	 */
+	INSTR_TIME_SET_CURRENT(started);
 again:
 	runs_before = runs;
 	foreach(lc, dirty)
