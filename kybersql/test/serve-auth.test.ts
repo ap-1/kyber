@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { ApiError, connect, type LiveStatus } from "../src/browser.ts";
-import postgres, { Postgres, type Sql } from "../src/index.ts";
+import postgres, { type Sql } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { type FunctionServer, type ServeOptions, serve } from "../src/serve.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 

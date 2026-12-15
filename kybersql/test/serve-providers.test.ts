@@ -11,7 +11,8 @@
 // Tokens expire (Neon's in 15 minutes, Supabase's in an hour), so mint them just before the run.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import postgres, { Postgres } from "../src/index.ts";
+import postgres from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import type { JwtAuthenticator } from "../src/auth.ts";
 import { serve } from "../src/serve.ts";
 
