@@ -2418,7 +2418,9 @@ describe("the delta path", { skip }, () => {
       await live.sync();
       const b = await server();
       // The other table's query probed its change too.
-      if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 2], "the change was probed once the lock was gone, not run");
+      // A run in its place says which way it came: a check that met the lock, a probe that gave way, the breaker, or a client that subscribed again.
+      if (b.delta_revalidations === a.delta_revalidations)
+        assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 2], `the change was probed once the lock was gone, not run (${b.delta_checks - a.delta_checks} checks, ${b.probes - a.probes} probes, ${b.delta_breaks - a.delta_breaks} breaks, ${live.repairCount + onOther.repairCount} repairs)`);
       await sameAsRun(live.data, sql, text);
       assert.equal(live.repairCount, 0);
     } finally {
