@@ -54,7 +54,7 @@ const WHITEPAPER_BLOCKS: Record<string, string> = {
     '| Electric / Zero | No | No (Shapes / ZQL) | Yes | No | Yes | Yes (offline/optimistic) |',
     '| Hasura Live Queries | No | No (GraphQL) | Yes (1 s poll) | No | Yes | Yes |',
     '| Neon Realtime | No | Yes | Yes | No | Partial (Neon only) | Yes |',
-    '| **Kyber** | Yes | Yes | Yes | Yes | No (self-hosted) | No (server-side) |',
+    '| **Kyber** | Yes | Yes | Yes | Yes | Partial (requires custom extension) | No (server-side) |',
   ].join('\n'),
 };
 

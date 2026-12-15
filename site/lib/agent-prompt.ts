@@ -2,7 +2,7 @@
  * Setup prompt copied by both the landing page ("Copy agent prompt") and `/docs`.
  * Matches the text inside `<AgentPrompt>` in `content/sections/01-setup.mdx`.
  */
-export const KYBER_AGENT_PROMPT = `Set up Kyber in this project. Kyber adds live queries to self-hosted Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.com/llms.txt.
+export const KYBER_AGENT_PROMPT = `Set up Kyber in this project. Kyber adds live queries to Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.com/llms.txt.
 
 1. Install the kyber Postgres extension (Docker: \`ghcr.io/reylosql/kyber:18\` for Postgres 14–19, PGXN: \`pgxn install --testing kyber\`, \`.deb\` from https://github.com/reylosql/kyber/releases/tag/v0.1.1, or \`make -C extension && sudo make -C extension install\`). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.com/docs#setup
 2. Install kybersql with \`npm install kybersql\`. Use \`import { postgres } from "kybersql"\`. In an existing postgres.js import, change only the package name.

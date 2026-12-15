@@ -1,9 +1,9 @@
 ---
 title: Kyber Documentation
-description: Live queries for self-hosted Postgres 14 to 19. Setup, API reference, row-level security identities, read replicas, fan-out, and production settings.
+description: Live queries for Postgres 14 to 19. Setup, API reference, row-level security identities, read replicas, fan-out, and production settings.
 ---
 
-<p className="dk-subheader">Live queries for self-hosted Postgres 14 to 19.</p>
+<p className="dk-subheader">Live queries for Postgres 14 to 19.</p>
 
 Kyber turns any Postgres `SELECT` into a live subscription that streams row events (`added`, `changed`, `removed`) after every commit that changes its result. See [Recipes](#recipes) for schemas and fan-out architectures.
 
@@ -26,6 +26,6 @@ for await (const event of live) {
 
 <Callout title="Preview" type="warn">
 
-Kyber runs on self-hosted Postgres 14 to 19 as a C extension you install yourself. It is server-side only: your backend holds each live query and serves changes to browsers over your existing WebSocket or SSE layer.
+Kyber runs on Postgres 14 to 19 as a C extension (some hosted providers may not allow arbitrary extension installations). It is server-side only: your backend holds each live query and serves changes to browsers over your existing WebSocket or SSE layer.
 
 </Callout>

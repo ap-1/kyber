@@ -259,7 +259,7 @@ See the [extension function reference](extension/README.md#what-it-does), [deliv
 
 ## Documentation
 
-Kyber is in preview for self-hosted Postgres 14–19. Anything commits cannot track, such as clocks, catalogs, or foreign and temporary tables, is [refused with a reason](docs/design.md#refused-with-the-reason).
+Kyber is in preview for Postgres 14–19 (some hosted providers may not allow arbitrary extension installations). Anything commits cannot track, such as clocks, catalogs, or foreign and temporary tables, is [refused with a reason](docs/design.md#refused-with-the-reason).
 
 - **Guides**
   - [Quickstart](docs/quickstart.md)

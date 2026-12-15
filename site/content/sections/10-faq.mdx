@@ -7,9 +7,9 @@ title: "FAQ"
 Full internal design notes, refusal edge cases, and benchmark methodology live in [design.md](https://github.com/reylosql/kyber/blob/main/docs/design.md).
 
 <Accordions>
-<Accordion title="Does Kyber work on RDS, Neon, Supabase, or Cloud SQL?" id="faq-managed">
+<Accordion title="Does Kyber work on hosted Postgres providers (RDS, Neon, Supabase, Cloud SQL)?" id="faq-managed">
 
-No. Managed Postgres hosts restrict extensions to an allowlist, and Kyber is a C extension that must be installed on the Postgres host. It runs on self-hosted Postgres 14 to 19 (bare metal, VMs, containers, or Kubernetes).
+It depends on whether the provider allows custom C extensions. Some hosted providers may not allow arbitrary extension installations and restrict extensions to an allowlist. Anywhere you can install Postgres extensions (bare metal, VMs, containers, Kubernetes, or a host that supports custom extensions), Kyber runs on Postgres 14 to 19.
 
 </Accordion>
 <Accordion title="Why is there no browser client or auth layer?" id="faq-server-only">

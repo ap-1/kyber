@@ -9,14 +9,14 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 - **Any `SELECT`**, joins, aggregates, window functions and policies included, as Postgres runs it. A state it delivers is a result Postgres returned for a run of the statement, or, on [the delta path](design.md#the-delta-path), the last state with the changed rows, or the changed groups of an aggregate or partitions of a window, replaced by what Postgres returned for them.
 - **Precise waking.** A commit reruns only the live queries whose index ranges or rows it touched, and only the rows that changed leave the server.
 - **Postgres's own access rules.** Each live query runs as its subscriber's role and settings, so row-level security applies per subscriber.
-- **Self-hosted and server-side.** It is a C extension in your Postgres and a Node driver in your server. Your app serves the results to its own clients.
+- **In-database and server-side.** It is a C extension in Postgres and a driver in your server (some hosted providers may not allow arbitrary extension installations). Your app serves the results to its own clients.
 - **A preview**, for Postgres 14 to 19.
 
 ## Cases for other tools
 
 | Your situation | Consider |
 | --- | --- |
-| Your Postgres is managed: RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, Heroku and most others | A tool that runs beside the database or comes with the host. Managed hosts load only the extensions on their own lists, and Kyber is on none of them ([RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.Extensions.html), [Azure](https://learn.microsoft.com/en-us/azure/postgresql/extensions/how-to-create-extensions), [Supabase](https://supabase.com/docs/guides/database/extensions), [Neon](https://neon.com/docs/extensions/pg-extensions)) |
+| Your hosted Postgres provider restricts extensions (such as RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, or Heroku) | A tool that runs beside the database or comes with the host. Some hosted providers may not allow arbitrary extension installations and restrict extensions to an allowlist ([RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.Extensions.html), [Azure](https://learn.microsoft.com/en-us/azure/postgresql/extensions/how-to-create-extensions), [Supabase](https://supabase.com/docs/guides/database/extensions), [Neon](https://neon.com/docs/extensions/pg-extensions)) |
 | A view a few seconds behind is acceptable | Polling, or refetching after your own writes |
 | You want data synced into the browser, with offline reads or optimistic writes | A sync engine, such as Zero or Electric |
 | You want a backend where reactivity is built in, and you are not tied to Postgres | Convex |
@@ -36,7 +36,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 | [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Query results, in a client-side store | ZQL | A service with a replica, beside Postgres | Yes | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
-| Kyber | Query results, as row events | Any `SELECT` | An extension in self-hosted Postgres | No | Postgres roles and row-level security |
+| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | No | Postgres roles and row-level security |
 
 ## Each option in brief
 

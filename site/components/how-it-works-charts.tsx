@@ -860,7 +860,7 @@ const RW_ROWS: RwRow[] = [
       { s: 'yes', note: 'Any deterministic SELECT (joins, aggregates, CTEs, windows)' },
       { s: 'yes', note: 'Runtime read sets + checked probes; row-level diffs over SQL' },
       { s: 'yes', note: 'Per-subscriber role, session settings, and RLS inside Postgres' },
-      { s: 'no', note: 'Self-hosted Postgres only (managed hosts restrict C extensions)' },
+      { s: 'partial', note: 'Requires installing the C extension (some hosted providers restrict custom extensions)' },
       { s: 'no', note: 'Server-side by design (kybersql / SQL); backend fans out to clients' },
     ],
   },

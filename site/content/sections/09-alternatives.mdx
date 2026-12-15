@@ -8,7 +8,7 @@ Pick an existing tool over Kyber when your constraints fit one of the cases belo
 
 | Situation | Better fit |
 | --- | --- |
-| Managed Postgres (RDS, Aurora, Cloud SQL, Supabase, Neon, Heroku) | A hosted feature or external service — managed hosts only load allowlisted extensions |
+| Hosted Postgres that restricts custom extensions | A hosted feature or external service — some hosted providers may not allow arbitrary extension installations |
 | A few seconds of staleness is acceptable | Polling or refetching after writes |
 | Offline reads, optimistic UI, or local-first browser store | A sync engine such as Zero or Electric |
 | Reactivity built into the platform, not tied to Postgres | Convex |

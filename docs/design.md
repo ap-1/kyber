@@ -6,7 +6,7 @@ A live query is its statement's result, read again after every commit that can c
 - **Write half:** one worker per database decodes the WAL on the database's one slot.
 - **Who reruns:** the worker, inside Postgres: one snapshot per batch, a subtransaction per subscription as its role.
 - **What reaches the client:** the edits of each result that changed.
-- **Runs on:** self-hosted Postgres 14 to 19, as a preview; on a physical standby from 16 ([On a standby](#on-a-standby)).
+- **Runs on:** Postgres 14 to 19, as a preview (some hosted providers may not allow arbitrary extension installations); on a physical standby from 16 ([On a standby](#on-a-standby)).
 - **Where it stops:** at the server. The app holds each live query in its own process and serves the results to its clients ([Server-side by design](#server-side-by-design)).
 
 ## What a live query delivers
