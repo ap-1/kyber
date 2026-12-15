@@ -97,20 +97,20 @@
   display: inline;
 }
 
-/* ── Neon-tube purple glow on "Leave a star!" (matches homepage beat numbers) ─ */
+/* ── Bright plasma purple glow on "Leave a star!" ───────────────────────────── */
 .dk-star {
+  color: #7c3aed;
   filter:
-    drop-shadow(0 0 4px color-mix(in oklab, var(--dk-accent) 38%, transparent))
-    drop-shadow(0 0 12px color-mix(in oklab, var(--dk-accent) 22%, transparent));
+    drop-shadow(0 0 4px rgb(139 92 246 / 0.55))
+    drop-shadow(0 0 12px rgb(124 58 237 / 0.38));
 }
 
 .dark .dk-star {
-  color: color-mix(in oklab, var(--dk-accent) 35%, white);
+  color: #ead6ff;
   filter:
-    drop-shadow(0 0 3px var(--dk-accent))
-    drop-shadow(0 0 10px var(--dk-accent))
-    drop-shadow(0 0 22px var(--dk-accent))
-    drop-shadow(0 0 44px color-mix(in oklab, var(--dk-accent) 70%, transparent));
+    drop-shadow(0 0 3px rgb(233 213 255 / 0.92))
+    drop-shadow(0 0 10px rgb(168 85 247 / 0.92))
+    drop-shadow(0 0 24px rgb(153 51 255 / 0.72));
 }
 
 /* ── Refined, restrained typography scale on /docs ─────────────────────────── */
@@ -311,9 +311,52 @@ html #nd-page .prose td:first-child code {
   display: none !important;
 }
 
-/* White text on Kyber's deep violet accent button (WCAG AA 5.7:1 light / 4.9:1 dark). */
+/* ── Option C (Obsidian + Subtle Purple Plasma Rim) on /docs agent-prompt CTAs ─ */
+#nd-page .dk-cta,
 #nd-page .dk-agent-copy {
-  color: #ffffff;
+  border: 1px solid hsl(265 62% 76%);
+  background: linear-gradient(180deg, hsl(265 100% 98.5%) 0%, hsl(265 80% 95.5%) 100%);
+  color: hsl(265 55% 24%);
+  box-shadow: 0 1px 2px rgb(124 58 237 / 0.08);
+  transition: background 140ms, border-color 140ms, box-shadow 140ms;
+}
+
+#nd-page .dk-cta svg,
+#nd-page .dk-agent-copy svg {
+  color: #7c3aed;
+}
+
+#nd-page .dk-cta:hover,
+#nd-page .dk-agent-copy:hover {
+  filter: none;
+  border-color: #7c3aed;
+  box-shadow: 0 6px 20px -8px rgb(124 58 237 / 0.32);
+}
+
+.dark #nd-page .dk-cta,
+.dark #nd-page .dk-agent-copy {
+  border-color: rgb(168 85 247 / 0.48);
+  background: linear-gradient(180deg, rgb(153 51 255 / 0.16) 0%, rgb(20 14 30 / 0.92) 100%);
+  color: hsl(0 0% 98%);
+  box-shadow:
+    inset 0 1px 0 rgb(216 180 254 / 0.22),
+    0 0 20px -8px rgb(153 51 255 / 0.45);
+}
+
+.dark #nd-page .dk-cta svg,
+.dark #nd-page .dk-agent-copy svg {
+  color: #d8b4fe;
+  filter: drop-shadow(0 0 8px rgb(168 85 247 / 0.85));
+}
+
+.dark #nd-page .dk-cta:hover,
+.dark #nd-page .dk-agent-copy:hover {
+  filter: none;
+  border-color: rgb(192 132 252 / 0.72);
+  background: linear-gradient(180deg, rgb(153 51 255 / 0.24) 0%, rgb(26 17 40 / 0.96) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(216 180 254 / 0.3),
+    0 0 26px -6px rgb(153 51 255 / 0.6);
 }
 
 /* GitHub Light's #E36209 orange drops to 3.34:1 on #fafafa; deepen to WCAG AA 5.15:1 in light mode. */
