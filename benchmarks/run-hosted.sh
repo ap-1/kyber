@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# Runs the hosted comparison suite (Kyber cloud VM, Convex Cloud, Hosted Supabase
+# Postgres Changes, and Cloud Firestore) from one client machine over TLS, with
+# rotated system and rate order across rounds.
+#
+# Configure any subset of targets via environment variables:
+#   KYBER_HOSTED_PG        Postgres URL (with sslmode=require or verify-full)
+#   CONVEX_BENCH_URL       Convex Cloud production deployment URL
+#   SUPABASE_HOSTED_PG     Supabase Postgres URL (session pooler or direct IPv6)
+#   SUPABASE_REALTIME_URL  Supabase Realtime WebSocket URL (wss://<ref>.supabase.co/realtime/v1)
+#   SUPABASE_ANON_KEY      Supabase project anon JWT
+#   FIRESTORE_BENCH_PROJECT  GCP/Firebase project ID (with GOOGLE_APPLICATION_CREDENTIALS set)
+#
+# Usage:
+#   ./benchmarks/run-hosted.sh [out-dir]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="${1:-$ROOT/bench-hosted-out}"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+
+ROUNDS="${ROUNDS:-5}"
+COUNT="${COUNT:-100}"
+SECONDS_PER_RATE="${SECONDS_PER_RATE:-4}"
+RATES_STR="${RATES:-60 120 240 480 960 1920}"
+ROOMS="${ROOMS:-1000}"
+ROOMS_WRITES="${ROOMS_WRITES:-100}"
+WORKLOADS="${WORKLOADS:-leaderboard rooms}"
+
+read -r -a ALL_RATES <<< "$RATES_STR"
+
+if [ -n "${SYSTEMS:-}" ]; then
+  read -r -a ACTIVE_SYSTEMS <<< "$SYSTEMS"
+else
+  ACTIVE_SYSTEMS=()
+  [ -n "${KYBER_HOSTED_PG:-}" ] && ACTIVE_SYSTEMS+=(kyber)
+  [ -n "${CONVEX_BENCH_URL:-}" ] && ACTIVE_SYSTEMS+=(convex)
+  [ -n "${SUPABASE_HOSTED_PG:-}" ] && [ -n "${SUPABASE_REALTIME_URL:-}" ] && [ -n "${SUPABASE_ANON_KEY:-}" ] && ACTIVE_SYSTEMS+=(changes)
+  [ -n "${FIRESTORE_BENCH_PROJECT:-}" ] && ACTIVE_SYSTEMS+=(firestore)
+fi
+
+if [ "${#ACTIVE_SYSTEMS[@]}" -eq 0 ]; then
+  echo "No targets configured. Set env vars for at least one backend." >&2
+  exit 1
+fi
+
+if [[ " ${ACTIVE_SYSTEMS[*]} " == *" changes "* ]]; then
+  echo "==> Ensuring Supabase Realtime wal2json slot is active"
+  node - "$ROOT" <<'NODE'
+const [root] = process.argv.slice(2);
+const { default: postgres } = await import(root + "/kybersql/src/index.ts");
+const sql = postgres(process.env.SUPABASE_HOSTED_PG, { max: 1, onnotice: () => {} });
+await sql.unsafe("create table if not exists public.bench_rt_anchor(id int primary key)");
+await sql.unsafe("alter table public.bench_rt_anchor disable row level security");
+await sql.unsafe("grant select on public.bench_rt_anchor to anon");
+try { await sql.unsafe("alter publication supabase_realtime add table public.bench_rt_anchor"); } catch {}
+for (let i = 0; i < 40; i++) {
+  const slots = await sql`select slot_name from pg_replication_slots where plugin = 'wal2json' and active`;
+  if (slots.length) {
+    console.log("    wal2json slot active:", slots[0].slot_name);
+    break;
+  }
+  await new Promise((r) => setTimeout(r, 2000));
+}
+await sql.end();
+NODE
+  cleanup_anchor() {
+    node - "$ROOT" <<'NODE' || true
+const [root] = process.argv.slice(2);
+const { default: postgres } = await import(root + "/kybersql/src/index.ts");
+const sql = postgres(process.env.SUPABASE_HOSTED_PG, { max: 1, onnotice: () => {} });
+await sql.unsafe("drop table if exists public.bench_rt_anchor");
+await sql.end();
+NODE
+  }
+  trap cleanup_anchor EXIT
+fi
+
+echo "==> Measuring TCP RTT and collecting environment metadata"
+node - "$OUT/env-hosted.json" "$ROOT" "${ACTIVE_SYSTEMS[*]}" <<'NODE'
+import { execSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import { performance } from "node:perf_hooks";
+
+const [outPath, root, sysList] = process.argv.slice(2);
+const systems = sysList.split(" ").filter(Boolean);
+
+function probeTcp(host, port, samples = 50) {
+  return new Promise((resolve) => {
+    const times = [];
+    let i = 0;
+    const next = () => {
+      if (i++ >= samples) {
+        times.sort((a, b) => a - b);
+        const p = (q) => times[Math.min(times.length - 1, Math.ceil(q * times.length) - 1)];
+        return resolve({
+          host, port, samples: times.length,
+          minMs: Number(times[0]?.toFixed(2) ?? 0),
+          p50Ms: Number((p(0.5) ?? 0).toFixed(2)),
+          p95Ms: Number((p(0.95) ?? 0).toFixed(2)),
+        });
+      }
+      const start = performance.now();
+      const sock = net.connect({ host, port, timeout: 5000 });
+      sock.once("connect", () => {
+        times.push(performance.now() - start);
+        sock.destroy();
+        setTimeout(next, 15);
+      });
+      sock.once("error", () => { sock.destroy(); setTimeout(next, 15); });
+      sock.once("timeout", () => { sock.destroy(); setTimeout(next, 15); });
+    };
+    next();
+  });
+}
+
+const rtts = {};
+if (systems.includes("kyber") && process.env.KYBER_HOSTED_PG) {
+  const u = new URL(process.env.KYBER_HOSTED_PG);
+  rtts.kyberPostgres = await probeTcp(u.hostname, Number(u.port || 5432));
+}
+if (systems.includes("convex") && process.env.CONVEX_BENCH_URL) {
+  const u = new URL(process.env.CONVEX_BENCH_URL);
+  rtts.convexCloud = await probeTcp(u.hostname, Number(u.port || 443));
+}
+if (systems.includes("changes") && process.env.SUPABASE_HOSTED_PG && process.env.SUPABASE_REALTIME_URL) {
+  const uPg = new URL(process.env.SUPABASE_HOSTED_PG);
+  const uRt = new URL(process.env.SUPABASE_REALTIME_URL);
+  rtts.supabasePostgres = await probeTcp(uPg.hostname, Number(uPg.port || 5432));
+  rtts.supabaseRealtime = await probeTcp(uRt.hostname, Number(uRt.port || 443));
+}
+if (systems.includes("firestore")) {
+  rtts.firestore = await probeTcp("firestore.googleapis.com", 443);
+}
+
+let gitSha = process.env.KYBER_GIT_SHA || "unknown";
+try {
+  gitSha = execSync("git rev-parse HEAD", { cwd: root, encoding: "utf8" }).trim();
+} catch {}
+
+const env = {
+  measuredAt: new Date().toISOString(),
+  gitSha,
+  node: process.version,
+  platform: os.platform(),
+  release: os.release(),
+  arch: os.arch(),
+  cpuModel: os.cpus()[0]?.model,
+  vcpus: os.cpus().length,
+  memGiB: Number((os.totalmem() / (1024 ** 3)).toFixed(2)),
+  systems,
+  tcpRtt: rtts,
+};
+writeFileSync(outPath, JSON.stringify(env, null, 2) + "\n");
+console.log(JSON.stringify(env, null, 2));
+NODE
+
+rotate() {
+  local shift="$1"; shift
+  local arr=("$@")
+  local n="${#arr[@]}"
+  local out=()
+  for ((i = 0; i < n; i++)); do
+    out+=("${arr[$(((i + shift) % n))]}")
+  done
+  printf '%s\n' "${out[@]}"
+}
+
+run_one() {
+  local workload="$1" sys="$2" rates_csv="$3" outfile="$4"
+  local tmp="$OUT/.last.json"
+  rm -f "$tmp"
+  case "$sys" in
+    kyber)
+      if [ "$workload" = "leaderboard" ]; then
+        KYBER_BENCH_PG="$KYBER_HOSTED_PG" BENCH_NO_SERIAL=1 \
+          node "$ROOT/kybersql/bench/rooms/race.mjs" kyber "$COUNT" "$SECONDS_PER_RATE" "$rates_csv" > "$tmp"
+      else
+        KYBER_BENCH_PG="$KYBER_HOSTED_PG" \
+          node "$ROOT/kybersql/bench/rooms/run.mjs" kyber "$ROOMS" "$ROOMS_WRITES" > "$tmp"
+      fi
+      ;;
+    convex)
+      if [ "$workload" = "leaderboard" ]; then
+        BENCH_NO_SERIAL=1 \
+          node "$ROOT/kybersql/bench/rooms/race.mjs" convex "$COUNT" "$SECONDS_PER_RATE" "$rates_csv" > "$tmp"
+      else
+        node "$ROOT/kybersql/bench/rooms/run.mjs" convex "$ROOMS" "$ROOMS_WRITES" > "$tmp"
+      fi
+      ;;
+    changes)
+      if [ "$workload" = "leaderboard" ]; then
+        KYBER_BENCH_PG="$SUPABASE_HOSTED_PG" BENCH_NO_SERIAL=1 \
+          node "$ROOT/kybersql/bench/rooms/race.mjs" changes "$COUNT" "$SECONDS_PER_RATE" "$rates_csv" > "$tmp"
+      else
+        KYBER_BENCH_PG="$SUPABASE_HOSTED_PG" \
+          node "$ROOT/kybersql/bench/rooms/run.mjs" changes "$ROOMS" "$ROOMS_WRITES" > "$tmp"
+      fi
+      ;;
+    firestore)
+      if [ "$workload" = "leaderboard" ]; then
+        BENCH_NO_SERIAL=1 \
+          node "$ROOT/kybersql/bench/rooms/race.mjs" firestore "$COUNT" "$SECONDS_PER_RATE" "$rates_csv" > "$tmp"
+      else
+        node "$ROOT/kybersql/bench/rooms/run.mjs" firestore "$ROOMS" "$ROOMS_WRITES" > "$tmp"
+      fi
+      ;;
+    *)
+      echo "Unknown system: $sys" >&2
+      exit 1
+      ;;
+  esac
+  cat "$tmp" >> "$outfile"
+  rm -f "$tmp"
+}
+
+if [[ " $WORKLOADS " == *" leaderboard "* ]]; then
+  LB_OUT="$OUT/leaderboard-hosted.jsonl"
+  : > "$LB_OUT"
+  for ((r = 0; r < ROUNDS; r++)); do
+    mapfile -t ORDER < <(rotate "$r" "${ACTIVE_SYSTEMS[@]}")
+    mapfile -t RORDER < <(rotate "$r" "${ALL_RATES[@]}")
+    RATES_CSV="$(IFS=,; echo "${RORDER[*]}")"
+    echo "==> Leaderboard round $((r + 1))/$ROUNDS: order=(${ORDER[*]}) rates=($RATES_CSV)"
+    for sys in "${ORDER[@]}"; do
+      echo "    -> $sys"
+      run_one leaderboard "$sys" "$RATES_CSV" "$LB_OUT"
+    done
+  done
+fi
+
+if [[ " $WORKLOADS " == *" rooms "* ]]; then
+  RM_OUT="$OUT/rooms-hosted.jsonl"
+  : > "$RM_OUT"
+  for ((r = 0; r < ROUNDS; r++)); do
+    mapfile -t ORDER < <(rotate "$r" "${ACTIVE_SYSTEMS[@]}")
+    echo "==> Rooms round $((r + 1))/$ROUNDS: order=(${ORDER[*]})"
+    for sys in "${ORDER[@]}"; do
+      echo "    -> $sys"
+      run_one rooms "$sys" "" "$RM_OUT"
+    done
+  done
+fi
+
+echo "==> Done. Summaries:"
+if [ -f "$OUT/leaderboard-hosted.jsonl" ] && [ -s "$OUT/leaderboard-hosted.jsonl" ]; then
+  node "$ROOT/kybersql/bench/rooms/speed-summary.mjs" < "$OUT/leaderboard-hosted.jsonl"
+fi
+if [ -f "$OUT/rooms-hosted.jsonl" ] && [ -s "$OUT/rooms-hosted.jsonl" ]; then
+  node "$ROOT/kybersql/bench/rooms/summary.mjs" < "$OUT/rooms-hosted.jsonl"
+fi

@@ -18,16 +18,16 @@ A writer cycles through promotions to first place and demotions off the board. E
 Every benchmark in this directory follows five rules:
 
 - **Real queries, not row pushes.** Demotions force the backend to pull the eleventh-place player back onto the board. A broadcast trigger pushing changed rows cannot maintain this query without refetching or embedding query logic in write triggers. Supabase Broadcast is excluded.
-- **Single-service isolation.** Self-hosted runs execute on one dedicated Linux VM with only one database service running during each trial. No background engine competes for CPU or WAL decoding.
+- **Isolated environments.** Self-hosted runs execute on one dedicated Linux VM with only one database service active per trial. Hosted runs execute from one Northern Virginia client VM over TLS and are reported separately.
 - **Explicit clocks and metrics.** Separate writer and reader clients share one monotonic clock. Every workload separates single-write latency, scheduled-load delivery, 60 Hz fresh intervals, and warm multi-query fan-out.
 - **Full verification.** Every delivered result is checked in full (every row, value, and order) before stopping the clock. Cold startup is kept out of cross-system tables because subscription concurrency differs across clients.
-- **Transparent variation.** System order and rate order rotate across five rounds. Every table lists individual run medians beside pooled percentiles, backed by raw samples and [run-self-hosted.sh](./run-self-hosted.sh).
+- **Transparent variation.** System order and rate order rotate across five rounds. Every table lists individual run medians beside pooled percentiles, backed by raw samples and reproducible runner scripts.
 
-Self-hosted numbers share one dedicated Linux host and Docker network, never mixed with hosted cloud runs.
+Self-hosted and hosted numbers never share a table.
 
-## Top-10 leaderboard
+## Self-hosted leaderboard
 
-Kyber and Convex keep the top 10 current on the server over matching indexes. Supabase Postgres Changes subscribes to table updates without triggers. On each event it refetches the top-10 query, keeping at most one refetch in flight.
+Kyber and self-hosted Convex keep the top 10 current on the server over matching indexes. Supabase Postgres Changes subscribes to table updates without triggers. On each event it refetches the top-10 query, keeping at most one refetch in flight.
 
 ### Queries
 
@@ -84,7 +84,7 @@ The writer schedules writes for four seconds per rate across five rotated rounds
 | 1,920 | Convex | 6% | 100.9 | 638.73 |
 | 1,920 | Supabase Postgres Changes | 98% | 76.8 | 4.95 |
 
-- **Kyber:** Delivered every write through 480 a second and 99.2% at 960 a second. At 1,920 a second, one query's default 10% worker share (`kyber.rerun_max_share`) folded some commits into newer boards.
+- **Kyber:** Delivered every write through 480 a second and 99.2% at 960 a second. At 1,920 a second on `3296dc0f`, one query's default 10% worker share (`kyber.rerun_max_share`) folded some commits into newer boards.
 - **Convex:** The reader received every write its single WebSocket client sent. That client finished about 101 to 112 mutations a second, hitting the 64-in-flight cap from 240 a second onward. That cap is a single-client limit, not an engine ceiling.
 - **Supabase Postgres Changes:** Refetched on each poller wake, peaking at 96.5 boards a second. Its scheduled median covers only the latest write caught by each refetch, not skipped writes between polls.
 
@@ -100,7 +100,7 @@ At 60 writes a second, one write is due every 1/60 second. Each number counts ho
 
 The count measures arrivals in JavaScript, not frames a browser drew.
 
-## Chat join across 1,000 rooms
+## Self-hosted 1,000-room join
 
 One client watches 1,000 chat rooms, each holding 30 messages. A separate writer renames an author who posted in three rooms, leaving 997 rooms untouched.
 
@@ -143,9 +143,74 @@ After initial results and five warmups, the writer renames 100 authors per run a
 
 Both Kyber and Convex used separate persistent connections for writer and reader (Postgres TCP and Convex WebSocket `ConvexClient`). No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename. Initial load times are omitted because subscription setup concurrency differs across clients.
 
-## Hosted comparisons
+## Hosted leaderboard
 
-Hosted runs for Convex Cloud, hosted Supabase (Postgres Changes), and Cloud Firestore (Firebase) are queued next. They will run from one same-region cloud VM over direct TLS, reported in a separate section from self-hosted numbers.
+These runs repeat the 1,000-player leaderboard from one GCP client VM (`us-east4-a`) over TLS. Every target sits in Northern Virginia: a Kyber VM (`us-east4-b`), Convex Cloud Production, and Hosted Supabase (`us-east-1`).
+
+### One write at a time
+
+Each system ran 500 isolated writes across five rotated rounds over TLS:
+
+| System | Median (ms) | p95 (ms) | Run medians (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **2.29** | **3.25** | 2.89, 2.08, 2.92, 2.06, 1.97 | **1.72** | **0.30** |
+| Convex Cloud (Production S16) | 35.77 | 50.50 | 33.89, 35.40, 34.73, 40.36, 36.58 | 25.77 | 9.67 |
+| Hosted Supabase Postgres Changes | 499.67 | 505.22 | 499.60, 499.68, 500.10, 499.71, 499.19 | 5.23 | 494.30 |
+
+Baseline TCP round-trip times for every endpoint are listed in [Hosted environment](#hosted-environment). Cloud Firestore (`us-east4`) will join this table once its project quota covers the five-round sweep.
+
+### Writes on a schedule
+
+The writer scheduled writes for four seconds per rate across five rotated rounds without waiting for the reader:
+
+| Scheduled/s | System | Writes sent | Correct boards/s | Median from send (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 60 | Kyber (cloud VM, TLS) | 100% | 60.0 | 2.08 |
+| 60 | Convex Cloud (Production S16) | 100% | 54.4 | 74.98 |
+| 60 | Hosted Supabase Postgres Changes | 100% | 30.2 | 11.59 |
+| 120 | Kyber (cloud VM, TLS) | 100% | 120.0 | 1.63 |
+| 120 | Convex Cloud (Production S16) | 59% | 55.4 | 1,049.79 |
+| 120 | Hosted Supabase Postgres Changes | 100% | 78.4 | 8.78 |
+| 240 | Kyber (cloud VM, TLS) | 100% | 239.9 | 1.49 |
+| 240 | Convex Cloud (Production S16) | 31% | 56.7 | 1,051.08 |
+| 240 | Hosted Supabase Postgres Changes | 100% | 91.1 | 7.61 |
+| 480 | Kyber (cloud VM, TLS) | 100% | 479.4 | 1.39 |
+| 480 | Convex Cloud (Production S16) | 15% | 56.9 | 1,067.10 |
+| 480 | Hosted Supabase Postgres Changes | 100% | 53.0 | 6.60 |
+| 960 | Kyber (cloud VM, TLS) | 100% | 957.5 | 1.31 |
+| 960 | Convex Cloud (Production S16) | 8% | 56.9 | 1,053.44 |
+| 960 | Hosted Supabase Postgres Changes | 94% | 15.3 | 70.71 |
+| 1,920 | Kyber (cloud VM, TLS) | 96% | 1,823.0 | 24.22 |
+| 1,920 | Convex Cloud (Production S16) | 4% | 58.8 | 1,057.68 |
+| 1,920 | Hosted Supabase Postgres Changes | 47% | 15.8 | 71.32 |
+
+- **Kyber (cloud VM, TLS):** Built from `475191d3` with listener read-ahead enabled and uncontested worker reruns. It delivered 99.9% of sent writes at 1,920 a second across zones over TLS.
+- **Convex Cloud (Production S16):** Delivered nearly every write its single WebSocket client sent, plateauing at 54 to 59 mutations a second on the 64-in-flight client cap from 120 a second onward.
+- **Hosted Supabase Postgres Changes:** Peaked at 91.1 boards a second at 240 writes a second before falling to 15 to 16 a second at 960 to 1,920 writes a second under the Free tier's 100 events/s Realtime limit and pooler load.
+
+### New boards at 60 Hz
+
+At 60 writes a second, each count shows how many of the 60 intervals brought a new board:
+
+| System | Intervals with a new board/s | Each run |
+| --- | ---: | ---: |
+| Kyber (cloud VM, TLS) | **60.0** | 60.0, 60.0, 60.0, 60.0, 60.0 |
+| Convex Cloud (Production S16) | 50.0 | 50.0, 52.3, 53.3, 45.8, 49.0 |
+| Hosted Supabase Postgres Changes | 24.4 | 7.3, 34.0, 13.5, 26.8, 40.8 |
+
+The count measures arrivals in JavaScript, not frames a browser drew.
+
+## Hosted 1,000-room join
+
+The same client VM ran 500 warm author renames across 1,000 watched rooms over five rotated rounds. Each round ran 100 renames, pausing 20 ms after all three affected rooms updated:
+
+| System | Median (ms) | p95 (ms) | p99 (ms) | Run medians (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **2.07** | **3.18** | **3.39** | 1.92, 2.85, 2.96, 1.92, 2.12 | **1.49** | **0.52** |
+| Convex Cloud (Production S16) | 87.32 | 119.95 | 204.02 | 83.44, 81.89, 91.24, 84.57, 99.53 | 24.36 | 62.03 |
+| Hosted Supabase Postgres Changes | 499.23 | 575.15 | 582.83 | 498.68, 499.25, 499.25, 499.83, 499.32 | 5.66 | 493.91 |
+
+No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename. Baseline TCP round-trip times before this run appear in [Hosted environment](#hosted-environment).
 
 ## Reproduction
 
@@ -154,22 +219,46 @@ Verify every table above offline from the committed raw samples with Node 24 or 
 ```sh
 gzip -dc benchmarks/data/leaderboard-self-hosted.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
 gzip -dc benchmarks/data/rooms-self-hosted.jsonl.gz | node kybersql/bench/rooms/summary.mjs
+gzip -dc benchmarks/data/leaderboard-hosted.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
+gzip -dc benchmarks/data/rooms-hosted.jsonl.gz | node kybersql/bench/rooms/summary.mjs
 ```
 
-Re-run the entire single-service isolated suite on any Linux machine with Docker:
+Re-run the single-service isolated self-hosted suite on any Linux machine with Docker:
 
 ```sh
 ./benchmarks/run-self-hosted.sh ./bench-out
 ```
 
+Re-run the hosted suite from a cloud VM after setting target environment variables:
+
+```sh
+./benchmarks/run-hosted.sh ./bench-hosted-out
+```
+
 See [kybersql/bench/rooms](../kybersql/bench/rooms/README.md) for individual workload scripts and adapter setup.
 
-### Test environment
+### Self-hosted environment
 
 - **Machine:** Dedicated GCP `c3-standard-4` VM (`us-east4-a`), 4 Intel Xeon Platinum 8481C vCPUs, 15 GiB RAM, Ubuntu 24.04 (Linux 7.0.0-1021-gcp). Node 26.15.0 ran on the same Docker bridge network. Only one database service ran during each trial.
 - **Postgres (Kyber):** 18.7 with Kyber built from [`3296dc0f`](https://github.com/reylosql/kyber/commit/3296dc0fa9576e8c46b71102ae4020506df38318) preloaded; logical decoding, fsync, and synchronous commit were enabled. Writer used prepared `UPDATE` statements.
 - **Convex:** JS 1.51.2, self-hosted SQLite backend (`ghcr.io/convex/convex-backend@sha256:3f80ac31cae019a7bf7cd638bf4c2b046e3f0f1038fe673c1e7679c1a43577f7`). Separate `ConvexClient` WebSocket connections handled mutations and queries in both workloads.
 - **Supabase Postgres Changes:** Realtime `v2.143.4` (`public.ecr.aws/supabase/realtime@sha256:35e99d3f1cbba5aa5585e8ac3cf70ecc54909ee4aee0626effed93c60fb41439`) and JS 2.119.0 on plain Postgres 18.7 with `wal2json` (no Kyber loaded). Public channels, no RLS, tenant limits raised to 10,000 events/s and 10 MB/s, default 100 ms `poll_interval_ms`.
+
+### Hosted environment
+
+- **Client machine:** Dedicated GCP `c3-standard-4` VM (`us-east4-a`), 4 Intel Xeon Platinum 8481C vCPUs, 15 GiB RAM, Ubuntu 24.04 (Linux 7.0.0-1021-gcp), Node 26.15.0.
+- **Kyber (cloud VM, TLS):** Dedicated GCP `c3-standard-4` VM in a separate zone (`us-east4-b`), Postgres 18.7 with Kyber built from [`475191d3`](https://github.com/reylosql/kyber/commit/475191d3766996373b793ea74e2102f6bb97267c) preloaded (`kyber.read_ahead = on`, `fsync = on`, `synchronous_commit = on`). Connected across zones over verified TLS (`sslmode=verify-full`).
+- **Convex Cloud:** Production deployment in `US East (N. Virginia)`, deployment class S16, JS 1.51.2 over WSS. Separate `ConvexClient` WebSocket connections handled mutations and queries.
+- **Hosted Supabase:** Free-tier project in AWS `us-east-1`, Postgres 17.12, Realtime `2.190.13` (`100` events/s and `100 KB/s` tier limits), JS 2.119.0. Postgres traffic used the IPv4 Supavisor session pooler on port 5432 (`sslmode=require`). Auto-enabled RLS was disabled on temporary benchmark tables to match other backends, and an anchor table stayed in `supabase_realtime` during the run so the `wal2json` slot remained active.
+
+Before each hosted run, 50 TCP probes measured baseline round-trip times ([env-hosted.json](./data/env-hosted.json)):
+
+| Endpoint | Region | Leaderboard median / p95 (ms) | Rooms median / p95 (ms) |
+| --- | --- | ---: | ---: |
+| Kyber VM (Postgres TLS) | GCP `us-east4-b` | 0.97 / 1.22 | 0.79 / 0.91 |
+| Convex Cloud (WSS) | AWS `us-east-1` | 2.46 / 3.15 | 2.39 / 3.11 |
+| Supabase Realtime (WSS) | AWS `us-east-1` | 2.78 / 3.19 | 2.57 / 3.33 |
+| Supabase Postgres (session pooler) | AWS `us-east-1` | 4.59 / 7.50 | 4.30 / 7.47 |
 
 ### Trial design
 
@@ -178,4 +267,4 @@ See [kybersql/bench/rooms](../kybersql/bench/rooms/README.md) for individual wor
 - **Skipped writes:** The leaderboard writer skips a slot when 64 writes await replies or it falls a full interval behind. Skipped writes count as scheduled, not sent.
 - **Rates:** Every rate comes from one writing client. None is the most a system can take.
 - **Calculations:** Percentiles are nearest-rank over pooled samples. Boards per second divide distinct boards received by elapsed time until every reply and the final board arrive. That floor is four seconds.
-- **Not measured:** Multiple readers or writers, initial sync, rendering, or hosted services.
+- **Not measured:** Multiple readers or writers, initial sync, rendering, or multi-region replication.

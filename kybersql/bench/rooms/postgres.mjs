@@ -61,6 +61,7 @@ export async function open(mode, id) {
           await tx.unsafe(`analyze public.${table}`);
         }
         if (mode === "changes") {
+          await tx.unsafe(`alter table public.${author} disable row level security`);
           await tx.unsafe(`grant select on public.${author} to anon`);
           await tx.unsafe(`alter publication supabase_realtime add table public.${author}`);
         }

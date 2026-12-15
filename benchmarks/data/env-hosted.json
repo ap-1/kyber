@@ -1,0 +1,124 @@
+{
+  "gitSha": "475191d3766996373b793ea74e2102f6bb97267c",
+  "node": "v26.15.0",
+  "clientMachine": {
+    "provider": "GCP",
+    "machineType": "c3-standard-4",
+    "zone": "us-east4-a",
+    "platform": "linux",
+    "release": "7.0.0-1021-gcp",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+    "vcpus": 4,
+    "memGiB": 15.61
+  },
+  "targets": {
+    "kyber": {
+      "provider": "GCP",
+      "machineType": "c3-standard-4",
+      "zone": "us-east4-b",
+      "postgres": "18.7 (Ubuntu 18.7-1.pgdg24.04+5)",
+      "kyberRevision": "475191d3766996373b793ea74e2102f6bb97267c",
+      "tls": "sslmode=verify-full",
+      "readAhead": true,
+      "fsync": true,
+      "synchronousCommit": true
+    },
+    "convex": {
+      "provider": "Convex Cloud",
+      "deployment": "production",
+      "region": "US East (N. Virginia)",
+      "deploymentClass": "S16",
+      "clientVersion": "1.51.2"
+    },
+    "changes": {
+      "provider": "Supabase (hosted Free tier)",
+      "region": "us-east-1",
+      "postgres": "17.12",
+      "realtimeVersion": "2.190.13",
+      "clientVersion": "2.119.0",
+      "connection": "Supavisor session pooler (port 5432, sslmode=require)",
+      "realtimeLimits": {
+        "maxEventsPerSecond": 100,
+        "maxBytesPerSecond": 100000,
+        "maxConcurrentUsers": 200
+      }
+    }
+  },
+  "leaderboardRun": {
+    "measuredAt": "2026-12-15T17:08:11.308Z",
+    "systems": [
+      "kyber",
+      "convex",
+      "changes"
+    ],
+    "tcpRtt": {
+      "kyberPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 0.78,
+        "p50Ms": 0.97,
+        "p95Ms": 1.22
+      },
+      "convexCloud": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 2.06,
+        "p50Ms": 2.46,
+        "p95Ms": 3.15
+      },
+      "supabasePostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.38,
+        "p50Ms": 4.59,
+        "p95Ms": 7.5
+      },
+      "supabaseRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 2.27,
+        "p50Ms": 2.78,
+        "p95Ms": 3.19
+      }
+    }
+  },
+  "roomsRun": {
+    "measuredAt": "2026-12-15T17:35:38.251Z",
+    "systems": [
+      "kyber",
+      "convex",
+      "changes"
+    ],
+    "tcpRtt": {
+      "kyberPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 0.67,
+        "p50Ms": 0.79,
+        "p95Ms": 0.91
+      },
+      "convexCloud": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 1.9,
+        "p50Ms": 2.39,
+        "p95Ms": 3.11
+      },
+      "supabasePostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.5,
+        "p50Ms": 4.3,
+        "p95Ms": 7.47
+      },
+      "supabaseRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 1.9,
+        "p50Ms": 2.57,
+        "p95Ms": 3.33
+      }
+    }
+  }
+}

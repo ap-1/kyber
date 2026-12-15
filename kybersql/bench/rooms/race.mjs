@@ -77,6 +77,109 @@ export function verifyBoard(rows) {
   return v;
 }
 
+export function createConcurrentVerifier() {
+  const scores = new Int32Array(POOL * 2);
+  for (const { id, score } of initialScores()) scores[id] = score;
+  let settled = 0;
+  const credited = new Set([0]);
+  let reorderedCount = 0;
+
+  return {
+    get reorderedCount() { return reorderedCount; },
+    verify(rows, sent, ackedPrefix = sent) {
+      const exact = verifyBoard(rows);
+      // Only treat an exact prefix match as settled when every write up to it
+      // has been acknowledged; otherwise an unapplied promote+demote pair looks
+      // identical to an already-demoted prefix.
+      if (exact !== null && exact >= settled && exact <= ackedPrefix && exact <= sent) {
+        const prev = settled;
+        for (let w = prev + 1; w <= exact; w++) {
+          const { id, score } = writeForVersion(w);
+          scores[id] = score;
+        }
+        settled = exact;
+        if (exact === 0) return { v: 0, settled: 0 };
+        let pick = null;
+        for (let w = exact; w > prev; w--) {
+          if (!credited.has(w)) {
+            pick = w;
+            break;
+          }
+        }
+        if (pick !== null) credited.add(pick);
+        return { v: pick, settled: exact };
+      }
+
+      // Check concurrent out-of-order writes in (settled, sent].
+      if (rows.length !== 10 || sent <= settled) return null;
+      const inBoard = new Uint8Array(POOL * 2);
+      for (let i = 0; i < 10; i++) {
+        const { id, score } = rows[i] ?? {};
+        if (!Number.isInteger(id) || id < 0 || id >= POOL * 2 || !Number.isInteger(score)) return null;
+        if (inBoard[id]) return null;
+        inBoard[id] = 1;
+        if (i > 0) {
+          const prev = rows[i - 1];
+          if (score > prev.score || (score === prev.score && id <= prev.id)) return null;
+        }
+      }
+
+      const touched = new Map();
+      for (let w = settled + 1; w <= sent; w++) {
+        const { id, score } = writeForVersion(w);
+        let list = touched.get(id);
+        if (!list) {
+          list = [];
+          touched.set(id, list);
+        }
+        list.push({ w, score });
+      }
+
+      // Every displayed row must match its settled score or a pending write in (settled, sent].
+      for (let i = 0; i < 10; i++) {
+        const { id, score } = rows[i];
+        if (score === scores[id]) continue;
+        const list = touched.get(id);
+        if (!list || !list.some((x) => x.score === score)) return null;
+      }
+
+      // Every player omitted from the top 10 must have a valid score that loses to rows[9].
+      const cutScore = rows[9].score;
+      const cutId = rows[9].id;
+      for (let id = 0; id < POOL * 2; id++) {
+        if (inBoard[id]) continue;
+        const base = scores[id];
+        if (base < cutScore || (base === cutScore && id > cutId)) continue;
+        const list = touched.get(id);
+        if (!list || !list.some((x) => x.score < cutScore || (x.score === cutScore && id > cutId))) {
+          return null;
+        }
+      }
+
+      // Credit at most one newly-visible write for this verified intermediate board.
+      reorderedCount++;
+      let pick = null;
+      for (let w = sent; w > settled; w--) {
+        if (credited.has(w)) continue;
+        const { id, score } = writeForVersion(w);
+        if (score === DEMOTED) {
+          // Only credit a demotion on an intermediate board if its matching promotion
+          // (w - 2) was already seen and the player has now left the board.
+          if (!inBoard[id] && credited.has(w - 2)) {
+            pick = w;
+            break;
+          }
+        } else if (inBoard[id] && rows.some((r) => r.id === id && r.score === score)) {
+          pick = w;
+          break;
+        }
+      }
+      if (pick !== null) credited.add(pick);
+      return { v: pick, settled: null };
+    },
+  };
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const [mode, n = "100", length = "4", order = "60,120,240,480,960,1920"] = process.argv.slice(2);
   const count = Number(n);
@@ -131,6 +234,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const writer = new Firestore({ projectId });
     const reader = new Firestore({ projectId });
     const scores = writer.collection(run);
+    const byDoc = new Map();
     let unsubscribe;
     return {
       async listen(check, fail) {
@@ -146,7 +250,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       },
       write: (v) => {
         const { id, score } = writeForVersion(v);
-        return scores.doc(String(id)).update({ score });
+        const prev = byDoc.get(id) ?? Promise.resolve();
+        const next = prev.catch(() => {}).then(() => scores.doc(String(id)).update({ score }));
+        byDoc.set(id, next);
+        return next;
       },
       async close() {
         unsubscribe?.();
@@ -180,6 +287,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           );
           await tx.unsafe(`analyze ${table}`);
           if (mode === "changes") {
+            await tx.unsafe(`alter table ${table} disable row level security`);
             await tx.unsafe(`grant select on ${table} to anon`);
             await tx.unsafe(`alter publication supabase_realtime add table ${table}`);
           }
@@ -243,22 +351,60 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
 
   const backend = mode === "convex" ? await convex() : mode === "firestore" ? await firestore() : pg();
+  const unordered = mode === "firestore";
+  const verifier = unordered ? createConcurrentVerifier() : null;
+  let sentCount = 0;
+  let ackedPrefix = 0;
+  const ackedSet = new Set();
+  let lastRows = null;
+  let emitFn = null;
   let result;
   try {
     const adapter = {
-      write: backend.write,
-      listen: (emit, fail) => backend.listen((rows) => {
-        const v = verifyBoard(rows);
-        if (v === null) return fail(new Error("Invalid top ten: " + JSON.stringify(rows.slice(0, 3))));
-        emit(v);
-      }, fail),
+      write: (v) => {
+        sentCount = v;
+        const p = Promise.resolve(backend.write(v));
+        if (!unordered) return p;
+        return p.then((res) => {
+          ackedSet.add(v);
+          while (ackedSet.has(ackedPrefix + 1)) {
+            ackedSet.delete(++ackedPrefix);
+          }
+          // If the latest delivered board already equals the now-acknowledged exact
+          // prefix (delivery beat acknowledgement), advance settled right away.
+          if (lastRows && emitFn) {
+            const exact = verifyBoard(lastRows);
+            if (exact !== null && exact <= ackedPrefix) {
+              const checked = verifier.verify(lastRows, sentCount, ackedPrefix);
+              if (checked && checked.settled !== null) emitFn(checked.v, checked.settled);
+            }
+          }
+          return res;
+        });
+      },
+      listen: (emit, fail) => {
+        emitFn = emit;
+        return backend.listen((rows) => {
+          if (!unordered) {
+            const v = verifyBoard(rows);
+            if (v === null) return fail(new Error("Invalid top ten: " + JSON.stringify(rows.slice(0, 3))));
+            emit(v);
+            return;
+          }
+          lastRows = rows;
+          const checked = verifier.verify(rows, sentCount, ackedPrefix);
+          if (checked === null) return fail(new Error("Invalid top ten: " + JSON.stringify(rows.slice(0, 3))));
+          emit(checked.v, checked.settled);
+        }, fail);
+      },
     };
-    result = await measureTicks(adapter, { count, seconds, rates, includeSerial });
+    result = await measureTicks(adapter, { count, seconds, rates, includeSerial, unordered });
   } finally {
     await backend.close();
   }
   process.stdout.write(JSON.stringify({
     mode, players: initial.length, workload: "mixed-rise-demote", seconds,
+    ...(verifier ? { reorderedSnapshots: verifier.reorderedCount } : {}),
     node: process.version, measuredAt: new Date().toISOString(), hostLoad: loadavg(), ...result,
   }) + "\n", () => process.exit(0));
 }

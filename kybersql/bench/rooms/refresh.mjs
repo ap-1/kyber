@@ -4,7 +4,11 @@ import { percentiles } from "./workload.mjs";
 
 // One writer, one row, a different listening client. A newer result can
 // supersede any number of intermediate versions, but never the final one.
-export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000, includeSerial = true }) {
+// When `unordered` is true (concurrent non-FIFO RPC writers such as Firestore),
+// `emit(v, settled)` records `v` as an observed distinct board while requiring
+// `settled === target` (exact full prefix) to resolve startup, isolated writes,
+// and trial drains.
+export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000, includeSerial = true, unordered = false }) {
   let latest = -1;
   let sent = 0;
   let repeated = 0;
@@ -14,16 +18,41 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
   failure.promise.catch(() => { stopped = true; });
   let target;
   let ready;
-  function emit(v) {
+  function emit(v, settled = v) {
     const at = performance.now();
-    if (!Number.isSafeInteger(v) || v < latest || v > sent || (latest === -1 && v !== 0)) {
-      failure.reject(new Error(`Invalid counter: saw ${v}, previously ${latest}, sent ${sent}`));
-    } else if (v === latest) {
+    if (!unordered) {
+      if (!Number.isSafeInteger(v) || v < latest || v > sent || (latest === -1 && v !== 0)) {
+        failure.reject(new Error(`Invalid counter: saw ${v}, previously ${latest}, sent ${sent}`));
+      } else if (v === latest) {
+        repeated++;
+      } else {
+        latest = v;
+        observed.set(v, at);
+        if (v === target) ready.resolve();
+      }
+      return;
+    }
+    if (latest === -1 && settled !== 0) {
+      failure.reject(new Error(`Invalid initial state: saw v=${v}, settled=${settled}`));
+      return;
+    }
+    if (v !== null) {
+      if (!Number.isSafeInteger(v) || v < 0 || v > sent) {
+        failure.reject(new Error(`Invalid unordered version: saw ${v}, sent ${sent}`));
+        return;
+      }
+      if (observed.has(v)) repeated++;
+      else observed.set(v, at);
+    } else if (settled === null || settled === latest) {
       repeated++;
-    } else {
-      latest = v;
-      observed.set(v, at);
-      if (v === target) ready.resolve();
+    }
+    if (settled !== null) {
+      if (!Number.isSafeInteger(settled) || settled < latest || settled > sent) {
+        failure.reject(new Error(`Invalid settled version: saw ${settled}, previously ${latest}, sent ${sent}`));
+        return;
+      }
+      if (settled > latest) latest = settled;
+      if (latest === target) ready.resolve();
     }
   }
   function waitFor(v) {
