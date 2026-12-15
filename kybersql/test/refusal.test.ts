@@ -37,6 +37,9 @@ describe("a statement the delta path refused", { skip }, () => {
     await sql.query(`alter database ${name} set kyber.rerun_max_share = 100`);
     await sql.query(`alter database ${name} set kyber.delta_check_seconds = 0`);
     await sql.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
+    // Off probation, which a build with assertions or faults may set (the crash hunt's servers do): a change on probation is
+    // delivered from a run, so the counts would not say which way a write went.
+    await sql.query(`alter database ${name} set kyber.delta_probation = 0`);
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_refusal_reader') then create role kyber_refusal_reader; end if; end $$");
     await sql.query("grant usage on schema public to kyber_refusal_reader");
     // Volatile functions, which the path refuses: one for a target, one for a policy.
