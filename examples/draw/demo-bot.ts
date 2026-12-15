@@ -104,9 +104,9 @@ function sampleCmds(cmds: Cmd[], stepPx: number, ox: number, oy: number, scale: 
 const DOODLES: Doodle[] = [
   {
     name: 'postgres elephant',
-    ox: -235,
-    oy: -84,
-    scale: 1.18,
+    ox: -295,
+    oy: -102,
+    scale: 0.88,
     strokes: [
       {
         color: 'blue',
@@ -153,9 +153,9 @@ const DOODLES: Doodle[] = [
   },
   {
     name: 'paper airplane',
-    ox: 10,
-    oy: -86,
-    scale: 1.2,
+    ox: 15,
+    oy: -115,
+    scale: 0.9,
     strokes: [
       {
         color: 'purple',
@@ -190,9 +190,9 @@ const DOODLES: Doodle[] = [
   },
   {
     name: 'doodle cat',
-    ox: 245,
-    oy: -82,
-    scale: 1.15,
+    ox: 295,
+    oy: -100,
+    scale: 0.88,
     strokes: [
       {
         color: 'orange',
@@ -227,9 +227,9 @@ const DOODLES: Doodle[] = [
   },
   {
     name: 'steaming mug',
-    ox: -235,
-    oy: 86,
-    scale: 1.15,
+    ox: -295,
+    oy: 102,
+    scale: 0.88,
     strokes: [
       {
         color: 'brown',
@@ -278,9 +278,9 @@ const DOODLES: Doodle[] = [
   },
   {
     name: 'sprouting flower',
-    ox: 5,
-    oy: 88,
-    scale: 1.18,
+    ox: 10,
+    oy: 112,
+    scale: 0.88,
     strokes: [
       {
         color: 'green',
@@ -321,9 +321,9 @@ const DOODLES: Doodle[] = [
   },
   {
     name: 'sun & cloud',
-    ox: 240,
-    oy: 84,
-    scale: 1.18,
+    ox: 295,
+    oy: 102,
+    scale: 0.88,
     strokes: [
       { color: 'orange', width: 5, cmds: [['ARC', -14, -14, 15, 15, 0, Math.PI * 2]] },
       ...[0, 1, 2, 3, 4, 5].map(
@@ -356,9 +356,9 @@ const DOODLES: Doodle[] = [
 
 const WS_URL = process.env.DEMO_WS ?? 'wss://draw.kybersql.com/api/demo/events';
 const CLIENT_ID = process.env.CLIENT_ID ?? 'kyber-bot';
-// 6 non-overlapping doodles × (~5s sketch + 6s pause) ≈ 66s cycle > 60s stroke lifetime.
-const PAUSE_MS = Number(process.env.PAUSE_MS ?? 6_000);
-const FRAME_MS = 32;
+// Leisurely pace (~7s sketch + 24s pause) leaves only ~2 small doodles visible at a time and keeps the center free.
+const PAUSE_MS = Number(process.env.PAUSE_MS ?? 24_000);
+const FRAME_MS = 42;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const clock = () => Math.round((performance.timeOrigin + performance.now()) * 10) / 10;
