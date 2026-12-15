@@ -127,7 +127,7 @@ extern int kyber_run_cost_faults;
 /* observer.c */
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
-extern void kyber_capture_widen(void);
+extern void kyber_capture_widen(int workers);
 extern bool kyber_capture_wide_lost(void);
 extern int	kyber_capture_wide_workers(void);
 extern bool kyber_capture_reads_whole(void);

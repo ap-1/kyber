@@ -363,9 +363,11 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     await sql.query(`create aggregate ${t}_total(int) (sfunc = ${t}_add, stype = int)`);
     await sql.query(`create view ${t}_v as select id, room, n from ${t} where ok`);
     await sql.query(`analyze`);
+    // Many of these return what SQL leaves to the plan, which a plan in parallel decides otherwise: the live queries and the runs they are held to stay serial, whatever the server's settings.
+    const serial = sql.as({ settings: { max_parallel_workers_per_gather: "0" } });
     /** Where a statement lands: a row joins room 3 and leaves it, and the worker says how it took each. */
     const lands = async (text: string, params: unknown[]) => {
-      const live = (await sql.watch(text, params as never)) as Live;
+      const live = (await serial.watch(text, params as never)) as Live;
       let a: Server;
       let b: Server;
       let again = 0;
@@ -378,7 +380,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         await live.sync();
         b = await server();
       } while (b.delta_revalidations !== a.delta_revalidations && ++again < 10);
-      await sameAsRun(live.data, sql, text, params as never, `a fresh run's: ${text}`);
+      await sameAsRun(live.data, serial, text, params as never, `a fresh run's: ${text}`);
       const on = b.delta_queries;
       await closed(live);
       if (on === 0) return "runs";
@@ -494,7 +496,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     assert.equal(await lands(`select room, array_agg(id order by ordinal using <|) as l from ${t} where room < 5 group by room order by room`, []), "runs", "an order by another class's operator");
 
     // What proved the order can go while the statement is watched: the plan cache analyzes it anew, and it is classified by the catalog as it is then.
-    const still = (await sql.watch(ordered)) as Live;
+    const still = (await serial.watch(ordered)) as Live;
     let next = 900010;
     const took = async () => {
       let a: Server;
@@ -516,7 +518,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     assert.equal(await took(), "probed", "and made again");
     await sql.query(`alter table ${t} alter column ordinal drop not null`);
     assert.equal(await took(), "runs", "its column allowed NULL");
-    await sameAsRun(still.data, sql, ordered, "and a fresh run's");
+    await sameAsRun(still.data, serial, ordered, "and a fresh run's");
     await closed(still);
   });
 

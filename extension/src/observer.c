@@ -4433,15 +4433,13 @@ kyber_capture_begin(void)
 	set_config_option("enable_indexonlyscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 }
 
-/* Lets this capture's statements be planned in parallel, as the database's max_parallel_workers_per_gather plans a client's: its value before any session or local setting, since no subscriber's session reaches the worker's. */
+/* Lets this capture's statements be planned in parallel, with as many workers for each Gather as a client's run of the query would plan with (the worker's run_parallel_workers): none leaves them serial. */
 void
-kyber_capture_widen(void)
+kyber_capture_widen(int workers)
 {
-	const char *workers = GetConfigOptionResetString("max_parallel_workers_per_gather");
-
-	if (workers != NULL && atoi(workers) > 0)
+	if (workers > 0)
 	{
-		set_config_option("max_parallel_workers_per_gather", workers, PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+		set_config_option("max_parallel_workers_per_gather", psprintf("%d", workers), PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 		cap_widened = true;
 	}
 }

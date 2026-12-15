@@ -9436,6 +9436,40 @@ apply_role_settings(Oid role)
 			(void) set_config_option(lfirst(lc), lfirst(lnext(rs->settings, lc)), PGC_SUSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, DEBUG1, false);
 }
 
+/* A role's max_parallel_workers_per_gather in this database, over `workers`: InvalidOid for the database's own. */
+static int
+role_workers(Oid role, int workers)
+{
+	RoleSettings *rs = role_settings ? hash_search(role_settings, &role, HASH_FIND, NULL) : NULL;
+	ListCell   *lc;
+
+	if (rs != NULL)
+		for (lc = list_head(rs->settings); lc; lc = lnext(rs->settings, lnext(rs->settings, lc)))
+			if (pg_strcasecmp(lfirst(lc), "max_parallel_workers_per_gather") == 0)
+				(void) parse_int(lfirst(lnext(rs->settings, lc)), &workers, 0, NULL);
+	return workers;
+}
+
+/*
+ * The workers a run in parallel plans each Gather with (kyber_capture_widen): what a login of the query's role to this database would take, the server's value under the database's and the role's, or fewer where its subscriber set fewer. As with work_mem, a subscriber's setting can only tighten what the worker allows.
+ */
+static int
+run_parallel_workers(LiveQuery *q)
+{
+	const char *server = GetConfigOptionResetString("max_parallel_workers_per_gather");
+	int			workers = role_workers(q->role, role_workers(InvalidOid, server ? atoi(server) : 0));
+	int			i;
+
+	for (i = 0; i + 1 < q->nsettings; i += 2)
+	{
+		int			own;
+
+		if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "max_parallel_workers_per_gather") == 0 && parse_int(q->settings[i + 1], &own, 0, NULL))
+			workers = Min(workers, own);
+	}
+	return workers;
+}
+
 /*
  * A query's settings, for the subtransaction a run or the delta path works in: what a login of its role to this database would take, then the subscriber's own over them.
  */
@@ -10047,7 +10081,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			wide = wide && kept_plan_settled(k);
 			if (wide)
 			{
-				kyber_capture_widen();
+				kyber_capture_widen(run_parallel_workers(q));
 				prepare_wide_plan(q);
 			}
 			plan = k->plan;

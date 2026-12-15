@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -85,6 +85,39 @@ describe("runs in parallel", { skip: server }, () => {
       assert.equal(now.parallel_runs - before.parallel_runs, here.ring ? 0 : 5, here.ring ? "every run serial on the commit ring" : "every run in parallel");
     } finally {
       await live.close();
+    }
+  });
+
+  test("a subscriber's max_parallel_workers_per_gather of 0, or its database's, keeps its runs serial, as it keeps a client's", async () => {
+    const runSerially = async (client: Pick<Postgres, "watch" | "query">, text: string) => {
+      const start = await counts();
+      const live = await client.watch<{ k: number; s: number }>(text, []);
+      try {
+        const before = await reach(start, 1);
+        for (let i = 0; i < 3; i++) {
+          await sql.query(`update t set f = f + 1 where id = ${200 + i}`);
+          await live.sync();
+          // Serial on both sides, so the float sums add in the same order.
+          await sameAsRun(live.data, client, text);
+        }
+        const now = await reach(before, 3);
+        assert.equal(now.parallel_runs, before.parallel_runs, `no run in parallel: ${text}`);
+      } finally {
+        await live.close();
+      }
+    };
+    await runSerially(sql.as({ settings: { max_parallel_workers_per_gather: "0" } }), "select k, sum(f) as s from t group by k order by k");
+    await admin.query(`alter database ${name} set max_parallel_workers_per_gather = 0`);
+    try {
+      // A client's session takes it at login: a new one.
+      const fresh = new Postgres(db, { max: 1, onnotice: () => {} });
+      try {
+        await runSerially(fresh, "select k, sum(f) as s, min(id) as m from t group by k order by k");
+      } finally {
+        await fresh.end();
+      }
+    } finally {
+      await admin.query(`alter database ${name} set max_parallel_workers_per_gather = 2`);
     }
   });
 
