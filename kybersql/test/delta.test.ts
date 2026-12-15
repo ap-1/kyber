@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, restartWorker, sameAsRun, sameRows, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -1802,6 +1802,8 @@ describe("the delta path", { skip }, () => {
     try {
       const live = await sql.watch<{ id: number }>(text, [27], { key: (r) => r.id });
       await live.sync();
+      // Past what its first run put it off for, at most three times 10 ms here: a change within that wait would end it early and take what was left back out of the count.
+      await sleep(50);
       const a = await server();
       for (let i = 0; i < 4; i++) {
         await sql.query(`update ${t} set title = 'probation ${i}' where id = ${27 + 40 * i}`);
@@ -1877,15 +1879,18 @@ describe("the delta path", { skip }, () => {
     const first = await asProbe(() => write(1), await server(), "the first change");
     const second = await asProbe(() => write(2), first, "the second change");
     // What a probe turn took and what it was charged are the worker's own numbers: whatever else takes the machine's time (a check of this query, each second here, or a stall) is in anything the client times, and not in these.
+    const delayed = await runDelayMs(sql, second.worker);
     const started = Date.now();
     const third = await asProbe(() => write(3), second, "the third change");
+    const delay = (await runDelayMs(sql, third.worker)) - delayed;
     assert.equal(third.deltas - second.deltas, 1, "it was probed");
     const last = second.probe_ms - first.probe_ms;
     const took = third.probe_ms - second.probe_ms;
     const wait = third.probe_wait_ms - second.probe_wait_ms;
     assert.ok(took > 0, "a probe turn takes time");
-    // At this database's share of 25 percent: three times what it took, capped at twice the last plus 10 ms. The margin is the rounding of the three-decimal figures these are read from.
-    assert.ok(Math.abs(wait - 3 * Math.min(took, 2 * last + 10)) < 0.1, `a probe turn of ${took} ms, after one of ${last} ms, put the query off for ${wait} ms`);
+    // At this database's share of 25 percent: three times what it took, capped at twice the last plus 10 ms. On Linux, what it took is charged less the time the kernel kept the worker from the CPU meanwhile, some part of `delay`. The margin is the rounding of the three-decimal figures these are read from.
+    const cap = 2 * last + 10;
+    assert.ok(wait <= 3 * Math.min(took, cap) + 0.1 && wait >= 3 * Math.min(took - delay, cap) - 0.1, `a probe turn of ${took} ms, after one of ${last} ms, ${delay} ms of the worker's kept from the CPU, put the query off for ${wait} ms`);
     // The next commit cannot be reflected before then, however fast the machine is. The turn was charged after `started`, so the bound holds under any load, and a stall only adds to the left side. It holds whether the next turn is a probe or, should an invalidation send it there, a run.
     await write(4);
     const elapsed = Date.now() - started;
@@ -1923,13 +1928,16 @@ describe("the delta path", { skip }, () => {
     }
     assert.equal(probed.deltas - first.deltas, 1, "the turn between them took the path");
     assert.equal(probed.reruns - first.reruns, 0, "and did not run");
+    const delayed = await runDelayMs(sql, probed.worker);
     const started = Date.now();
     const second = await runIt();
+    const delay = (await runDelayMs(sql, second.worker)) - delayed;
     assert.equal(second.reruns - probed.reruns, 1, "the write to the other table ran it");
     const last = first.run_ms - before.run_ms;
     const took = second.run_ms - probed.run_ms;
     const wait = second.run_wait_ms - probed.run_wait_ms;
-    assert.ok(Math.abs(wait - 3 * Math.min(took, 2 * last + 10)) < 0.1, `a run of ${took} ms, after one of ${last} ms and a probe turn of ${probed.probe_ms - first.probe_ms} ms, put the query off for ${wait} ms`);
+    const cap = 2 * last + 10;
+    assert.ok(wait <= 3 * Math.min(took, cap) + 0.1 && wait >= 3 * Math.min(took - delay, cap) - 0.1, `a run of ${took} ms, after one of ${last} ms and a probe turn of ${probed.probe_ms - first.probe_ms} ms, ${delay} ms of the worker's kept from the CPU, put the query off for ${wait} ms`);
     // The next run comes no sooner than that, as the test above's next probe does.
     await runIt();
     const elapsed = Date.now() - started;

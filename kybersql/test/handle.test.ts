@@ -61,12 +61,17 @@ describe("a live query's handle", { skip }, () => {
     const ended = await worker();
     // A transaction with an xid, open in another database, as the worker ends: the worker that takes its place has no slot until that transaction ends, however long it stays open, and runs nothing until then.
     let release!: () => void;
+    let exited!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
+    const gone = new Promise<void>((resolve) => (exited = resolve));
     const open = admin.transaction(async (tx) => {
       await tx.query("select pg_current_xact_id()");
-      await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int)");
+      // Waits for the worker to exit: an update sent before that would reach the worker that ends, and pass for its successor's.
+      await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int, 20000)");
+      exited();
       await held;
     });
+    await Promise.race([gone, open]);
     try {
       if (ring) {
         // On the commit ring a worker needs no slot, so the open transaction holds its successor back from nothing: it takes the live query, and the update reaches it while that transaction is still open.

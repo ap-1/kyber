@@ -101,6 +101,8 @@ int			kyber_sec_probe_faults = 0;
 int			kyber_check_pause = 0;
 /* How long, in ms, a family probe's pass waits once it has read its rows: a pass as long as a slow server's, made certain. */
 int			kyber_family_pause = 0;
+/* How long, in ms, the worker stops at the end of each run alone, counted as time the machine kept it from the CPU: a machine short of cores, made certain. */
+int			kyber_preempt_pause = 0;
 /* How long, in ms, a statement rests off the delta path before its queries come back to be weighed again, in place of ten minutes; 0 for those. */
 int			kyber_rest_ms = 0;
 /* Which run on the delta path, counted from when the worker starts, is measured as costing a second more of its CPU; 0 for none. */
@@ -168,7 +170,7 @@ _PG_init(void)
 	/* Superuser-only: it is what keeps one expensive query under constant writes from taking the worker from the others. */
 	DefineCustomIntVariable("kyber.rerun_max_share",
 							"The most of the worker's time one live query's reruns may take, in percent; 100 for no limit.",
-							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. The worker reads it when it starts and at a reload.",
+							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. One whose reruns take under 1 ms waits only while another query waits for the worker. Where Linux reports it, a rerun is charged without the time the machine kept the worker from the CPU. The worker reads it when it starts and at a reload.",
 							&kyber_rerun_max_share, 10, 1, 100, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.deliver_together",
 							 "Whether a live query subscribed under it waits for the other live queries one commit reached on its client, so that the client sees the commit in all of them at once.",
@@ -285,6 +287,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a family probe's pass waits once it has read its rows.",
 							"Makes a pass take as long as a slow server's, so that a test sees its queries' turns take what it found. Never in a release build.",
 							&kyber_family_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.preempt_pause",
+							"A build for tests only: how long, in ms, the worker stops at the end of each run alone, counted as time the machine kept it from the CPU.",
+							"Makes a run as late as one on a machine short of cores, so that a test sees what kyber.rerun_max_share charges it. Never in a release build.",
+							&kyber_preempt_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.rest_ms",
 							"A build for tests only: how long, in ms, a statement rests off the delta path before its queries come back to be weighed again; 0 for ten minutes.",
 							"Lets a test see a rest end by its age. Never in a release build.",

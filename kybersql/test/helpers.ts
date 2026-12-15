@@ -326,6 +326,20 @@ export async function sameAsRun(
 }
 
 /**
+ * How long, in milliseconds, the server's kernel has kept the process `pid` ready to run and off every CPU: Linux's run delay, the second field of
+ * /proc/<pid>/schedstat, read through pg_read_file as a superuser. kyber.rerun_max_share charges a run or a probe what it took less the worker's run
+ * delay meanwhile, so a test that holds a charge to what a turn took allows for it. 0 where the kernel keeps no such file.
+ */
+export async function runDelayMs(sql: Postgres, pid: number): Promise<number> {
+  try {
+    const [{ s }] = (await sql.query<{ s: string }>("select pg_read_file('/proc/' || $1::int4 || '/schedstat') as s", [pid])) as [{ s: string }];
+    return Number(s.trim().split(/\s+/)[1]) / 1e6;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * A promise a test awaits later, after awaiting something else: handled from now, since it can
  * reject first, as a reader's does when its live query ends during that other await, and node:test
  * fails the test with a rejection that had no handler yet. Awaiting it still gives its outcome.

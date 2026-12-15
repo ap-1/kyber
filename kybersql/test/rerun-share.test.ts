@@ -1,6 +1,7 @@
 // kyber.rerun_max_share: after a run, a live query is put off by (100 - share) / share times what the run took, and the worker
 // waits that long, to the microsecond, not to the next whole millisecond that WaitLatch counts (wait_latch in
-// extension/src/worker.c). A database of its own, whose settings each test sets and whose worker it restarts to take them.
+// extension/src/worker.c). One whose runs take under 1 ms waits only while another query waits for the worker (share_waived),
+// which limits.test.ts tests. A database of its own, whose settings each test sets and whose worker it restarts to take them.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
@@ -52,12 +53,12 @@ describe("kyber.rerun_max_share", { skip }, () => {
    * second writes have landed inside the wait: a runner whose writes come back slowly lands few, 30 of 250 once on an
    * assertion build, where 200 of 250 land on a quick one.
    */
-  const pairs = async (count: number, row: number, enough = Infinity) => {
+  const pairs = async (count: number, row: number, enough = Infinity, text = `select v from t where id = ${row}`) => {
     let latest = -1;
     let want = Infinity;
     let wake: (() => void) | undefined;
     const reader = new Postgres(at(), { max: 1 });
-    const live = await sql.watch<{ v: number }>(`select v from t where id = ${row}`, [], {
+    const live = await sql.watch<{ v: number }>(text, [], {
       onValue: (rows) => {
         latest = rows[0]!.v;
         if (latest >= want) wake?.();
@@ -98,22 +99,25 @@ describe("kyber.rerun_max_share", { skip }, () => {
     }
   };
 
-  test("a cheap query's wait is the size it was charged, never rounded up to a millisecond", { timeout: 180_000 }, async (t) => {
+  test("a query's wait is the size it was charged, never rounded up to a millisecond", { timeout: 180_000 }, async (t) => {
     // The second write's commit must wake the worker, which marks the query dirty and waits for its time. Not preloaded, no
     // backend wakes it: from Postgres 16 a flush does, through the condition variable a logical walsender waits on, which only
     // max_wal_senders above 0 broadcasts; otherwise the worker finds the commit at its next look, every 10 ms.
     const [{ v, senders }] = (await sql.query<{ v: number; senders: number }>("select current_setting('server_version_num')::int as v, current_setting('max_wal_senders')::int as senders")) as [{ v: number; senders: number }];
     if (!(await server()).preloaded && (v < 160000 || senders === 0)) return t.skip("not preloaded, the worker finds a commit by looking every 10 ms, not when it lands");
-    // At 5 percent a run of some 25 µs puts its query off by some 500 µs, which the next write often lands inside. WaitLatch
-    // counts whole milliseconds: waiting in them, rounded up, the worker slept to the next millisecond, and a delivery the wait
-    // held came 0.5 to 1 ms after the wait was over (1.05 ms at the median). The timer ends it on time, but for its own
-    // lateness and the worker's waiting for a core.
-    await settings({ "kyber.rerun_max_share": "5" });
-    const { excess, waits, missed } = await pairs(1500, 2, 100);
+    // At 50 percent a run of some 2 ms puts its query off by as long, which the next write lands inside: a run of 1 ms or
+    // more, which the share holds back with no other query waiting. WaitLatch counts whole milliseconds: waiting in them,
+    // rounded up, the worker slept to the next millisecond, and a delivery the wait held came up to 1 ms after the wait was
+    // over. The timer ends it on time, but for its own lateness and the worker's waiting for a core: on an M1 Max under load,
+    // 0.33 to 0.38 ms at the median with the timer and 1.1 to 1.4 ms without it.
+    await settings({ "kyber.rerun_max_share": "50" });
+    const { excess, waits, missed } = await pairs(1500, 2, 100, await calibrate(2, 2));
     const what = `${excess.length} waits of ${pct(waits, 0.5).toFixed(3)} ms at the median overran by ${pct(excess, 0.5).toFixed(3)} ms at the median and ${pct(excess, 0.9).toFixed(3)} ms at the 90th percentile; ${missed} second writes missed the wait`;
     t.diagnostic(what);
     assert.ok(excess.length >= 40, `enough second writes landed inside the wait: ${what}`);
-    assert.ok(pct(excess, 0.5) < 0.4, `no wait overran to the next millisecond: ${what}`);
+    // A query the share let through, as it does one whose runs take under 1 ms, would show no overrun at all.
+    assert.ok(pct(waits, 0.5) >= 1, `the share held it back: ${what}`);
+    assert.ok(pct(excess, 0.5) < 0.7, `no wait overran to the next millisecond: ${what}`);
   });
 
   /** A statement over t's row `row` that takes about `target` ms, by a generate_series bound, as kybersql/bench/commit-to-event.ts calibrates. */

@@ -56,6 +56,9 @@
 
 #include <signal.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 
 #include "access/detoast.h"
 #include "access/genam.h"
@@ -237,6 +240,8 @@ typedef struct SubFloor
 #define EXPENSIVE_RERUN_MS 10
 /* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress), and has its own turn (hold_back): a shorter wait is no longer than a batch's. */
 #define PUT_OFF_MS 50
+/* A query its share charged less than this for either of its last two runs or probe turns is not put off while no other query waits for the worker (share_waived). */
+#define SHARE_IDLE_MS 1.0
 /*
  * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
  */
@@ -2334,6 +2339,9 @@ typedef struct LiveQuery
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	bool		wide;			/* its next run alone may be planned in parallel: its last read every table whole, or ran in parallel losing no keys (run_attempt) */
 	TimestampTz not_before;		/* dirty, it does not run again until then */
+	double		share_charged_ms;	/* for the wait in force, the smaller of what its share charged its last two runs or probe turns, or, held back, the query's it waits with; -1 for a lock's wait */
+	double		last_charged_ms;	/* what its share charged its last run or probe turn */
+	char		share_wait;		/* which count that wait went into: 'r' run_wait_ms, 'p' probe_wait_ms, 0 neither */
 	double		last_ms;		/* how long its last rerun took */
 	double		prev_ms;		/* how long the one before took */
 	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
@@ -11644,6 +11652,8 @@ hold_back(List *dirty, Snapshot snap, TimestampTz now)
 				if (q == p || q->not_before > now || !share_shown_commit(p, q, snap))
 					continue;
 				q->not_before = p->not_before;
+				q->share_charged_ms = p->share_charged_ms;
+				q->share_wait = 0;
 				waiting = lappend(waiting, q);
 			}
 		}
@@ -11856,16 +11866,18 @@ static bool probation_run = false;
 #endif
 
 /*
- * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are.
+ * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are. It is charged `charged_ms`, what the run took less the time the machine kept the worker from the CPU (undelayed_us), and `elapsed_ms` stays its measure for everything else. A cheap one waits only while another query waits for the worker (share_waived).
  */
 static void
-charge_rerun(LiveQuery *q, double elapsed_ms)
+charge_rerun(LiveQuery *q, double elapsed_ms, double charged_ms)
 {
 	/* One long run says little of a query that was cheap until now (the machine stalled, or it met a lock): it is charged twice its last at most, so a stall does not cost it nine times over. */
-	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
+	double		charged = Min(charged_ms, 2 * q->last_ms + 10);
+	double		cheapest = Min(charged, q->last_charged_ms);
 	int			share = query_share(q);
 	TimestampTz wait;
 
+	q->last_charged_ms = charged;
 	q->prev_ms = q->last_ms;
 	q->last_ms = elapsed_ms;
 	q->lock_deferred = false;
@@ -11884,6 +11896,8 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 #endif
 	wait = (TimestampTz) (charged * 1000 * (100 - share) / share);
 	q->not_before = GetCurrentTimestamp() + wait;
+	q->share_charged_ms = cheapest;
+	q->share_wait = 'r';
 	run_wait_ms += wait / 1000.0;
 }
 
@@ -11891,13 +11905,15 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
  * A query's probes are held to the same share, apart from its runs: a probe turn waits off nine times what it took at 10 percent, capped at twice the last probe turn's plus 10 ms as a run is at its last run's. What a run took stays the query's measure for everything that judges its runs (which batch, which family, whether the scrub takes it), and for the next run's cap: a cheap probe turn says nothing of a run.
  */
 static void
-charge_probe(LiveQuery *q, double elapsed_ms)
+charge_probe(LiveQuery *q, double elapsed_ms, double charged_ms)
 {
-	double		charged = Min(elapsed_ms, 2 * q->last_probe_ms + 10);
+	double		charged = Min(charged_ms, 2 * q->last_probe_ms + 10);
+	double		cheapest = Min(charged, q->last_charged_ms);
 	int			share = query_share(q);
 	TimestampTz now;
 	TimestampTz until;
 
+	q->last_charged_ms = charged;
 	q->last_probe_ms = elapsed_ms;
 	probe_ms += elapsed_ms;
 	if (share >= 100)
@@ -11907,14 +11923,35 @@ charge_probe(LiveQuery *q, double elapsed_ms)
 	if (until > q->not_before)
 	{
 		q->not_before = until;
+		q->share_charged_ms = cheapest;
+		q->share_wait = 'p';
 		probe_wait_ms += (until - now) / 1000.0;
 	}
+}
+
+/*
+ * Whether a dirty query its share put off runs now after all: one its share charged less than SHARE_IDLE_MS for either of its last two runs or probe turns, while no other dirty query waits for the worker (run_batch). One slow run says little of a query that was cheap until then, as for turn_cheap: a cold first run of 9 ms, at a share of 1 percent, held a 0.1 ms query's results back for 900 ms. A first counts as cheap, so a query that is not is waived once. The share keeps one query's reruns from crowding out the others'. With nothing else to run it would only leave the worker idle and the query's result behind its commits: a query whose run takes 0.1 ms, under commits a millisecond apart, would fold two of them into one result whenever a run took a little longer. A lock's wait is never waived, and neither is a query whose runs cost more, which the share still holds to its part of the server's time. The wait it does not take comes back out of its count.
+ */
+static bool
+share_waived(LiveQuery *q, TimestampTz now)
+{
+	if (q->not_before <= now || q->share_charged_ms < 0 || q->share_charged_ms >= SHARE_IDLE_MS)
+		return false;
+	if (q->share_wait == 'r')
+		run_wait_ms -= (q->not_before - now) / 1000.0;
+	else if (q->share_wait == 'p')
+		probe_wait_ms -= (q->not_before - now) / 1000.0;
+	q->not_before = 0;
+	q->share_wait = 0;
+	return true;
 }
 
 static void
 defer_rerun(LiveQuery *q, int ms)
 {
 	q->not_before = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+	q->share_charged_ms = -1;
+	q->share_wait = 0;
 	if (next_due == 0 || q->not_before < next_due)
 		next_due = q->not_before;
 }
@@ -12397,6 +12434,60 @@ worker_cpu_us(void)
 	return ts.tv_sec * 1000000.0 + ts.tv_nsec / 1000.0 + parallel_us;
 }
 
+#ifdef KYBER_FAULTS
+/* The time kyber.preempt_pause has stood for the machine keeping the worker from the CPU (run_delay_us). */
+static double preempt_paused_us = 0;
+#endif
+
+/*
+ * How long, in microseconds, the kernel has kept this process waiting for a CPU while it was ready to run: Linux's run delay, the second field of /proc/self/schedstat. kyber.rerun_max_share charges a run or a probe what it took less this (charge_rerun): on a machine short of cores, a 0.1 ms run kept waiting 10 ms would otherwise put its query off for 90 ms. Time spent waiting on I/O, a lock or a sleep is no run delay, and is charged as before. -1 where the kernel says nothing of it, and the share charges the whole time. The file stays open, read with one pread, which costs about what reading the CPU clock does.
+ */
+static double
+run_delay_us(void)
+{
+	double		delay = -1;
+#ifdef __linux__
+	static int	fd = -2;
+	char		buf[128];
+	ssize_t		n;
+	unsigned long long on_cpu;
+	unsigned long long waited;
+
+	if (fd == -2)
+	{
+		fd = -1;
+		if (AcquireExternalFD())
+		{
+			fd = open("/proc/self/schedstat", O_RDONLY | O_CLOEXEC);
+			if (fd < 0)
+				ReleaseExternalFD();
+		}
+	}
+	if (fd >= 0 && (n = pread(fd, buf, sizeof(buf) - 1, 0)) > 0)
+	{
+		buf[n] = '\0';
+		if (sscanf(buf, "%llu %llu", &on_cpu, &waited) == 2)
+			delay = waited / 1000.0;
+	}
+#endif
+#ifdef KYBER_FAULTS
+	delay = Max(delay, 0) + preempt_paused_us;
+#endif
+	return delay;
+}
+
+/* What a run or a probe that took `elapsed_us` is charged, the run delay having been `delay_started` as it began (run_delay_us): the time less the delay since, and the whole time where there is no telling. */
+static double
+undelayed_us(double elapsed_us, double delay_started)
+{
+	double		delayed;
+
+	if (delay_started < 0)
+		return elapsed_us;
+	delayed = run_delay_us() - delay_started;
+	return Max(elapsed_us - Max(delayed, 0), 0);
+}
+
 typedef struct DeltaOutcome
 {
 	uint64		snapshot_number;	/* aborts and standalone runs replace a standby snapshot */
@@ -12404,7 +12495,8 @@ typedef struct DeltaOutcome
 	StringInfoData edits;
 	List	   *touched;		/* every key they named */
 	uint64		seen;			/* the invalidations the probes ran under */
-	double		elapsed_ms;		/* what its probes and merge took, with its share of what the batch's probes shared: what kyber.rerun_max_share charges it */
+	double		elapsed_ms;		/* what its probes and merge took, with its share of what the batch's probes shared */
+	double		delayed_ms;		/* of that, its part of the time the machine kept the worker from the CPU (run_delay_us): kyber.rerun_max_share charges the rest */
 	bool		family;			/* its rows came from a family probe (probe_family) */
 } DeltaOutcome;
 
@@ -12780,7 +12872,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	d->outcome = NULL;
 	d->weighed = false;
 	q->lock_waits = 0;
-	charge_probe(q, o->elapsed_ms);
+	charge_probe(q, o->elapsed_ms, o->elapsed_ms - o->delayed_ms);
 #if HAVE_KYBER_CORE
 	if (using_core_ring && d->ring_plan == q->kept->delta)
 		ring_delta_follow(q, &o->merge, &held, false);
@@ -13902,10 +13994,10 @@ take_turn(LiveQuery *q)
 }
 
 /*
- * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, and `cpu_us` the CPU it used.
+ * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, `charged_us` that less the time the machine kept the worker from the CPU (undelayed_us), and `cpu_us` the CPU it used.
  */
 static void
-finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, double cpu_us, Snapshot snap, bool *wrote)
+finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, double charged_us, double cpu_us, Snapshot snap, bool *wrote)
 {
 	StringInfoData whole;
 	StringInfoData edits;
@@ -13942,7 +14034,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		return;
 	}
 	/* A run in parallel took its workers' time as well as the worker's. */
-	charge_rerun(q, elapsed_us / 1000.0 * (1 + (result ? result->workers : 0)));
+	charge_rerun(q, elapsed_us / 1000.0 * (1 + (result ? result->workers : 0)), charged_us / 1000.0 * (1 + (result ? result->workers : 0)));
 	q->lock_waits = 0;
 	reruns++;
 	if (result != NULL && result->workers > 0)
@@ -14218,19 +14310,35 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	instr_time	run_time;
 	instr_time	run_ended;
 	double		cpu_started = worker_cpu_us();
+	double		delay_started;
 
 	initStringInfo(&readset);
 	run_started = GetCurrentTimestamp();
 	SetCurrentStatementStartTimestamp();
 	pgstat_report_activity(STATE_RUNNING, q->query);
+	delay_started = run_delay_us();
 	INSTR_TIME_SET_CURRENT(run_time);
 	result = run_one(q, run, &readset, &error);
 	*snap = batch_snapshot;
+#ifdef KYBER_FAULTS
+	/* A machine short of cores, as a test makes one: the worker stops, and the time counts as run delay. */
+	if (kyber_preempt_pause > 0)
+	{
+		instr_time	paused;
+		instr_time	resumed;
+
+		INSTR_TIME_SET_CURRENT(paused);
+		fault_pause(kyber_preempt_pause, "kyber.preempt_pause");
+		INSTR_TIME_SET_CURRENT(resumed);
+		INSTR_TIME_SUBTRACT(resumed, paused);
+		preempt_paused_us += INSTR_TIME_GET_MICROSEC(resumed);
+	}
+#endif
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
 	if (result != NULL)
 		parallel_us += INSTR_TIME_GET_MICROSEC(run_ended) * result->workers;
-	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), worker_cpu_us() - cpu_started, *snap, wrote);
+	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), undelayed_us(INSTR_TIME_GET_MICROSEC(run_ended), delay_started), worker_cpu_us() - cpu_started, *snap, wrote);
 	return result;
 }
 
@@ -15923,8 +16031,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		FamilyAnswer *answers = NULL;	/* what family probes found, by place in members; NULL for none */
 		int			nfamily = 0;	/* turns a family probe answered, which the cap on probes does not count */
 		uint64		offs = one_offs;
+		double		delay_started;
 
 		INSTR_TIME_SET_CURRENT(prepare_started);
+		delay_started = run_delay_us();
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
 		/* What a capture sets is what every plan of a run is made under, this one's and the generic plan's among them. */
@@ -17237,13 +17347,26 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		{
 			instr_time	prepare_ended;
 			double		shared;
+			double		pass_us;
+			double		delayed = 0;
 
 			INSTR_TIME_SET_CURRENT(prepare_ended);
 			INSTR_TIME_SUBTRACT(prepare_ended, prepare_started);
-			shared = Max(INSTR_TIME_GET_MICROSEC(prepare_ended) - members_elapsed, 0) / nturns;
+			pass_us = INSTR_TIME_GET_MICROSEC(prepare_ended);
+			shared = Max(pass_us - members_elapsed, 0) / nturns;
+			/* The time the machine kept the worker from the CPU, each turn's part of it by what it took. */
+			if (delay_started >= 0)
+				delayed = Max(run_delay_us() - delay_started, 0);
 			for (i = 0; i < nturns; i++)
-				if (turns[i].q->delta->outcome)
-					turns[i].q->delta->outcome->elapsed_ms += shared / 1000.0;
+			{
+				DeltaOutcome *turn_out = turns[i].q->delta->outcome;
+
+				if (turn_out == NULL)
+					continue;
+				turn_out->elapsed_ms += shared / 1000.0;
+				if (pass_us > 0)
+					turn_out->delayed_ms = Min(delayed * turn_out->elapsed_ms / pass_us, turn_out->elapsed_ms);
+			}
 		}
 		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
 		if (nturns > 0 && one_offs == offs)
@@ -17489,6 +17612,7 @@ run_batch(void)
 	List	   *checks = NIL;
 	static bool expensive_led = false;
 	bool		ran_cheap = false;
+	bool		others_wait = false;
 	ListCell   *lc;
 	dlist_iter	iter;
 	MemoryContext batch;
@@ -17506,6 +17630,19 @@ run_batch(void)
 	bool		stopped = false;
 	int			runs_before;
 
+	/* Whether a dirty query waits for the worker: one whose time has come, or a check that may not give way. While none does, a cheap query put off by its share runs at once (share_waived). One held for a client's room waits for the client. */
+	dlist_foreach(iter, &dirty_queue)
+	{
+		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+		if (q->dead || q->held)
+			continue;
+		if (check_turn(q) ? !check_can_yield(q) : q->not_before <= now)
+		{
+			others_wait = true;
+			break;
+		}
+	}
 	/* The queries dirty now: one a run below makes dirty again waits for the next pass, and one put off waits for its time. */
 	next_due = 0;
 	dlist_foreach(iter, &dirty_queue)
@@ -17514,6 +17651,8 @@ run_batch(void)
 
 		if (q->dead)
 			continue;
+		if (!others_wait && !check_turn(q))
+			(void) share_waived(q, now);
 		/* A check is held to the scrub's share or to its period, not to kyber.rerun_max_share: it is not the query's turn, and a probe's charge would otherwise part the checks of one plan that came due together. */
 		if (!check_turn(q) && rerun_deferred(q, now))
 		{
@@ -18075,12 +18214,20 @@ again:
 			int			i;
 
 			double		family_cpu = worker_cpu_us();
+			double		delay_started = run_delay_us();
+			double		delayed = 0;
+			double		members_elapsed = 0;
 			uint64		offs = one_offs;
 
 			SetCurrentStatementStartTimestamp();
 			pgstat_report_activity(STATE_RUNNING, q->query);
 			done = run_family(members, n, run, started, &end, &error, &stopped_started);
 			snap = batch_snapshot;
+			/* The time the machine kept the worker from the CPU, each run's part of it by what it took. */
+			if (delay_started >= 0)
+				delayed = Max(run_delay_us() - delay_started, 0);
+			for (i = 0; i < done; i++)
+				members_elapsed += members[i].elapsed_us;
 			/* Each run's cost takes its share of what the family's runs share, as a probe's does. */
 			if (done > 0)
 			{
@@ -18098,8 +18245,9 @@ again:
 			for (i = 0; i < done; i++)
 			{
 				LiveQuery  *m = members[i].q;
+				double		part = members_elapsed > 0 ? delayed * members[i].elapsed_us / members_elapsed : 0;
 
-				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, members[i].cpu_us, snap, &wrote);
+				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, Max(members[i].elapsed_us - part, 0), members[i].cpu_us, snap, &wrote);
 			}
 			if (done > 0)
 			{
@@ -18111,7 +18259,7 @@ again:
 			{
 				LiveQuery  *m = members[done].q;
 
-				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), 0, snap, &wrote);
+				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), (double) (GetCurrentTimestamp() - stopped_started), 0, snap, &wrote);
 				runs++;
 			}
 			else if (done < n && end == FAMILY_FAILED && members[done].q != q)

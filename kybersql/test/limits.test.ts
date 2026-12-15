@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, later, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, later, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -18,7 +18,7 @@ describe("a rerun's limits", { skip: server }, () => {
 
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
   type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
-  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number; epoch: number; reruns: number; queries: number };
+  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { preloaded: boolean; worker: number; epoch: number; reruns: number; deltas: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
 
   // One subscription, read through kyber.next.
   class Live {
@@ -639,6 +639,129 @@ describe("a rerun's limits", { skip: server }, () => {
     const limited = await count(8);
     assert.ok(unlimited >= 8, `${unlimited} reruns with no limit`);
     assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
+  });
+
+  test("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 180_000 }, async (t) => {
+    // Without the preload no backend's commit wakes the worker: from Postgres 16 the WAL's flush does, and before that it looks every 10 ms, past any commit a millisecond later.
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
+    if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
+    // A run of about a tenth of a millisecond, which the role's 1 percent puts off for about ten: a share that held it back alone would fold several of these commits into each result. A build with sanitizers still runs it in well under 1 ms.
+    await limits({ "kyber.rerun_max_share": "100" });
+    await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
+    try {
+      const live = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, 200)) as n from a where id = 4", { role: "kyber_limits_a" });
+      assert.ok((await live.next())?.rows);
+      const commits = 500;
+      const final = `"${10000 + commits}"`;
+      // Until the last commit's result, or 10 s with neither a commit nor a result: a build with sanitizers has delivered them for
+      // tens of seconds after the last commit.
+      let written = Infinity;
+      const reader = (async () => {
+        let results = 0;
+        let last = "";
+        let heard = Date.now();
+        while (!last.includes(final) && Date.now() < Math.max(written, heard) + 10_000) {
+          const body = await live.next(1000);
+          if (body?.edits?.length) {
+            results++;
+            last = JSON.stringify(body);
+            heard = Date.now();
+          }
+        }
+        return { results, last, heard };
+      })();
+      // Each a millisecond after the last began, never sooner: a writer late on a busy machine that caught up at once would send them faster than any worker reflects them one by one.
+      let before: Awaited<ReturnType<typeof state>>;
+      const began = Date.now();
+      try {
+        before = await state();
+        let due = performance.now();
+        for (let i = 1; i <= commits; i++) {
+          while (performance.now() < due) await new Promise((r) => setImmediate(r));
+          due = performance.now() + 1;
+          await sql.query("update a set v = $1 where id = 4", [10000 + i]);
+        }
+      } finally {
+        written = Date.now();
+      }
+      const { results, last, heard } = await reader;
+      const after = await state();
+      const turns = after.reruns + after.deltas - before.reruns - before.deltas;
+      const each = (after.run_ms + after.probe_ms - before.run_ms - before.probe_ms) / Math.max(turns, 1);
+      const what = `${results} results for ${commits} commits a millisecond or more apart, written in ${written - began} ms, the last result ${heard - written} ms after the last commit; ${turns} runs or probes of ${each.toFixed(3)} ms each`;
+      t.diagnostic(what);
+      assert.ok(last.includes(final), `the last commit reaches it: ${what}`);
+      assert.ok(results >= commits / 2, what);
+      await live.close();
+    } finally {
+      await admin.query(`alter role kyber_limits_a in database ${name} reset kyber.rerun_max_share`);
+    }
+  });
+
+  test("kyber.rerun_max_share still holds back a query whose runs take under 1 ms while another query waits for the worker", { timeout: 60_000 }, async (t) => {
+    // The worker must read the second commit while the cheap query is still put off: before Postgres 16, without the preload, it may look 10 ms late, past the wait.
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
+    if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
+    await limits({ "kyber.rerun_max_share": "100" });
+    await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
+    try {
+      // Fast while v is 0 or more, and slow, some 200,000 rows, while it is less. OFFSET keeps it off the delta path: each change is a run.
+      const cheap = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, case when v < 0 then 200000 else 1 end)) as n from a where id = 5 offset 0", { role: "kyber_limits_a" });
+      // Under the database's share, which puts it off for nothing: whenever a commit reaches it, it waits for the worker.
+      const other = await new Live().subscribe("select id, v from b where id = 5");
+      assert.ok((await cheap.next())?.rows);
+      assert.ok((await other.next())?.rows);
+      // A fast run after the first, whose cold start can take a millisecond or more.
+      await sql.query("update a set v = v + 1 where id = 5");
+      assert.ok((await cheap.next())?.edits);
+      for (let i = 0; i < 3; i++) {
+        await sleep(200);
+        // A slow run after a fast one: charged at most twice the last run's time and 10 ms, which the role's 1 percent makes a wait
+        // of up to a second, longer than any client takes to commit again; and the fast run before it still counts it as a query
+        // whose runs take under 1 ms.
+        await sql.query("update a set v = -abs(v) - 1 where id = 5");
+        assert.ok((await cheap.next())?.edits);
+        const before = await state();
+        // One commit reaches both while the cheap query is put off: the other is due as the worker reads it, so the cheap one does not run in its batch, and runs in the next, which nothing else waits for.
+        await sql.query("with w as (update a set v = abs(v) + 1 where id = 5 returning 1) update b set v = v + 1 where id = 5");
+        assert.ok((await other.next())?.edits);
+        assert.ok((await cheap.next())?.edits);
+        const after = await state();
+        const wait = after.run_wait_ms + after.probe_wait_ms - before.run_wait_ms - before.probe_wait_ms;
+        assert.ok(after.batches - before.batches >= 2, `the two ran in ${after.batches - before.batches} batch, the cheap one put off ${wait} ms`);
+        // And in the pass right after the other's: what was left of its wait came back out of the count.
+        assert.ok(wait < 0, `the cheap one waited out its time: ${wait} ms more put off`);
+      }
+      await Promise.all([cheap.close(), other.close()]);
+    } finally {
+      await admin.query(`alter role kyber_limits_a in database ${name} reset kyber.rerun_max_share`);
+    }
+  });
+
+  faultsTest("kyber.rerun_max_share charges a run nothing for the time the machine kept the worker from the CPU, which kyber.preempt_pause stands for", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.preempt_pause": "10" });
+    try {
+      // OFFSET keeps it off the delta path: each change is a run alone, which the pause ends.
+      const live = await new Live().subscribe("select id, v from a where id = 3 offset 0");
+      assert.ok((await live.next())?.rows);
+      for (let i = 1; i <= 3; i++) {
+        // Past the last run's wait: a commit within it would waive what is left and take that back out of the count.
+        await sleep(200);
+        const before = await state();
+        await sql.query(`update a set v = ${i} where id = 3`);
+        assert.ok((await live.next())?.edits);
+        const after = await state();
+        const took = after.run_ms - before.run_ms;
+        const wait = after.run_wait_ms - before.run_wait_ms;
+        assert.ok(took >= 10, `the run took ${took} ms, its pause among them`);
+        // Nine times what it took less the pause, where nine times the whole would be 90 ms and more. The margin is the rounding of the three-decimal figures these are read from.
+        assert.ok(wait <= 9 * (took - 10) + 0.05, `a run of ${took} ms, 10 ms of it paused, put its query off for ${wait} ms`);
+      }
+      await live.close();
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.preempt_pause`);
+      await restart();
+    }
   });
 
   test("CTEs the planner would spend minutes inlining, with no interrupt to stop it, are planned materialized", { timeout: 60_000 }, async () => {
