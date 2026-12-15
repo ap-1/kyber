@@ -1,0 +1,11 @@
+{
+  "name": "live-room-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@neon/realtime": "0.2.3",
+    "@supabase/realtime-js": "2.119.0",
+    "convex": "1.51.2",
+    "@google-cloud/firestore": "9.4.1"
+  }
+}
