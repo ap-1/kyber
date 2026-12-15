@@ -3320,6 +3320,13 @@ kyber_value_reads_clock(Oid type, const char *value)
 	return has_clock_word(value) && holds_dates(type);
 }
 
+/* Whether a value's text holds one of those words, whatever its type: what kyber_value_reads_clock asks first, with no catalog read. */
+bool
+kyber_value_names_clock(const char *value)
+{
+	return has_clock_word(value);
+}
+
 /*
  * The values this run binds to the parameters a cast reads as a date or a time (cast_reads). A parameter of a date's own type is read once, as it is bound, and the worker refuses the word there; one of another type, text above all, is cast by the plan at each run, so `$1::text::timestamptz` bound to 'now' is the time of each. A generic plan keeps the parameter, so its value is read here; a custom plan folded it to a constant the walk has read. Where a hook hands out the values, a PL/pgSQL function's variables, it is asked only for what it gives without work, as the planner asks.
  */

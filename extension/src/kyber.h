@@ -136,6 +136,7 @@ extern void kyber_capture_end(StringInfo readset);
 struct PlannedStmt;
 extern const char *kyber_plan_refused_call(struct PlannedStmt *stmt, bool *emits_message, char **unobserved);
 extern bool kyber_value_reads_clock(Oid type, const char *value);
+extern bool kyber_value_names_clock(const char *value);
 extern char *kyber_clock_literal(Query *parse, const char *source);
 extern char *kyber_sql_body_clock_literal(const char *source);
 extern void kyber_capture_snapshot(StringInfo readset);

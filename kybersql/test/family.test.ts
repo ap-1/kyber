@@ -141,6 +141,38 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await sql.query("alter table notes enable row level security");
     }
   });
+  test("a query that has not run takes the plan of its statement, and is refused what a parse of its own would refuse", async (t) => {
+    await sql.query("create table stamped (id int primary key, at timestamptz not null, tag int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into stamped select g, '2020-01-01'::timestamptz + g * interval '1 day', g % 3 from generate_series(1, 30) g");
+    await sql.query("analyze stamped");
+    const text = "select id from stamped where at < $1 and tag = $2 order by id";
+    const params: [string, number | string][] = [["2020-01-10", 1], ["2020-01-20", 2], ["2020-01-05", 0], ["2020-01-25", 1], ["2020-01-15", 2], ["2020-01-30", 0], ["2020-01-12", 1]];
+    const counts = await settling(t);
+    const before = (await counts()).plans;
+    // One at a time, more than the plan cache's five custom plans, so that the later ones run on its generic plan.
+    const lives = [];
+    for (const p of params) lives.push(await sql.watch<{ id: number }>(text, p, { key: (r) => r.id }));
+    assert.equal((await counts()).plans - before, 1, "one plan for every query");
+    for (const [i, live] of lives.entries()) await sameAsRun(live.data, sql, text, params[i]);
+    // A word Postgres reads as the time each time it binds it, which the plan would take, and a count of parameters the statement does not take.
+    await assert.rejects(sql.watch(text, ["now", 1]), (e) => e instanceof LiveError && /parameter \$1 is 'now'/.test(e.message));
+    await assert.rejects(sql.watch(text, ["2020-01-10"]), (e) => e instanceof LiveError && /takes 2 parameters, and 1 were given/.test(e.message));
+    // Retyped, the column is read as text by a query that arrives after it, as a parse infers it now.
+    await sql.query("alter table stamped alter column tag type text using 'tag ' || tag");
+    const retyped = await sql.watch<{ id: number }>(text, ["2020-02-01", "tag 1"], { key: (r) => r.id });
+    assert.ok(retyped.data.length > 0);
+    await sameAsRun(retyped.data, sql, text, ["2020-02-01", "tag 1"]);
+    // A word of the time in a text parameter is only text: it goes live, from a parse of its own.
+    const word = await sql.watch<{ id: number }>(text, ["2020-02-01", "today"], { key: (r) => r.id });
+    assert.deepEqual(word.data, []);
+    await word.close();
+    await sql.query("update stamped set tag = 'tag 1' where id = 2");
+    await Promise.all([...lives, retyped].map((l) => l.sync()));
+    await sameAsRun(retyped.data, sql, text, ["2020-02-01", "tag 1"]);
+    for (const [i, live] of lives.entries()) await sameAsRun(live.data, sql, text, [params[i]![0], String(params[i]![1])]);
+    await Promise.all([...lives, retyped].map((l) => l.close()));
+  });
+
   test("a rerun whose read set differs only by a key of the same length is registered again", async () => {
     await sql.query("create table swapped (id int primary key, owner int not null) with (autovacuum_enabled = false)");
     await sql.query("create index on swapped (owner)");

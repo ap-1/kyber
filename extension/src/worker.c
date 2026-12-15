@@ -2485,6 +2485,10 @@ typedef struct KeptPlan
 	char	   *key;
 	int			keylen;
 	uint64		hash;
+	int			statement_len;	/* how much of the key names its statement, role and settings, before the types */
+	uint64		statement_hash;	/* that part's hash, for a query that has run nothing yet (adopt_kept) */
+	int			nptypes;		/* the parameters' types its key ends with */
+	Oid		   *ptypes;
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
 	SPIPlanPtr	wide;			/* the same, planned as a client's would be, in parallel where that pays: NULL until a run alone asks (prepare_wide_plan) */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
@@ -3913,6 +3917,7 @@ static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
 static dlist_head scrub_rounds = DLIST_STATIC_INIT(scrub_rounds);
 static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
+static HTAB *kept_statements = NULL;	/* the same plans, by the hash of their statement, role and settings alone */
 static int32 ncoarse = 0;
 static bool coarse_changed = false;
 static TimestampTz coarse_reported = 0;
@@ -4825,17 +4830,25 @@ release_kept(LiveQuery *q)
 		if (b->plans == NIL)
 			hash_search(kept_plans, &k->hash, HASH_REMOVE, NULL);
 	}
+	b = hash_search(kept_statements, &k->statement_hash, HASH_FIND, NULL);
+	if (b)
+	{
+		b->plans = list_delete_ptr(b->plans, k);
+		if (b->plans == NIL)
+			hash_search(kept_statements, &k->statement_hash, HASH_REMOVE, NULL);
+	}
 	if (k->relations)
 		pfree(k->relations);
 	if (k->calls)
 		pfree(k->calls);
+	pfree(k->ptypes);
 	pfree(k->key);
 	pfree(k);
 }
 
-/* What identifies a kept plan. With `any_identity`, a placeholder setting counts by its name; returns whether one did. */
+/* What identifies a kept plan's statement: its role, text and settings. With `any_identity`, a placeholder setting counts by its name; returns whether one did. */
 static bool
-kept_key(StringInfo key, LiveQuery *q, int n, Oid *types, bool any_identity)
+statement_key(StringInfo key, LiveQuery *q, bool any_identity)
 {
 	bool		left_out = false;
 	int			i;
@@ -4854,10 +4867,18 @@ kept_key(StringInfo key, LiveQuery *q, int n, Oid *types, bool any_identity)
 		else
 			key_part(key, q->settings[i + 1]);
 	}
+	return left_out;
+}
+
+/* What identifies a kept plan: its statement's key (statement_key), then the parameters' types. */
+static void
+types_key(StringInfo key, int n, Oid *types)
+{
+	int			i;
+
 	appendStringInfo(key, "%d;", n);
 	for (i = 0; i < n; i++)
 		appendStringInfo(key, "%u;", types[i]);
-	return left_out;
 }
 
 /*
@@ -4875,15 +4896,18 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 	MemoryContext old;
 	bool		any_identity;
 	bool		folds = statement_folds(plan);
+	int			statement_len;
 
 	initStringInfo(&key);
-	any_identity = kept_key(&key, q, n, types, true);
+	any_identity = statement_key(&key, q, true);
 	if (any_identity && folds)
 	{
 		any_identity = false;
 		resetStringInfo(&key);
-		(void) kept_key(&key, q, n, types, false);
+		(void) statement_key(&key, q, false);
 	}
+	statement_len = key.len;
+	types_key(&key, n, types);
 	if (q->kept && q->kept->keylen == key.len && memcmp(q->kept->key, key.data, key.len) == 0)
 	{
 		q->kept->folds = folds;
@@ -4917,9 +4941,18 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 		memcpy(k->key, key.data, key.len);
 		k->keylen = key.len;
 		k->hash = hash;
+		k->statement_len = statement_len;
+		k->statement_hash = hash_bytes_extended((const unsigned char *) key.data, statement_len, 0);
+		k->nptypes = n;
+		k->ptypes = MemoryContextAlloc(worker_cxt, sizeof(Oid) * Max(n, 1));
+		memcpy(k->ptypes, types, sizeof(Oid) * n);
 		k->any_identity = any_identity;
 		nkept++;
 		old = MemoryContextSwitchTo(worker_cxt);
+		b->plans = lappend(b->plans, k);
+		b = hash_search(kept_statements, &k->statement_hash, HASH_ENTER, &found);
+		if (!found)
+			b->plans = NIL;
 		b->plans = lappend(b->plans, k);
 		MemoryContextSwitchTo(old);
 	}
@@ -10421,6 +10454,55 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 }
 
 /*
+ * A query that has not run takes the kept plan another query of its statement, role and settings holds, where that plan is still what a fresh parse would make (kept_verified), or, made by no run yet, where nothing has been counted since the fresh parse that inferred its types: its types are then the ones a fresh parse of this query would infer, which a parse infers from the statement and the catalog and never from a parameter's value, so its first run is the run its second would be, with no parse, classification or seed plan of its own. The fresh parse that inferred them watched their types (catalog_watches), for as long as the worker lives. A plan whose statement may fold a setting is left to the queries of that setting's value, and a query a fresh parse may refuse, for its count of parameters or a parameter that names the time, to the fresh parse that says. The run itself takes in invalidations and infers the types again first where the plan is no longer verified, as any kept run does.
+ */
+static void
+adopt_kept(LiveQuery *q)
+{
+	StringInfoData key;
+	uint64		hash;
+	PlanBucket *b;
+	ListCell   *lc;
+	KeptPlan   *k = NULL;
+	MemoryContext old;
+	int			i;
+
+	initStringInfo(&key);
+	(void) statement_key(&key, q, true);
+	hash = hash_bytes_extended((const unsigned char *) key.data, key.len, 0);
+	b = hash_search(kept_statements, &hash, HASH_FIND, NULL);
+	if (b != NULL)
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *c = lfirst(lc);
+
+			/* A plan no run has made yet is verified only as of the fresh parse that inferred its types, with nothing counted since. */
+			if (c->statement_len == key.len && memcmp(c->key, key.data, key.len) == 0 && !c->folds && c->nptypes == q->nparams &&
+				(c->plan != NULL ? kept_verified(c) : c->verified == invalidations))
+			{
+				k = c;
+				break;
+			}
+		}
+	pfree(key.data);
+	if (k == NULL)
+		return;
+	/* Asked by the words alone: which types hold a date is a catalog read, which may raise outside a run. */
+	for (i = 0; i < k->nptypes; i++)
+		if (q->params[i] && kyber_value_names_clock(q->params[i]))
+			return;
+	old = MemoryContextSwitchTo(q->cxt);
+	if (q->ptypes)
+		pfree(q->ptypes);
+	q->nptypes = k->nptypes;
+	q->ptypes = palloc(sizeof(Oid) * Max(k->nptypes, 1));
+	memcpy(q->ptypes, k->ptypes, sizeof(Oid) * k->nptypes);
+	MemoryContextSwitchTo(old);
+	k->refs++;
+	q->kept = k;
+}
+
+/*
  * Runs one query: on its kept plan when it has one, else, or when the kept plan cannot say for
  * certain, from a fresh parse, so that every result and every error is the one a fresh parse gives.
  * Returns the result, or NULL with *error set.
@@ -10431,6 +10513,8 @@ run_kept_or_fresh(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorDa
 	bool		redo = false;
 	LiveResult *result;
 
+	if (q->kept == NULL)
+		adopt_kept(q);
 	if (q->kept)
 	{
 		result = run_attempt(q, batch, readset, error, true, &redo);
@@ -19233,6 +19317,7 @@ kyber_worker_main(Datum arg)
 	statements = hash_create("kyber worker statements", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	kept_statements = hash_create("kyber worker kept statements", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(uint64);
 	ctl.entrysize = sizeof(uint64);
 	catalog_watches = hash_create("kyber worker catalog watches", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
