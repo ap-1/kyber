@@ -219,16 +219,8 @@ function alphaAt(stroke: Stroke, now: number): number {
   return left >= FADE_MS ? 1 : Math.max(0, left / FADE_MS) ** 1.4;
 }
 
-/** The pen is a broad nib held at 45°, as a calligrapher holds one: a stroke is thick across it and thinner along it. */
-const NIB_ANGLE = -Math.PI / 4;
-/** The nib is this many times the pen's width across, so 8 sweeps up to 12.8px. */
-const NIB_SCALE = 1.6;
-/** Along the nib, a stroke is still this share of its full width. */
-const THIN_SIDE = 0.42;
 /** Points closer than this to the last one kept are dropped, so a pointer's every sample draws as smoothly as a peer's. */
-const MIN_STEP = 5;
-/** A stroke's edge is this many ribbons, each moved by its own noise, laid together as one shape. */
-const EDGES = 2;
+const MIN_STEP = 4;
 /** How much colour a stroke's wash lays down, the same all along it: only another stroke over it glazes it darker. */
 const WASH = 0.34;
 /** How much more collects at its rim, as pigment does where a wash dries. */
@@ -258,19 +250,6 @@ function smooth(points: Point[]): Point[] {
     out = next;
   }
   return out;
-}
-
-/** A smooth value in [0, 1) along `t`, the same on every page for the same `seed`. */
-function noise(seed: number) {
-  const r = (i: number) => {
-    const x = Math.sin((i + 1) * 12.9898 + seed * 78.233) * 43758.5453;
-    return x - Math.floor(x);
-  };
-  return (t: number) => {
-    const i = Math.floor(t);
-    const u = (1 - Math.cos((t - i) * Math.PI)) / 2;
-    return r(i) * (1 - u) + r(i + 1) * u;
-  };
 }
 
 type Layers = [CanvasRenderingContext2D, CanvasRenderingContext2D];
@@ -305,11 +284,10 @@ function layersOf(ctx: CanvasRenderingContext2D): Layers {
 }
 
 /**
- * A stroke as watercolour from a broad nib: the ribbon the nib sweeps, its edges moved by smooth noise so they come out
- * uneven, laid together as one shape. It goes on the page as a pale, even wash, with pigment pooled in a darker rim
- * along its edge: the shape minus a blur of itself, so the rim follows every curve and a stroke that crosses itself
- * keeps one tone inside. Both are multiplied onto the page, so only strokes that cross each other glaze darker. As it
- * ages it dries paler; `alphaAt` then fades it. `points` is as much of it as has played.
+ * A stroke as a smooth round watercolour wash: a round-capped, round-joined curve painted into one shape, then laid on
+ * the page as an even wash with pigment pooled along its rim (the shape minus a blur of itself, so the rim follows
+ * every curve and self-crossing strokes keep one tone inside with no holes). Both are multiplied onto the page, so only
+ * strokes that cross each other glaze darker. As it ages it dries paler; `alphaAt` then fades it.
  */
 function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stroke, points: Point[], dark: boolean, age: number, alpha: number) {
   const dry = Math.min(1, Math.max(0, (age - 2000) / 38_000));
@@ -326,70 +304,14 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
   }
 
   const [color] = swatchStops(stroke.color, dark);
-  const half = (stroke.width * NIB_SCALE) / 2;
-  const nx = Math.cos(NIB_ANGLE) * half;
-  const ny = Math.sin(NIB_ANGLE) * half;
-  const hair = half * THIN_SIDE;
-  const amp = half * 0.2;
+  const strokeW = Math.max(stroke.width, 6);
+  const half = strokeW / 2;
   const pts = smooth(points);
-  const first = points[0]!;
-  const seed = (first.x * 31 + first.y * 17 + stroke.width) % 997;
-  const shapes: Path2D[] = [];
-
-  // A click, or a stroke too short to have a direction, is a round dot: never thinner than a few pixels, so it reads.
-  if (pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP)) {
-    const p = pts[0]!;
-    const r = Math.max(half * 0.86, 3);
-    for (let k = 0; k < EDGES; k++) {
-      const dot = new Path2D();
-      dot.arc(p.x, p.y, r * (0.92 + 0.16 * noise(seed + k * 13)(k)), 0, Math.PI * 2);
-      shapes.push(dot);
-    }
-  } else {
-    // Each point's half-width across travel is the nib's reach across it, never under `hair`.
-    const side = pts.map((p, i) => {
-      const a = pts[Math.max(0, i - 1)]!;
-      const b = pts[Math.min(pts.length - 1, i + 1)]!;
-      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-      const sx = -(b.y - a.y) / len;
-      const sy = (b.x - a.x) / len;
-      const reach = nx * sx + ny * sy;
-      return { sx, sy, w: Math.sqrt(hair * hair + reach * reach) };
-    });
-    const along: number[] = [0];
-    for (let i = 1; i < pts.length; i++) along.push(along[i - 1]! + Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y));
-    for (let k = 0; k < EDGES; k++) {
-      const n = noise(seed + k * 13);
-      const left: Point[] = [];
-      const right: Point[] = [];
-      for (let m = 0; m < pts.length; m++) {
-        const p = pts[m]!;
-        const s = side[m]!;
-        const l = s.w + (n(along[m]! / 32) - 0.5) * 2 * amp;
-        const r = s.w + (n(along[m]! / 32 + 50) - 0.5) * 2 * amp;
-        left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l });
-        right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r });
-      }
-      const ribbon = new Path2D();
-      ribbon.moveTo(left[0]!.x, left[0]!.y);
-      for (const q of left) ribbon.lineTo(q.x, q.y);
-      for (let m = right.length - 1; m >= 0; m--) ribbon.lineTo(right[m]!.x, right[m]!.y);
-      ribbon.closePath();
-      shapes.push(ribbon);
-      // Each end rounded across the ribbon's width there, so a short stroke is a rounded dash rather than a box.
-      for (const m of [0, pts.length - 1]) {
-        const a = left[m]!;
-        const b = right[m]!;
-        const cap = new Path2D();
-        cap.arc((a.x + b.x) / 2, (a.y + b.y) / 2, Math.hypot(a.x - b.x, a.y - b.y) / 2, 0, Math.PI * 2);
-        shapes.push(cap);
-      }
-    }
-  }
+  const isDot = pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP);
 
   // The stroke's box on the page, in device pixels, with room for the rim's blur: the transform only scales and moves.
   const soften = Math.max(1.5, half * 0.5);
-  const reach = half + amp + 2 + soften * 2;
+  const reach = half + 2 + soften * 2;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const p of pts) {
     x0 = Math.min(x0, p.x - reach);
@@ -428,8 +350,22 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
     }
   }
   wash.setTransform(t.a, 0, 0, t.d, t.e - bx, t.f - by);
-  wash.fillStyle = color;
-  for (const shape of shapes) wash.fill(shape, 'nonzero');
+  if (isDot) {
+    const p = pts[0]!;
+    wash.fillStyle = color;
+    wash.beginPath();
+    wash.arc(p.x, p.y, half, 0, Math.PI * 2);
+    wash.fill();
+  } else {
+    wash.strokeStyle = color;
+    wash.lineWidth = strokeW;
+    wash.lineCap = 'round';
+    wash.lineJoin = 'round';
+    wash.beginPath();
+    wash.moveTo(pts[0]!.x, pts[0]!.y);
+    for (let i = 1; i < pts.length; i++) wash.lineTo(pts[i]!.x, pts[i]!.y);
+    wash.stroke();
+  }
   // The rim: the wash, less a blur of itself, which takes away all but a band along the edge.
   rim.drawImage(wash.canvas, 0, 0);
   rim.globalCompositeOperation = 'destination-out';

@@ -138,12 +138,13 @@
   align-items: center;
   gap: 0.4375rem;
   height: 2.125rem;
-  padding: 0 0.875rem 0 0.625rem;
+  padding: 0 0.8125rem 0 0.6875rem;
   border: 1px solid var(--color-fd-border);
   border-radius: 999px;
   color: var(--color-fd-headings);
   font-size: 0.8125rem;
   font-weight: 500;
+  line-height: 1rem;
   font-variant-numeric: tabular-nums;
   transition: border-color 150ms;
 }
@@ -155,15 +156,16 @@
 .star-pill svg {
   width: 1rem;
   height: 1rem;
-  /* ink-align: GitHub + star icons sat +0.50px low beside 13px "Star" cap band, dark and light. */
+  /* ink-align: 16px Octocat sits level beside 13px "Star" cap band at -0.5px, dark and light. */
   translate: 0 -0.5px;
 }
 
 .star-pill .star-pill-star {
   width: 0.875rem;
   height: 0.875rem;
-  margin-left: 0.1rem;
   color: var(--color-fd-muted-foreground);
+  /* ink-align: 14px star sat -0.50px high with -0.5px translate; 0px levels it against "Star". */
+  translate: 0 0;
 }
 
 .kh-star-wrap {

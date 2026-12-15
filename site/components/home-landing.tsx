@@ -119,14 +119,6 @@ function SparklesIcon() {
   );
 }
 
-function DownArrowIcon() {
-  return (
-    <svg className="kh-ov-arrow" viewBox="0 0 16 16" aria-hidden="true">
-      <path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" />
-    </svg>
-  );
-}
-
 function VariadicMark() {
   return (
     <svg viewBox="90 90 332 332" aria-hidden="true">
@@ -426,102 +418,91 @@ function Hero() {
   );
 }
 
-/* ── Beat 01: Two framed overview cards ─────────────────────────────────── */
+/* ── Beat 06: Works with any language or Postgres driver ─────────────────── */
 
-function ExtensionTile() {
+function AnyDriverVisual() {
+  const [tab, setTab] = useState<'sql' | 'python' | 'go' | 'rust'>('sql');
   return (
-    <span className="kh-prod-tile" aria-hidden="true">
-      <svg viewBox="0 0 400 313.15" fill="currentColor" className="kh-prod-svg-mark">
-        <path className="kyber-mark-light" d={wordmark.mark} />
-        <path className="kyber-mark-dark" d={wordmark.markDark} />
-      </svg>
-    </span>
-  );
-}
-
-function DriverTile() {
-  return (
-    <span className="kh-prod-tile" aria-hidden="true">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="kh-prod-svg-driver">
-        <polyline points="4 17 10 11 4 5" />
-        <line x1="12" y1="19" x2="20" y2="19" />
-      </svg>
-    </span>
-  );
-}
-
-function OverviewCards() {
-  return (
-    <div className="kh-ov-grid">
-      <div className="kh-ov-card">
-        <div className="kh-ov-card-head">
-          <ExtensionTile />
-          <h3 className="kh-ov-title">
-            <code>kyber</code> extension
-          </h3>
-        </div>
-        <p className="kh-ov-body">
-          Runs inside vanilla Postgres 14–19. Records each query&apos;s index scans and matches committed WAL tuples in-process, with no fork or sync server.
-        </p>
-        <pre className="kh-ov-code" aria-hidden="true">
-          <span className="kh-ov-line">
-            <Cm>-- vanilla Postgres 14–19</Cm>
-          </span>
-          <span className="kh-ov-line">
-            <Kw>create extension</Kw> kyber;
-          </span>
-          <span className="kh-ov-line">
-            <Kw>select</Kw> kyber.<Fn>version</Fn>(); <Cm>-- 0.1.1</Cm>
-          </span>
-          <span className="kh-ov-line">
-            <Kw>select</Kw> kyber.<Fn>server</Fn>();  <Cm>-- worker status</Cm>
-          </span>
-          <span className="kh-ov-line">
-            <Cm>-- worker starts on first watch</Cm>
-          </span>
-        </pre>
-        <div className="kh-ov-foot">
-          <a href="#invalidation" className="kh-ov-cta kh-ov-stretched">
-            <span>Explore how it works</span>
-            <DownArrowIcon />
-          </a>
-        </div>
+    <div className="ml-win">
+      <div className="ml-bar">
+        <FileIcon />
+        {tab === 'sql' ? 'watch.sql' : tab === 'python' ? 'live.py' : tab === 'go' ? 'main.go' : 'main.rs'}
       </div>
-
-      <div className="kh-ov-card">
-        <div className="kh-ov-card-head">
-          <DriverTile />
-          <h3 className="kh-ov-title">
-            <code>kybersql</code> driver
-          </h3>
-        </div>
-        <p className="kh-ov-body">
-          Built on <code>postgres.js</code> 4.1 with <code>sql.watch</code>. Delivers initial rows and <code>added</code>, <code>changed</code>, and <code>removed</code> diff events.
-        </p>
-        <pre className="kh-ov-code" aria-hidden="true">
-          <span className="kh-ov-line">
-            <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;
-          </span>
-          <span className="kh-ov-line">
-            <Kw>const</Kw> sql = <Fn>postgres</Fn>(DATABASE_URL);
-          </span>
-          <span className="kh-ov-line">
-            <Kw>await using</Kw> q = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>
-          </span>
-          <span className="kh-ov-line">
-            <Str>  select * from todos order by id`</Str>;
-          </span>
-          <span className="kh-ov-line">
-            <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> q) console.<Fn>log</Fn>(e);
-          </span>
-        </pre>
-        <div className="kh-ov-foot">
-          <a href="#driver" className="kh-ov-cta kh-ov-stretched">
-            <span>Explore the driver</span>
-            <DownArrowIcon />
-          </a>
-        </div>
+      <div className="ml-tabs" role="tablist" aria-label="Postgres client language">
+        <button type="button" role="tab" aria-selected={tab === 'sql'} className={tab === 'sql' ? 'on' : undefined} onClick={() => setTab('sql')}>
+          SQL
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'python'} className={tab === 'python' ? 'on' : undefined} onClick={() => setTab('python')}>
+          Python
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'go'} className={tab === 'go' ? 'on' : undefined} onClick={() => setTab('go')}>
+          Go
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'rust'} className={tab === 'rust' ? 'on' : undefined} onClick={() => setTab('rust')}>
+          Rust
+        </button>
       </div>
+      {tab === 'sql' && (
+        <pre className="kh-code kh-pad">
+          <Cm>-- 1. subscribe on any connection (returns id, epoch, lease)</Cm>{'\n'}
+          <Kw>select</Kw> id, epoch <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
+          {'  '}42,{'\n'}
+          {'  '}<Str>$$select id, title from todos where owner = $1 order by id$$</Str>,{'\n'}
+          {'  '}<Kw>array</Kw>[<Str>&apos;ada&apos;</Str>]{'\n'}
+          );{'\n'}
+          {'\n'}
+          <Cm>-- 2. block for row edits on a dedicated connection</Cm>{'\n'}
+          <Kw>select</Kw> seq, sub, body <Kw>from</Kw> kyber.<Fn>next</Fn>(42, 0, 10000, epoch);{'\n'}
+          {'\n'}
+          <Cm>-- 3. stop the subscription</Cm>{'\n'}
+          <Kw>select</Kw> kyber.<Fn>unsubscribe</Fn>(id);
+        </pre>
+      )}
+      {tab === 'python' && (
+        <pre className="kh-code kh-pad">
+          <Kw>import</Kw> psycopg{'\n'}
+          {'\n'}
+          <Kw>with</Kw> psycopg.<Fn>connect</Fn>(DATABASE_URL, autocommit=<Kw>True</Kw>) <Kw>as</Kw> conn:{'\n'}
+          {'  '}sub_id, epoch = conn.<Fn>execute</Fn>({'\n'}
+          {'    '}<Str>&quot;select id, epoch from kyber.subscribe(%s, %s, %s)&quot;</Str>,{'\n'}
+          {'    '}(42, <Str>&quot;select id, title from todos where owner = $1 order by id&quot;</Str>, [<Str>&quot;ada&quot;</Str>]),{'\n'}
+          {'  '}).<Fn>fetchone</Fn>(){'\n'}
+          {'  '}after = 0{'\n'}
+          {'  '}<Kw>while True</Kw>:{'\n'}
+          {'    '}<Kw>for</Kw> seq, sub, body <Kw>in</Kw> conn.<Fn>execute</Fn>(<Str>&quot;select seq, sub, body from kyber.next(%s, %s, 10000, %s)&quot;</Str>, (42, after, epoch)):{'\n'}
+          {'      '}after = seq{'\n'}
+          {'      '}<Fn>print</Fn>(body)
+        </pre>
+      )}
+      {tab === 'go' && (
+        <pre className="kh-code kh-pad">
+          <Kw>var</Kw> subID, epoch <Ty>int64</Ty>{'\n'}
+          conn.<Fn>QueryRow</Fn>(ctx,{'\n'}
+          {'  '}<Str>&quot;select id, epoch from kyber.subscribe($1, $2, $3)&quot;</Str>,{'\n'}
+          {'  '}42, <Str>&quot;select id, title from todos where owner = $1 order by id&quot;</Str>, []<Ty>string</Ty>{'{'}<Str>&quot;ada&quot;</Str>{'}'},{'\n'}
+          ).<Fn>Scan</Fn>(&amp;subID, &amp;epoch){'\n'}
+          {'\n'}
+          <Kw>for</Kw> after := <Ty>int64</Ty>(0); ; {'{'}{'\n'}
+          {'  '}rows, _ := conn.<Fn>Query</Fn>(ctx, <Str>&quot;select seq, sub, body from kyber.next($1, $2, 10000, $3)&quot;</Str>, 42, after, epoch){'\n'}
+          {'  '}<Kw>for</Kw> rows.<Fn>Next</Fn>() {'{'} <Cm>{'/* apply row edits in body */'}</Cm> {'}'}{'\n'}
+          {'}'}
+        </pre>
+      )}
+      {tab === 'rust' && (
+        <pre className="kh-code kh-pad">
+          <Kw>let</Kw> sub = client.<Fn>query_one</Fn>({'\n'}
+          {'  '}<Str>&quot;select id, epoch from kyber.subscribe($1, $2, $3)&quot;</Str>,{'\n'}
+          {'  '}&amp;[&amp;42_i64, &amp;<Str>&quot;select id, title from todos where owner = $1 order by id&quot;</Str>, &amp;&amp;[<Str>&quot;ada&quot;</Str>][..]],{'\n'}
+          ).<Kw>await</Kw>?;{'\n'}
+          <Kw>let</Kw> (epoch, <Kw>mut</Kw> after): (<Ty>i64</Ty>, <Ty>i64</Ty>) = (sub.<Fn>get</Fn>(1), 0);{'\n'}
+          <Kw>loop</Kw> {'{'}{'\n'}
+          {'  '}<Kw>for</Kw> row <Kw>in</Kw> client.<Fn>query</Fn>(<Str>&quot;select seq, sub, body from kyber.next($1, $2, 10000, $3)&quot;</Str>, &amp;[&amp;42_i64, &amp;after, &amp;epoch]).<Kw>await</Kw>? {'{'}{'\n'}
+          {'    '}after = row.<Fn>get</Fn>(0);{'\n'}
+          {'    '}<Fn>println!</Fn>(<Str>&quot;{'{}'}&quot;</Str>, row.<Fn>get</Fn>::&lt;_, <Ty>String</Ty>&gt;(2));{'\n'}
+          {'  '}{'}'}{'\n'}
+          {'}'}
+        </pre>
+      )}
     </div>
   );
 }
@@ -968,38 +949,6 @@ export function HomeLanding() {
 
   const beats: Beat[] = [
     {
-      id: 'overview',
-      heading: (
-        <>
-          Kyber has two parts: the <code>kyber</code> extension and the <code>kybersql</code> driver.
-        </>
-      ),
-      width: 'wide',
-      visual: <OverviewCards />,
-    },
-    {
-      id: 'demo',
-      heading: 'Try a live query against Postgres right now.',
-      note: (
-        <>
-          Draw on the left; <code>node tail-prod.ts</code> streams live commits from <code>events</code>.
-        </>
-      ),
-      width: 'wide',
-      visual: (
-        <>
-          <HeroDemo onStatus={setDemoStatus} />
-          <p className="kh-demo-meta">
-            {demoStatus.state === 'live'
-              ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''} · GCE us-west2`.trim()
-              : demoStatus.state === 'connecting'
-                ? 'Connecting to Postgres…'
-                : 'Demo backend offline'}
-          </p>
-        </>
-      ),
-    },
-    {
       id: 'watch',
       topControl: (
         <div className="kh-beat-switch">
@@ -1076,13 +1025,50 @@ export function HomeLanding() {
       visual: <RlsVisual />,
     },
     {
+      id: 'demo',
+      heading: 'Try a live query against Postgres right now.',
+      note: (
+        <>
+          Draw on the left; <code>node tail-prod.ts</code> streams live commits from <code>events</code>.
+        </>
+      ),
+      width: 'wide',
+      visual: (
+        <>
+          <HeroDemo onStatus={setDemoStatus} />
+          <p className="kh-demo-meta">
+            {demoStatus.state === 'live'
+              ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''} · GCE us-west2`.trim()
+              : demoStatus.state === 'connecting'
+                ? 'Connecting to Postgres…'
+                : 'Demo backend offline'}
+          </p>
+        </>
+      ),
+    },
+    {
+      id: 'clients',
+      heading: 'Works with any language or driver.',
+      note: (
+        <>
+          Subscribe over plain SQL with <code>kyber.subscribe()</code> and <code>kyber.next()</code> from any Postgres client — no replication protocol, no sidecar. See all ten clients in <a href="/docs#driver-examples">Driver examples</a>.
+        </>
+      ),
+      width: 'code',
+      visual: <AnyDriverVisual />,
+    },
+    {
       id: 'driver',
       heading: (
         <>
-          Built on <code>postgres.js</code>, with read replicas and standby offload.
+          Or use <code>kybersql</code>, the first-party TypeScript driver.
         </>
       ),
-      note: 'Keep your existing queries and transactions, route reads to LSN-synced replicas, or offload live-query reruns to a Postgres 16+ physical standby.',
+      note: (
+        <>
+          Built on <code>postgres.js</code> 4.1 — decodes Postgres types, manages local row state, routes reads to LSN-synced replicas, and offloads live reruns to a Postgres 16+ physical standby.
+        </>
+      ),
       width: 'code',
       visual: <DriverVisual />,
     },
