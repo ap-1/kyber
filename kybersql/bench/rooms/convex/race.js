@@ -2,13 +2,13 @@ import { mutationGeneric as mutation, queryGeneric as query } from "convex/serve
 import { v } from "convex/values";
 
 export const seed = mutation({
-  args: { run: v.string() },
-  handler: (ctx, { run }) => Promise.all(Array.from({ length: 100 }, (_, id) =>
-    ctx.db.insert("scores", { run, id, name: "", points: id === 0 ? 0 : id - 100 })
+  args: { run: v.string(), rows: v.array(v.object({ id: v.number(), score: v.number() })) },
+  handler: (ctx, { run, rows }) => Promise.all(rows.map(({ id, score }) =>
+    ctx.db.insert("scores", { run, id, name: "", points: score })
   )),
 });
 
-export const rise = mutation({
+export const setScore = mutation({
   args: { player: v.id("scores"), score: v.number() },
   handler: (ctx, { player, score }) => ctx.db.patch("scores", player, { points: score }),
 });

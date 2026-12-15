@@ -1,6 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { expectedBoard, initialScores, verifyBoard, writeForVersion } from "./race.mjs";
 import { freshFrames, measureTicks, summarize } from "./refresh.mjs";
+
+test("mixed promotion and demotion leaderboard maintains exact top 10 over 2,000 writes", () => {
+  const scores = new Map(initialScores().map((r) => [r.id, r.score]));
+  assert.equal(scores.size, 1000);
+  const top10 = () => [...scores.entries()]
+    .map(([id, score]) => ({ id, score }))
+    .sort((a, b) => b.score - a.score || a.id - b.id)
+    .slice(0, 10);
+  assert.equal(verifyBoard(top10()), 0);
+  for (let v = 1; v <= 2000; v++) {
+    const { id, score } = writeForVersion(v);
+    scores.set(id, score);
+    const board = top10();
+    assert.equal(verifyBoard(board), v);
+    assert.deepEqual(board, expectedBoard(v));
+  }
+});
 
 test("a 60 Hz interval counts once, excluding skipped versions and drain time", () => {
   const samples = [100, 101, 116, null, 117, 150, 1099, 1100, 1110].map((seen) => ({ seen }));
