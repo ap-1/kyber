@@ -20,14 +20,19 @@
 
 /* Inline code inside sentence headings and commentary notes. */
 .kh-beat-h code {
+  display: inline-block;
   font-family: var(--font-code);
-  font-size: 0.85em;
+  font-size: 0.84em;
   font-weight: 500;
+  line-height: 1.04;
   letter-spacing: -0.02em;
-  padding: 0.08em 0.32em;
+  padding: 0.14em 0.28em 0.11em;
+  margin-right: 0.05em;
+  border: 1px solid color-mix(in oklab, var(--color-fd-foreground) 12%, transparent);
   border-radius: 0.4375rem;
-  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  background: color-mix(in oklab, var(--color-fd-foreground) 7%, transparent);
   color: var(--color-fd-headings);
+  vertical-align: 0.02em;
 }
 
 .kh-beat-note code {

@@ -507,14 +507,10 @@ function AnyDriverVisual() {
   );
 }
 
-/* ── Beat 03: Twin schema.sql + live.ts windows (controlled by top switcher) ── */
+/* ── Beat 01: Twin schema.sql + live.ts windows ───────────────────────────── */
 
-function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
-  const [activePop, setActivePop] = useState<'event' | 'query' | null>(null);
-
-  useEffect(() => {
-    setActivePop(null);
-  }, [mode]);
+function WatchPairVisual() {
+  const [showEventPop, setShowEventPop] = useState(false);
 
   return (
     <div className="ml-pair kh-hero-pair">
@@ -540,88 +536,39 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
           live.ts
         </div>
 
-        {mode === 'sql' ? (
-          <pre className="kh-code">
-            <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
-            <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
-            {'\n'}
-            <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>{'\n'}
-            <Str>  select id, title, done from todos</Str>{'\n'}
-            <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
-            <Str>`</Str>;{'\n'}
-            {'\n'}
-            <Cm>{'// hover `event` to inspect its shape'}</Cm>{'\n'}
-            <Kw>for await</Kw> (<Kw>const</Kw>{' '}
-            <span
-              className="kh-ref kh-sym"
-              tabIndex={0}
-              aria-label="event: hover to inspect diff event shape"
-              onMouseEnter={() => setActivePop('event')}
-              onMouseLeave={() => setActivePop((p) => (p === 'event' ? null : p))}
-              onFocus={() => setActivePop('event')}
-              onBlur={() => setActivePop((p) => (p === 'event' ? null : p))}
-            >
-              event
-            </span>{' '}
-            <Kw>of</Kw> live) {'{'}{'\n'}
-            {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
-            {'}'}
-          </pre>
-        ) : (
-          <pre className="kh-code">
-            <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
-            <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./list_todos.sql&quot;</Str>;{'\n'}
-            <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
-            {'\n'}
-            <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>(
-            <span
-              className="kh-ref"
-              tabIndex={0}
-              aria-label="listTodos: preview imported SQL"
-              onMouseEnter={() => setActivePop('query')}
-              onMouseLeave={() => setActivePop((p) => (p === 'query' ? null : p))}
-              onFocus={() => setActivePop('query')}
-              onBlur={() => setActivePop((p) => (p === 'query' ? null : p))}
-            >
-              listTodos
-            </span>
-            , {'{'} owner {'}'});{'\n'}
-            {'\n'}
-            <Cm>{'// hover `event` to inspect its inferred type'}</Cm>{'\n'}
-            <Kw>for await</Kw> (<Kw>const</Kw>{' '}
-            <span
-              className="kh-ref kh-sym"
-              tabIndex={0}
-              aria-label="event: hover to inspect inferred discriminated union type"
-              onMouseEnter={() => setActivePop('event')}
-              onMouseLeave={() => setActivePop((p) => (p === 'event' ? null : p))}
-              onFocus={() => setActivePop('event')}
-              onBlur={() => setActivePop((p) => (p === 'event' ? null : p))}
-            >
-              event
-            </span>{' '}
-            <Kw>of</Kw> live) {'{'}{'\n'}
-            {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
-            {'}'}
-          </pre>
-        )}
+        <pre className="kh-code">
+          <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+          <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
+          {'\n'}
+          <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>{'\n'}
+          <Str>  select id, title, done from todos</Str>{'\n'}
+          <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
+          <Str>`</Str>;{'\n'}
+          {'\n'}
+          <Cm>{'// hover `event` to inspect its shape'}</Cm>{'\n'}
+          <Kw>for await</Kw> (<Kw>const</Kw>{' '}
+          <span
+            className="kh-ref kh-sym"
+            tabIndex={0}
+            aria-label="event: hover to inspect diff event shape"
+            onMouseEnter={() => setShowEventPop(true)}
+            onMouseLeave={() => setShowEventPop(false)}
+            onFocus={() => setShowEventPop(true)}
+            onBlur={() => setShowEventPop(false)}
+          >
+            event
+          </span>{' '}
+          <Kw>of</Kw> live) {'{'}{'\n'}
+          {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
+          {'}'}
+        </pre>
 
-        {activePop === 'query' && mode === 'reylo' && (
-          <div className="kh-hover kh-hover-float kh-hover-query" role="tooltip">
-            <pre className="kh-code">
-              <Cm>-- list_todos.sql</Cm>{'\n'}
-              <Kw>select</Kw> id, title, done <Kw>from</Kw> todos{'\n'}
-              <Kw>where</Kw> owner = :owner <Kw>order by</Kw> id
-            </pre>
-          </div>
-        )}
-
-        {activePop === 'event' && (
+        {showEventPop && (
           <div className="kh-hover kh-hover-float" role="tooltip">
             <pre className="kh-code">
-              <Kw>const</Kw> event: <Ty>RowAdded</Ty>&lt;<Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>&gt; |{' '}
-              <Ty>RowChanged</Ty>&lt;<Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>&gt; |{' '}
-              <Ty>RowRemoved</Ty>&lt;<Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>&gt;
+              <Kw>const</Kw> event: <Ty>RowAdded</Ty>&lt;<Ty>Row</Ty>&gt; |{' '}
+              <Ty>RowChanged</Ty>&lt;<Ty>Row</Ty>&gt; |{' '}
+              <Ty>RowRemoved</Ty>&lt;<Ty>Row</Ty>&gt;
             </pre>
           </div>
         )}
@@ -940,51 +887,18 @@ type Beat = {
 
 export function HomeLanding() {
   const [demoStatus, setDemoStatus] = useState<DemoStatus>({ state: 'connecting' });
-  const [watchMode, setWatchMode] = useState<'sql' | 'reylo'>('sql');
 
   const beats: Beat[] = [
     {
       id: 'watch',
-      topControl: (
-        <div className="kh-beat-switch">
-          <div className="kh-seg-switch" role="tablist" aria-label="Query style">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={watchMode === 'sql'}
-              data-state={watchMode === 'sql' ? 'active' : undefined}
-              onClick={() => setWatchMode('sql')}
-            >
-              SQL
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={watchMode === 'reylo'}
-              data-state={watchMode === 'reylo' ? 'active' : undefined}
-              onClick={() => setWatchMode('reylo')}
-            >
-              Reylo
-            </button>
-          </div>
-        </div>
+      heading: 'Subscribe to a query and get a Firebase-style diff stream.',
+      note: (
+        <>
+          Call <code>sql.watch</code> to stream <code>added</code>, <code>changed</code>, and <code>removed</code> events on every commit. One Postgres connection waits in <code>kyber.next()</code> for batches from the server worker — no sidecar, no custom protocol.
+        </>
       ),
-      heading:
-        watchMode === 'sql'
-          ? 'Subscribe to a query and get a Firebase-style diff stream.'
-          : 'Subscribe to a typed Reylo .sql query and get a diff stream.',
-      note:
-        watchMode === 'sql' ? (
-          <>
-            Call <code>sql.watch</code> to stream <code>added</code>, <code>changed</code>, and <code>removed</code> events on every commit. One Postgres connection waits in <code>kyber.next()</code> for batches from the server worker — no sidecar, no custom protocol.
-          </>
-        ) : (
-          <>
-            Pass an imported <a href="https://reylo.dev">Reylo</a> <code>.sql</code> query to <code>sql.watch</code> for inferred parameter types, row types, and primary keys. Events stream over one Postgres connection waiting in <code>kyber.next()</code>.
-          </>
-        ),
       width: 'code',
-      visual: <WatchPairVisual mode={watchMode} />,
+      visual: <WatchPairVisual />,
     },
     {
       id: 'sql',
