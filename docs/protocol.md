@@ -111,7 +111,7 @@ A failed `kyber.subscribe` is retried after a pause when its SQLSTATE is `53200`
 
 ## Reading
 
-One connection per client calls `kyber.next` in a loop, with `wait_ms` at 5000. Each call acknowledges every body up to `after`, and returns those after it, each read once:
+One connection per client calls `kyber.next` in a loop, with `wait_ms` at 5000, through one prepared statement, so no read is parsed or described again. Each call acknowledges every body up to `after`, and returns those after it, each read once:
 
 | `sub` | What `body` is |
 | --- | --- |
@@ -254,7 +254,7 @@ The worker holds the new live query until the standby has replayed that far, so 
 
 ## Proofs
 
-Proofs are optional: a client can leave them out and still deliver every result correctly.
+Proofs are optional: a client can leave them out and still deliver every result correctly. A proof rides on every reply that asks for one, so kybersql asks only once an await has waited. Until then it passes the largest serial, `-1 - ((2^62 - 1) << 1)`: no proof is newer, and an await's nudge still returns the read.
 
 A proof says which recent commits every result on the channel shows, so an `awaitTxId()` costs no trip. A client asks for proofs by passing `-1 - (serial << 1 | wake)` as `for_sub`, with no `until_lsn`. `serial` is the newest proof it holds, and with `wake` set the call returns for the next one. A proof arrives on sub `-1`, after the read's bodies:
 

@@ -872,6 +872,11 @@ const WARM_PROOFS = 2;
 const AWAITED_LATELY_MS = 60_000;
 /** How long an await waits for a proof with none arriving, or for one to name a transaction a newer one skipped, before it asks the server. */
 const PROOF_WAIT_MS = 20;
+/**
+ * What a listener that wants no proof passes as for_sub: a serial newer than any the worker publishes, so none rides on
+ * its replies, though its read still returns when an await nudges it, as only a read that listens for proofs does.
+ */
+const NO_PROOFS = String(-1n - (((1n << 62n) - 1n) << 1n));
 
 const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
 
@@ -1853,6 +1858,13 @@ class Server {
   #lastAwait = -Infinity;
   /** Whether the listener's read in flight returns for a proof. */
   #woken = false;
+  /**
+   * Whether an await has waited on this client: only an await reads proofs, so the listener asks for them, once the
+   * worker has shown it sends them, only from the first. Until then each read brings its bodies alone.
+   */
+  #awaited = false;
+  /** Whether the next proof is a baseline: subscriptions whose first result came while no proofs were asked for count only those after it. */
+  #baseline = false;
   /** Whether this worker has sent a proof, and so takes a nudge (awaitCommit). */
   #proving = false;
   readonly #admitted = new WeakMap<Subscription<any>, bigint>();
@@ -2087,6 +2099,11 @@ class Server {
             this.#mask = BigInt(original.mask as string);
             this.#except = new Set(original.except as string[]);
             this.#proving = true;
+            if (this.#baseline) {
+              // It may be older than a first result the listener brought while it asked for none: each subscription counts only those after it.
+              this.#baseline = false;
+              for (const sub of this.#ids.keys()) this.#admitted.set(sub, this.#serial);
+            }
             if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
             faults.progress?.(this.#newest, this.#mask);
           }
@@ -2128,6 +2145,11 @@ class Server {
   /** An await begins: from the listener's next read, until a few proofs have come with none, a proof is a reason to return. */
   awaiting(): () => void {
     this.used();
+    if (!this.#awaited) {
+      this.#awaited = true;
+      // A first result read while the listener asked for no proofs may be newer than the next proof, which only sets where each subscription starts counting.
+      this.#baseline = this.#proving;
+    }
     this.#awaiting++;
     let done = false;
     return () => {
@@ -2379,14 +2401,17 @@ class Server {
         const pending = first;
         first = undefined;
         const epoch = this.#epoch;
-        // A proof newer than the last rides on every reply. Woken for one only while it can answer an await, and until the
-        // first: the worker seals a subscription's first result before its first proof, so a cold read can miss it and sleep,
-        // and an await nudges only a server known to send proofs.
-        this.#woken = !this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS;
-        const known = -1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n));
+        // Asked for, a proof newer than the last rides on every reply. Only an await reads one, so a client asks until the
+        // first, which shows the worker sends them, and then only once an await has waited on it (NO_PROOFS). Woken for one
+        // only while it can answer an await, and until the first: the worker seals a subscription's first result before its
+        // first proof, so a cold read can miss it and sleep, and an await nudges only a server known to send proofs.
+        const asks = !this.#proving || this.#awaited;
+        this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS);
+        const known = asks ? String(-1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n))) : NO_PROOFS;
         // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
         const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
-        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ms), epoch, String(known)]));
+        // The same statement on a connection of its own, each read: prepared once, it is a Bind and an Execute after the first.
+        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ms), epoch, known], false, true));
         this.reading = true;
         this.failed = undefined;
         await this.#apply(r.rows as [string, string, string][], conn, epoch);

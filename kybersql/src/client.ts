@@ -67,15 +67,19 @@ export interface PgClient extends PgHandle {
 /** The type postgres.js declares each parameter as, so that the server resolves it, and sends as it is. */
 export const UNKNOWN = 705;
 
-/** Runs an internal statement unnamed. The server resolves each parameter's type and returns every column as text. */
-export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false): Promise<Result> {
+/**
+ * Runs an internal statement unnamed. The server resolves each parameter's type and returns every column as text.
+ * `named` prepares it once on its connection where the client prepares statements, for one a connection of its own
+ * runs over and over: each later run is a Bind and an Execute, with no parse and no description of its columns.
+ */
+export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false, named = false): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = h.unsafe(statement, args, UNNAMED).values().parsers(asText);
+    q = h.unsafe(statement, args, named ? NAMED : UNNAMED).values().parsers(asText);
   } catch (e) {
     return Promise.reject(translate(e));
   }
@@ -161,6 +165,8 @@ export interface Cancel {
 }
 
 export const UNNAMED = { prepare: false, simple: false };
+/** Named where the client prepares: postgres.js names a statement only where both the client and the statement allow it. */
+const NAMED = { prepare: true, simple: false };
 
 /**
  * Runs a transaction's own statement (BEGIN, COMMIT, ROLLBACK, which take no parameters and return
