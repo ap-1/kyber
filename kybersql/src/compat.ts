@@ -32,7 +32,7 @@ import { close, type Identity, identityOf, putBack, settled } from "./identity.t
 import { Lanes } from "./lanes.ts";
 import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
 import { type AdaptedList, type AdaptedQuery, adaptedProps, adaptedQuery, type AdaptedResult } from "./adapted.ts";
-import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
+import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, STALE_STATEMENT, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
@@ -730,7 +730,7 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
       const adapted = adaptedProps(q);
       const options = (rest[0] ?? {}) as object;
       const as = identity ? { ...options, as: { ...identity } } : options;
-      return liveStatement(p, inner.unsafe(adapted.text, [...adapted.params] as never[]), adapted).then((statement) => p.manager.subscribe<unknown>(statement, as as WatchOptions<unknown>));
+      return watchStatement(p, () => inner.unsafe(adapted.text, [...adapted.params] as never[]), as, adapted);
     }
     const options = identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>);
     return p.manager.subscribe(standardStatement(q, rest[0]), options);
@@ -805,17 +805,60 @@ function liveTypes(sql: PgSql) {
 /** `.watch()` for the queries of an `sql`: as its client's role, or as `identity`. */
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
   return function watch(this: Query, options?: object) {
-    return liveStatement(p, this).then((s) => p.manager.subscribe(s, identity ? { ...(options ?? {}), as: { ...identity } } : ((options ?? {}) as WatchOptions<unknown>)));
+    return watchStatement(p, () => this, identity ? { ...(options ?? {}), as: { ...identity } } : (options ?? {}));
   };
 }
+
+/**
+ * A postgres.js query, live. Where a describe of its text found its parameters' types before, it is subscribed at once
+ * with those, while another describe checks them: the round trip a describe costs overlaps the subscription's. Where
+ * they have changed since (a column's type altered, a search_path that finds another table), it is made again with the
+ * types found and subscribed again, and nothing of the first subscription is shown.
+ */
+async function watchStatement(p: Parts, query: () => Query, options: object, adapted?: AdaptedQuery.Props): Promise<LiveQuery<unknown>> {
+  const statement = await liveStatement(p, query(), adapted, true);
+  try {
+    return await p.manager.subscribe(statement, options as WatchOptions<unknown>);
+  } catch (e) {
+    // A value serialized for a type its parameter no longer has can fail as the first run reads it: the error is the types'.
+    if (e !== STALE_STATEMENT && (!statement.check || (await statement.check))) throw e;
+    return p.manager.subscribe(await liveStatement(p, query(), adapted, false), options as WatchOptions<unknown>);
+  }
+}
+
+/** What describes of a text with its values' own types found for its parameters, by the text and those types. */
+interface Described {
+  /** The types the last describe found; undefined before one has, or after one failed. */
+  types?: number[] | undefined;
+  /** The describe in flight, which every live query of the text that starts meanwhile shares: the types it finds, or undefined where it failed. */
+  pending?: Promise<number[] | undefined> | undefined;
+}
+
+/** Each instance's describes, the most recently used last, up to DESCRIBED_MAX texts. */
+const DESCRIBED = new WeakMap<Parts, Map<string, Described>>();
+const DESCRIBED_MAX = 1000;
+
+/** The entry for `key`, moved to the end, made if there is none. */
+function describedFor(p: Parts, key: string): Described {
+  let texts = DESCRIBED.get(p);
+  if (!texts) DESCRIBED.set(p, (texts = new Map()));
+  const entry = texts.get(key) ?? {};
+  texts.delete(key);
+  texts.set(key, entry);
+  if (texts.size > DESCRIBED_MAX) texts.delete(texts.keys().next().value!);
+  return entry;
+}
+
+const sameTypes = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((t, i) => t === b[i]);
 
 /**
  * A postgres.js query as a live statement: its text, and its values as the text postgres.js would
  * send for each parameter's type, which it learns by describing the statement first (one round trip
  * when the live query starts); its rows read as the instance reads an awaited query's, then mapped as
- * an adapted query says.
+ * an adapted query says. With `assume`, a text described before takes the types found then, and the
+ * statement's `check` is a describe now: no round trip before the subscription.
  */
-async function liveStatement(p: Parts, q: Query, adapted?: AdaptedQuery.Props): Promise<Statement<unknown>> {
+async function liveStatement(p: Parts, q: Query, adapted: AdaptedQuery.Props | undefined, assume: boolean): Promise<Statement<unknown>> {
   if (q.executed) throw new TypeError("This query has run: a live query starts from one that has not, as sql`…`.watch()");
   if (q.parts || q.cursorFn || q.cursorRows || q.forEachFn || q.streaming || q.onlyDescribe)
     throw new TypeError("A live query is a query's rows: a batch, a cursor, forEach, a stream and describe cannot be watched");
@@ -825,16 +868,29 @@ async function liveStatement(p: Parts, q: Query, adapted?: AdaptedQuery.Props): 
   const options = q.handler.options;
   // A text the server cannot prepare (two statements, a syntax error) is subscribed as it is, for kyber's verdict on it.
   let oids = built.oids;
+  let check: Promise<boolean> | undefined;
   if (built.values.length) {
-    // A warm connection saves a handshake. Choose it at dispatch, not while building the
-    // query: reserve() can take the last one in the microtask before postgres.js sends it.
-    const description = copyOn(p.pg, q);
-    description.handler = Object.assign((x: Query) => {
-      const { idle, waiting } = p.pg.stats;
-      x.handler = idle && !waiting ? p.base : handlerOf(p.own.sql as unknown as PgSql);
-      x.handler(x);
-    }, p.base);
-    oids = await description.describe().then((d) => d.types, () => built.oids);
+    const described = describedFor(p, `${built.oids.join(",")}\0${built.text}`);
+    const describe = () =>
+      (described.pending ??= (() => {
+        // A warm connection saves a handshake. Choose it at dispatch, not while building the
+        // query: reserve() can take the last one in the microtask before postgres.js sends it.
+        const description = copyOn(p.pg, q);
+        description.handler = Object.assign((x: Query) => {
+          const { idle, waiting } = p.pg.stats;
+          x.handler = idle && !waiting ? p.base : handlerOf(p.own.sql as unknown as PgSql);
+          x.handler(x);
+        }, p.base);
+        return description.describe().then(
+          (d) => (described.types = d.types),
+          () => (described.types = undefined),
+        );
+      })().finally(() => (described.pending = undefined)));
+    const assumed = assume ? described.types : undefined;
+    if (assumed) {
+      oids = assumed;
+      check = describe().then((found) => found !== undefined && sameTypes(found, assumed));
+    } else oids = (await describe()) ?? built.oids;
     if (oids.some((oid) => oid >= FIRST_NORMAL_OID)) await p.types?.learn(p.own.sql, oids);
   }
   const bind = new Set(adapted?.raw?.bind);
@@ -862,6 +918,7 @@ async function liveStatement(p: Parts, q: Query, adapted?: AdaptedQuery.Props): 
     };
   } else statement = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
   statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);
+  if (check) statement.check = check;
   return statement;
 }
 

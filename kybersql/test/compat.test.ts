@@ -446,6 +446,37 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       }
     });
 
+    test("a text described before goes live with the types found then, and is made again where a column's type has changed since", { timeout: 20_000 }, async () => {
+      const c = postgres(db, { max: 2 });
+      try {
+        await c`create table compat_retyped (id int primary key, tag jsonb not null, label text not null)`;
+        await c`insert into compat_retyped values (1, '"a"', 'x'), (2, '"b"', 'y')`;
+        // postgres.js sends a string for a jsonb parameter as JSON, and for a text one as it is.
+        const byTag = () => c`select id from compat_retyped where tag = ${"a"} order by id`.watch();
+        const byLabel = () => c`select id from compat_retyped where label = ${"x"} order by id`.watch();
+        for (let i = 0; i < 2; i++) {
+          await using tag = await byTag();
+          await using label = await byLabel();
+          assert.deepEqual([tag.data, label.data], [[{ id: 1 }], [{ id: 1 }]]);
+        }
+        await c`alter table compat_retyped alter tag type text using tag #>> '{}', alter label type jsonb using to_jsonb(label)`;
+        // Sent as JSON for the jsonb it was, '"a"' would match no row: the describe finds text, and the statement is made again.
+        await using tag = await byTag();
+        assert.deepEqual(tag.data, [{ id: 1 }]);
+        // Sent as it is for the text it was, 'x' is no JSON, and the first run fails: made again, it is '"x"'.
+        await using label = await byLabel();
+        assert.deepEqual(label.data, [{ id: 1 }]);
+        // Each goes on live as the statement made again.
+        const { txid } = (await c`update compat_retyped set tag = 'a', label = '"x"' where id = 2 returning pg_current_xact_id()::text as txid`)[0]!;
+        await tag.awaitTxId(txid);
+        await label.awaitTxId(txid);
+        assert.deepEqual([tag.data, label.data], [[{ id: 1 }, { id: 2 }], [{ id: 1 }, { id: 2 }]]);
+      } finally {
+        await c`drop table if exists compat_retyped`;
+        await c.end();
+      }
+    });
+
     test("named parsers work on a first watch, and fetch_types: false leaves a database array as text", async () => {
       const named = postgres(db, { types: { mood: { from: "mood", parse: (s: string) => s.toUpperCase() } } });
       const text = postgres(db, { fetch_types: false });

@@ -56,6 +56,12 @@ export interface Statement<T> {
   source?: object;
   /** Whether `decode` maps each row alone, so that some rows decode as they would among all: SQL written by hand. */
   rowwise?: boolean;
+  /**
+   * Whether its parameters were serialized for the types Postgres gives them now, where they were serialized for the
+   * types an earlier describe of its text found, while a describe checks them: a handle's first result, and everything
+   * after it, waits for this. False, the handle closes and `watch()` rejects with STALE_STATEMENT.
+   */
+  check?: Promise<boolean>;
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
@@ -262,6 +268,9 @@ const MAKING_WAIT_MS = 5_000;
 export class LiveError extends Error {
   override name = "LiveError";
 }
+
+/** What `watch()` rejects with where a statement's `check` found its parameters' types changed: made again, it is subscribed again. */
+export const STALE_STATEMENT = new LiveError("The live query's statement was made for parameter types its text no longer has");
 
 function catchUpTimeout(timeout: number, cause?: unknown): LiveError {
   const message = `The live query did not catch up within ${timeout} ms`;
@@ -540,8 +549,31 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.current = list ? [...(own as unknown[])] : own;
     this.#runsAt = runsAt;
     this.#repairsAt = repairsAt;
-    // `await watch()` goes on in a microtask of this turn, and everything after the first result waits for the next turn: the changes come after the handle, which a handler may use.
     this.#held = [];
+    const check = this.#statement.check;
+    if (!check) return this.#open();
+    // Its parameters' types are checked: until then nothing of it is out, and a change they make it miss is never shown.
+    this.#out = check.then(
+      (same) => this.#checked(same),
+      () => this.#checked(false),
+    );
+  }
+
+  #checked(same: boolean): Promise<void> | undefined {
+    if (this.#closed) return;
+    if (same) {
+      this.#open();
+      return this.#out;
+    }
+    this.#held = undefined;
+    this.#out = undefined;
+    this.#settle?.reject(STALE_STATEMENT);
+    this.#settle = undefined;
+    void this.close();
+  }
+
+  #open(): void {
+    // `await watch()` goes on in a microtask of this turn, and everything after the first result waits for the next turn: the changes come after the handle, which a handler may use.
     this.#out = new Promise((resolve) =>
       setImmediate(() => {
         const held = this.#held!;
