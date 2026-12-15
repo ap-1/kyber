@@ -465,10 +465,16 @@ function OverviewCards() {
         </p>
         <pre className="kh-ov-code" aria-hidden="true">
           <span className="kh-ov-line">
+            <Cm>-- vanilla Postgres 14–19</Cm>
+          </span>
+          <span className="kh-ov-line">
             <Kw>create extension</Kw> kyber;
           </span>
           <span className="kh-ov-line">
             <Kw>select</Kw> kyber.<Fn>version</Fn>(); <Cm>-- 0.1.1</Cm>
+          </span>
+          <span className="kh-ov-line">
+            <Kw>select</Kw> kyber.<Fn>server</Fn>();  <Cm>-- worker status</Cm>
           </span>
           <span className="kh-ov-line">
             <Cm>-- worker starts on first watch</Cm>
@@ -490,17 +496,23 @@ function OverviewCards() {
           </h3>
         </div>
         <p className="kh-ov-body">
-          A drop-in <code>postgres.js</code> 4.1 client with <code>sql.watch</code>. Delivers initial rows and typed <code>added</code>, <code>changed</code>, and <code>removed</code> events.
+          Built on <code>postgres.js</code> 4.1 with <code>sql.watch</code>. Delivers initial rows and <code>added</code>, <code>changed</code>, and <code>removed</code> diff events.
         </p>
         <pre className="kh-ov-code" aria-hidden="true">
           <span className="kh-ov-line">
             <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;
           </span>
           <span className="kh-ov-line">
-            <Kw>const</Kw> q = sql.<Fn>watch</Fn><Str>`select * from todos`</Str>;
+            <Kw>const</Kw> sql = <Fn>postgres</Fn>(DATABASE_URL);
           </span>
           <span className="kh-ov-line">
-            <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of await</Kw> q) <Fn>render</Fn>(e);
+            <Kw>await using</Kw> q = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>
+          </span>
+          <span className="kh-ov-line">
+            <Str>  select * from todos order by id`</Str>;
+          </span>
+          <span className="kh-ov-line">
+            <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> q) console.<Fn>log</Fn>(e);
           </span>
         </pre>
         <div className="kh-ov-foot">
@@ -552,17 +564,17 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
             <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
             <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
             {'\n'}
-            <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
+            <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>{'\n'}
             <Str>  select id, title, done from todos</Str>{'\n'}
             <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
             <Str>`</Str>;{'\n'}
             {'\n'}
-            <Cm>{'// hover `event` to inspect its type'}</Cm>{'\n'}
+            <Cm>{'// hover `event` to inspect its shape'}</Cm>{'\n'}
             <Kw>for await</Kw> (<Kw>const</Kw>{' '}
             <span
               className="kh-ref kh-sym"
               tabIndex={0}
-              aria-label="event: hover to inspect discriminated union type"
+              aria-label="event: hover to inspect diff event shape"
               onMouseEnter={() => setActivePop('event')}
               onMouseLeave={() => setActivePop((p) => (p === 'event' ? null : p))}
               onFocus={() => setActivePop('event')}
@@ -594,12 +606,12 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
             </span>
             , {'{'} owner {'}'});{'\n'}
             {'\n'}
-            <Cm>{'// hover `event` to inspect its type'}</Cm>{'\n'}
+            <Cm>{'// hover `event` to inspect its inferred type'}</Cm>{'\n'}
             <Kw>for await</Kw> (<Kw>const</Kw>{' '}
             <span
               className="kh-ref kh-sym"
               tabIndex={0}
-              aria-label="event: hover to inspect discriminated union type"
+              aria-label="event: hover to inspect inferred discriminated union type"
               onMouseEnter={() => setActivePop('event')}
               onMouseLeave={() => setActivePop((p) => (p === 'event' ? null : p))}
               onFocus={() => setActivePop('event')}
@@ -627,12 +639,12 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
           <div className="kh-hover kh-hover-float" role="tooltip">
             <pre className="kh-code">
               <Kw>const</Kw> event:{'\n'}
-              {'  '}| {'{'} kind: <Str>&quot;added&quot;</Str>; row: <Ty>Todo</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
+              {'  '}| {'{'} kind: <Str>&quot;added&quot;</Str>; row: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
               {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}{'\n'}
-              {'  '}| {'{'} kind: <Str>&quot;changed&quot;</Str>; row: <Ty>Todo</Ty>; previous: <Ty>Todo</Ty>;{'\n'}
+              {'  '}| {'{'} kind: <Str>&quot;changed&quot;</Str>; row: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>; previous: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>;{'\n'}
               {'      '}oldIndex: <Ty>number</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
               {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}{'\n'}
-              {'  '}| {'{'} kind: <Str>&quot;removed&quot;</Str>; row: <Ty>Todo</Ty>; oldIndex: <Ty>number</Ty>;{'\n'}
+              {'  '}| {'{'} kind: <Str>&quot;removed&quot;</Str>; row: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>; oldIndex: <Ty>number</Ty>;{'\n'}
               {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}
             </pre>
           </div>
@@ -642,18 +654,14 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
   );
 }
 
-/* ── Beat 04: Pure Postgres SELECT examples (joins, aggregates, CTEs, window) ── */
+/* ── Beat 04: Reylo-style unified SELECT + live diff event card ─────────── */
 
 function SelectQueriesVisual() {
   const [tab, setTab] = useState<'joins' | 'aggregates' | 'ctes' | 'window'>('joins');
 
   return (
-    <div className="ml-win">
-      <div className="ml-bar">
-        <FileIcon />
-        queries.sql
-      </div>
-      <div className="ml-tabs" role="tablist" aria-label="SQL query examples">
+    <div className="kh-sql-card">
+      <div className="kh-sql-tabs" role="tablist" aria-label="SQL query examples">
         <button type="button" role="tab" aria-selected={tab === 'joins'} className={tab === 'joins' ? 'on' : undefined} onClick={() => setTab('joins')}>
           Joins
         </button>
@@ -667,50 +675,112 @@ function SelectQueriesVisual() {
           Window
         </button>
       </div>
-      {tab === 'joins' && (
-        <pre className="kh-code kh-pad">
-          <Kw>select</Kw> o.id, c.name, o.status, o.total{'\n'}
-          <Kw>from</Kw> orders o{'\n'}
-          <Kw>join</Kw> customers c <Kw>on</Kw> c.id = o.customer_id{'\n'}
-          <Kw>where</Kw> o.org_id = $1{'\n'}
-          <Kw>order by</Kw> o.created_at <Kw>desc</Kw>, o.id{'\n'}
-          <Kw>limit</Kw> 25;
-        </pre>
-      )}
-      {tab === 'aggregates' && (
-        <pre className="kh-code kh-pad">
-          <Kw>select</Kw> status,{'\n'}
-          {'  '}<Fn>count</Fn>(*) <Kw>as</Kw> orders,{'\n'}
-          {'  '}<Fn>sum</Fn>(total) <Kw>as</Kw> revenue{'\n'}
-          <Kw>from</Kw> orders{'\n'}
-          <Kw>where</Kw> org_id = $1{'\n'}
-          <Kw>group by</Kw> status{'\n'}
-          <Kw>order by</Kw> status;
-        </pre>
-      )}
-      {tab === 'ctes' && (
-        <pre className="kh-code kh-pad">
-          <Kw>with</Kw> open_tasks <Kw>as</Kw> ({'\n'}
-          {'  '}<Kw>select</Kw> user_id, <Fn>count</Fn>(*) <Kw>as</Kw> open{'\n'}
-          {'  '}<Kw>from</Kw> tasks <Kw>where not</Kw> done{'\n'}
-          {'  '}<Kw>group by</Kw> user_id{'\n'}
-          ){'\n'}
-          <Kw>select</Kw> u.id, u.name, <Fn>coalesce</Fn>(t.open, 0) <Kw>as</Kw> open{'\n'}
-          <Kw>from</Kw> users u{'\n'}
-          <Kw>left join</Kw> open_tasks t <Kw>on</Kw> t.user_id = u.id{'\n'}
-          <Kw>where</Kw> u.team_id = $1 <Kw>order by</Kw> u.id;
-        </pre>
-      )}
-      {tab === 'window' && (
-        <pre className="kh-code kh-pad">
-          <Kw>select</Kw> id, player, score,{'\n'}
-          {'  '}<Fn>rank</Fn>() <Kw>over</Kw> (<Kw>order by</Kw> score <Kw>desc</Kw>) <Kw>as</Kw> place{'\n'}
-          <Kw>from</Kw> scores{'\n'}
-          <Kw>where</Kw> season_id = $1{'\n'}
-          <Kw>order by</Kw> score <Kw>desc</Kw>, id{'\n'}
-          <Kw>limit</Kw> 50;
-        </pre>
-      )}
+
+      <div className="kh-sql-row">
+        <div className="kh-sql-label">Query</div>
+        {tab === 'joins' && (
+          <pre className="kh-code">
+            <Kw>select</Kw> o.id, c.name, o.status, o.total{'\n'}
+            <Kw>from</Kw> orders o{'\n'}
+            <Kw>join</Kw> customers c <Kw>on</Kw> c.id = o.customer_id{'\n'}
+            <Kw>where</Kw> o.org_id = $1{'\n'}
+            <Kw>order by</Kw> o.created_at <Kw>desc</Kw>, o.id{'\n'}
+            <Kw>limit</Kw> 25;
+          </pre>
+        )}
+        {tab === 'aggregates' && (
+          <pre className="kh-code">
+            <Kw>select</Kw> status,{'\n'}
+            {'  '}<Fn>count</Fn>(*) <Kw>as</Kw> orders,{'\n'}
+            {'  '}<Fn>sum</Fn>(total) <Kw>as</Kw> revenue{'\n'}
+            <Kw>from</Kw> orders{'\n'}
+            <Kw>where</Kw> org_id = $1{'\n'}
+            <Kw>group by</Kw> status{'\n'}
+            <Kw>order by</Kw> status;
+          </pre>
+        )}
+        {tab === 'ctes' && (
+          <pre className="kh-code">
+            <Kw>with</Kw> open_tasks <Kw>as</Kw> ({'\n'}
+            {'  '}<Kw>select</Kw> user_id, <Fn>count</Fn>(*) <Kw>as</Kw> open{'\n'}
+            {'  '}<Kw>from</Kw> tasks <Kw>where not</Kw> done{'\n'}
+            {'  '}<Kw>group by</Kw> user_id{'\n'}
+            ){'\n'}
+            <Kw>select</Kw> u.id, u.name, <Fn>coalesce</Fn>(t.open, 0) <Kw>as</Kw> open{'\n'}
+            <Kw>from</Kw> users u{'\n'}
+            <Kw>left join</Kw> open_tasks t <Kw>on</Kw> t.user_id = u.id{'\n'}
+            <Kw>where</Kw> u.team_id = $1 <Kw>order by</Kw> u.id;
+          </pre>
+        )}
+        {tab === 'window' && (
+          <pre className="kh-code">
+            <Kw>select</Kw> id, player, score,{'\n'}
+            {'  '}<Fn>rank</Fn>() <Kw>over</Kw> (<Kw>order by</Kw> score <Kw>desc</Kw>) <Kw>as</Kw> place{'\n'}
+            <Kw>from</Kw> scores{'\n'}
+            <Kw>where</Kw> season_id = $1{'\n'}
+            <Kw>order by</Kw> score <Kw>desc</Kw>, id{'\n'}
+            <Kw>limit</Kw> 50;
+          </pre>
+        )}
+      </div>
+
+      <div className="kh-sql-tray">
+        <div className="kh-sql-row">
+          <div className="kh-sql-label">After commit</div>
+          {tab === 'joins' && (
+            <pre className="kh-code">
+              <Kw>update</Kw> customers <Kw>set</Kw> name = <Str>&apos;Acme Labs&apos;</Str> <Kw>where</Kw> id = 7;
+            </pre>
+          )}
+          {tab === 'aggregates' && (
+            <pre className="kh-code">
+              <Kw>insert into</Kw> orders (org_id, status, total) <Kw>values</Kw> ($1, <Str>&apos;paid&apos;</Str>, 250);
+            </pre>
+          )}
+          {tab === 'ctes' && (
+            <pre className="kh-code">
+              <Kw>update</Kw> tasks <Kw>set</Kw> done = <Kw>true</Kw> <Kw>where</Kw> id = 91;
+            </pre>
+          )}
+          {tab === 'window' && (
+            <pre className="kh-code">
+              <Kw>update</Kw> scores <Kw>set</Kw> score = 980 <Kw>where</Kw> player = <Str>&apos;ada&apos;</Str>;
+            </pre>
+          )}
+        </div>
+
+        <div className="kh-sql-row">
+          <div className="kh-sql-label">Emitted event</div>
+          {tab === 'joins' && (
+            <pre className="kh-code">
+              {'{'} kind: <Str>&quot;changed&quot;</Str>, oldIndex: <Ty>0</Ty>, newIndex: <Ty>0</Ty>,{'\n'}
+              {'  '}row: {'{'} id: <Ty>42</Ty>, name: <Str>&quot;Acme Labs&quot;</Str>, status: <Str>&quot;paid&quot;</Str>, total: <Ty>120</Ty> {'}'},{'\n'}
+              {'  '}previous: {'{'} id: <Ty>42</Ty>, name: <Str>&quot;Acme&quot;</Str>, status: <Str>&quot;paid&quot;</Str>, total: <Ty>120</Ty> {'}'} {'}'}
+            </pre>
+          )}
+          {tab === 'aggregates' && (
+            <pre className="kh-code">
+              {'{'} kind: <Str>&quot;changed&quot;</Str>, oldIndex: <Ty>1</Ty>, newIndex: <Ty>1</Ty>,{'\n'}
+              {'  '}row: {'{'} status: <Str>&quot;paid&quot;</Str>, orders: <Ty>19</Ty>, revenue: <Ty>4850</Ty> {'}'},{'\n'}
+              {'  '}previous: {'{'} status: <Str>&quot;paid&quot;</Str>, orders: <Ty>18</Ty>, revenue: <Ty>4600</Ty> {'}'} {'}'}
+            </pre>
+          )}
+          {tab === 'ctes' && (
+            <pre className="kh-code">
+              {'{'} kind: <Str>&quot;changed&quot;</Str>, oldIndex: <Ty>2</Ty>, newIndex: <Ty>2</Ty>,{'\n'}
+              {'  '}row: {'{'} id: <Ty>3</Ty>, name: <Str>&quot;Ada&quot;</Str>, open: <Ty>4</Ty> {'}'},{'\n'}
+              {'  '}previous: {'{'} id: <Ty>3</Ty>, name: <Str>&quot;Ada&quot;</Str>, open: <Ty>5</Ty> {'}'} {'}'}
+            </pre>
+          )}
+          {tab === 'window' && (
+            <pre className="kh-code">
+              {'{'} kind: <Str>&quot;changed&quot;</Str>, oldIndex: <Ty>2</Ty>, newIndex: <Ty>0</Ty>,{'\n'}
+              {'  '}row: {'{'} id: <Ty>12</Ty>, player: <Str>&quot;ada&quot;</Str>, score: <Ty>980</Ty>, place: <Ty>1</Ty> {'}'},{'\n'}
+              {'  '}previous: {'{'} id: <Ty>12</Ty>, player: <Str>&quot;ada&quot;</Str>, score: <Ty>840</Ty>, place: <Ty>3</Ty> {'}'} {'}'}
+            </pre>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -772,7 +842,7 @@ function RlsVisual() {
           {'  '}settings: {'{'} <Str>&quot;app.user&quot;</Str>: session.sub {'}'},{'\n'}
           {'}'});{'\n'}
           {'\n'}
-          <Kw>await using</Kw> live = <Kw>await</Kw> user.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
+          <Kw>await using</Kw> live = <Kw>await</Kw> user.<Fn>watch</Fn><Str>`</Str>{'\n'}
           <Str>  select id, title from todos order by id</Str>{'\n'}
           <Str>`</Str>;{'\n'}
           {'\n'}
@@ -783,53 +853,37 @@ function RlsVisual() {
   );
 }
 
-/* ── Beat 07: First-party TypeScript driver (postgres.js, Reylo, Replicas) ── */
+/* ── Beat 07: First-party TypeScript driver (Replicas, Reylo, postgres.js) ── */
 
 function DriverVisual() {
-  const [tab, setTab] = useState<'swap' | 'reylo' | 'replicas'>('swap');
+  const [tab, setTab] = useState<'replicas' | 'reylo' | 'postgres'>('replicas');
   return (
     <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
-        {tab === 'swap' ? 'db.ts' : tab === 'reylo' ? 'app.ts' : 'client.ts'}
+        {tab === 'replicas' ? 'client.ts' : tab === 'reylo' ? 'app.ts' : 'db.ts'}
       </div>
       <div className="ml-tabs" role="tablist" aria-label="Driver usage">
-        <button type="button" role="tab" aria-selected={tab === 'swap'} className={tab === 'swap' ? 'on' : undefined} onClick={() => setTab('swap')}>
-          postgres.js swap
+        <button type="button" role="tab" aria-selected={tab === 'replicas'} className={tab === 'replicas' ? 'on' : undefined} onClick={() => setTab('replicas')}>
+          Replicas &amp; standby
         </button>
         <button type="button" role="tab" aria-selected={tab === 'reylo'} className={tab === 'reylo' ? 'on' : undefined} onClick={() => setTab('reylo')}>
           Reylo .sql
         </button>
-        <button type="button" role="tab" aria-selected={tab === 'replicas'} className={tab === 'replicas' ? 'on' : undefined} onClick={() => setTab('replicas')}>
-          Replicas &amp; standby
+        <button type="button" role="tab" aria-selected={tab === 'postgres'} className={tab === 'postgres' ? 'on' : undefined} onClick={() => setTab('postgres')}>
+          postgres.js API
         </button>
       </div>
-      {tab === 'swap' && (
-        <pre className="ml-code kh-diff">
-          <span className="ml-l ml-del" data-g="-">
-            <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;postgres&quot;</Str>;
-          </span>
-          <span className="ml-l ml-add" data-g="+">
-            <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;
-          </span>
-          <span className="ml-l" data-g=" ">
-            {' '}
-          </span>
-          <span className="ml-l" data-g=" ">
-            <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);
-          </span>
-          <span className="ml-l" data-g=" ">
-            {' '}
-          </span>
-          <span className="ml-l ml-add" data-g="+">
-            <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>
-          </span>
-          <span className="ml-l ml-add" data-g="+">
-            <Str>  select * from todos where owner = </Str>${'{'}me{'}'}<Str> order by id</Str>
-          </span>
-          <span className="ml-l ml-add" data-g="+">
-            <Str>`</Str>;
-          </span>
+      {tab === 'replicas' && (
+        <pre className="kh-code kh-pad">
+          <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+          {'\n'}
+          <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.PRIMARY_URL!, {'{'}{'\n'}
+          {'  '}<Cm>{'// reads wait for primary LSN (WAIT FOR LSN on Postgres 19)'}</Cm>{'\n'}
+          {'  '}replicas: [process.env.REPLICA_1!, process.env.REPLICA_2!],{'\n'}
+          {'  '}<Cm>{'// offload live-query reruns to a PG 16+ physical standby'}</Cm>{'\n'}
+          {'  '}watchUrl: process.env.STANDBY_URL!,{'\n'}
+          {'}'});
         </pre>
       )}
       {tab === 'reylo' && (
@@ -845,14 +899,16 @@ function DriverVisual() {
           {'}'}
         </pre>
       )}
-      {tab === 'replicas' && (
+      {tab === 'postgres' && (
         <pre className="kh-code kh-pad">
-          <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.PRIMARY_URL!, {'{'}{'\n'}
-          {'  '}<Cm>{'// reads wait for primary LSN (WAIT FOR LSN on Postgres 19)'}</Cm>{'\n'}
-          {'  '}replicas: [process.env.REPLICA_1!, process.env.REPLICA_2!],{'\n'}
-          {'  '}<Cm>{'// offload live-query reruns to a PG 16+ physical standby'}</Cm>{'\n'}
-          {'  '}watchUrl: process.env.STANDBY_URL!,{'\n'}
-          {'}'});
+          <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+          <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
+          {'\n'}
+          <Cm>{'// ordinary postgres.js queries & transactions work as usual'}</Cm>{'\n'}
+          <Kw>const</Kw> rows = <Kw>await</Kw> sql<Str>`select * from todos where owner = </Str>${'{'}me{'}'}<Str>`</Str>;{'\n'}
+          {'\n'}
+          <Cm>{'// add sql.watch wherever a query should stay live'}</Cm>{'\n'}
+          <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`select * from todos where owner = </Str>${'{'}me{'}'}<Str>`</Str>;
         </pre>
       )}
     </div>
@@ -902,7 +958,6 @@ type Beat = {
   topControl?: ReactNode;
   heading: ReactNode;
   note?: ReactNode;
-  extraHead?: ReactNode;
   width?: 'code' | 'medium' | 'wide';
   visual: ReactNode;
 };
@@ -930,20 +985,19 @@ export function HomeLanding() {
           Draw on the left; <code>node tail-prod.ts</code> streams live commits from <code>events</code>.
         </>
       ),
-      extraHead: (
-        <div className="kh-beat-status-row">
-          <span className="kh-demo-status" data-state={demoStatus.state}>
-            <i className="kd-dot" aria-hidden="true" />
+      width: 'wide',
+      visual: (
+        <>
+          <HeroDemo onStatus={setDemoStatus} />
+          <p className="kh-demo-meta">
             {demoStatus.state === 'live'
               ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''} · GCE us-west2`.trim()
               : demoStatus.state === 'connecting'
                 ? 'Connecting to Postgres…'
                 : 'Demo backend offline'}
-          </span>
-        </div>
+          </p>
+        </>
       ),
-      width: 'wide',
-      visual: <HeroDemo onStatus={setDemoStatus} />,
     },
     {
       id: 'watch',
@@ -973,16 +1027,16 @@ export function HomeLanding() {
       ),
       heading:
         watchMode === 'sql'
-          ? 'Turn any Postgres SELECT into a typed live stream.'
-          : 'Watch typed Reylo .sql files with zero hand-written row types.',
+          ? 'Subscribe to a query and get a Firebase-style diff stream.'
+          : 'Subscribe to a typed Reylo .sql query and get a diff stream.',
       note:
         watchMode === 'sql' ? (
           <>
-            Pass a query to <code>sql.watch</code> and iterate typed <code>added</code>, <code>changed</code>, and <code>removed</code> events after every commit that changes its result.
+            Call <code>sql.watch</code> to stream <code>added</code>, <code>changed</code>, and <code>removed</code> events on every commit. One Postgres connection waits in <code>kyber.next()</code> for batches from the server worker — no sidecar, no custom protocol.
           </>
         ) : (
           <>
-            Pass an imported <a href="https://reylo.dev">Reylo</a> <code>.sql</code> query straight to <code>sql.watch</code>. Parameter types, row types, and primary keys carry through automatically.
+            Pass an imported <a href="https://reylo.dev">Reylo</a> <code>.sql</code> query to <code>sql.watch</code> for inferred parameter types, row types, and primary keys. Events stream over one Postgres connection waiting in <code>kyber.next()</code>.
           </>
         ),
       width: 'code',
@@ -990,17 +1044,21 @@ export function HomeLanding() {
     },
     {
       id: 'sql',
-      heading: 'Watch joins, aggregates, CTEs, and window functions.',
-      note: 'Write plain Postgres SQL — no custom query language, no single-table restrictions, and no client-side join layer.',
-      width: 'code',
+      heading: (
+        <>
+          Works with any <code>SELECT</code>.
+        </>
+      ),
+      note: 'Watch joins, aggregates, CTEs, and window functions in plain Postgres SQL — no custom query language, no single-table restrictions, and no client-side join layer.',
+      width: 'medium',
       visual: <SelectQueriesVisual />,
     },
     {
       id: 'invalidation',
-      heading: 'Unrelated writes never rerun your query.',
+      heading: 'No polling. No LISTEN/NOTIFY.',
       note: (
         <>
-          The <code>kyber</code> extension records every B-tree scan range a query reads and matches committed WAL tuples inside Postgres, probing only affected keys.
+          The <code>kyber</code> extension records every B-tree scan range a query reads and matches committed WAL tuples inside Postgres, rerunning only queries a commit can actually change.
         </>
       ),
       width: 'code',
@@ -1008,10 +1066,10 @@ export function HomeLanding() {
     },
     {
       id: 'rls',
-      heading: 'Postgres roles and row-level security run on every rerun.',
+      heading: 'Plays nice with row-level security.',
       note: (
         <>
-          Set a role and session parameters with <code>sql.as(...)</code>. Subscribers sharing an identity share one worker run.
+          Pass a Postgres role and session settings with <code>sql.as(...)</code>. Policies run inside Postgres on every rerun, and subscribers sharing an identity share one worker run.
         </>
       ),
       width: 'code',
@@ -1021,21 +1079,16 @@ export function HomeLanding() {
       id: 'driver',
       heading: (
         <>
-          Swap one import from <code>postgres.js</code> to add live queries.
+          Built on <code>postgres.js</code>, with read replicas and standby offload.
         </>
       ),
-      note: 'Keep your existing queries and transactions, route reads to LSN-synced replicas, or offload live reruns to a Postgres 16+ physical standby.',
+      note: 'Keep your existing queries and transactions, route reads to LSN-synced replicas, or offload live-query reruns to a Postgres 16+ physical standby.',
       width: 'code',
       visual: <DriverVisual />,
     },
     {
       id: 'compare',
       heading: 'See how Kyber compares across Postgres live-query approaches.',
-      note: (
-        <>
-          Read <a href="/docs#alternatives">Alternatives</a> for when another tool fits better.
-        </>
-      ),
       width: 'wide',
       visual: <CompareTable />,
     },
@@ -1060,7 +1113,6 @@ export function HomeLanding() {
               <div className="kh-beat-head">
                 <h2 className="kh-beat-h">{beat.heading}</h2>
                 {beat.note && <p className="kh-beat-note">{beat.note}</p>}
-                {beat.extraHead}
               </div>
               <div className="kh-visual">{beat.visual}</div>
             </section>

@@ -515,34 +515,6 @@
 .dark .tk-dim { color: hsl(0 0% 58%); }
 .dark .tk-ok { color: #56d364; }
 
-/* ── Live demo status indicator ── */
-.kh-demo-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4375rem;
-  font: 400 0.75rem/1rem var(--font-code);
-  color: var(--color-fd-muted-foreground);
-}
-
-.kh-demo-status[data-state='live'] .kd-dot {
-  background: #3fb950;
-}
-
-.kh-demo-status[data-state='connecting'] .kd-dot {
-  background: #eab308;
-}
-
-.kh-demo-status[data-state='offline'] .kd-dot {
-  background: var(--color-fd-error);
-}
-
-.kd-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--color-fd-muted-foreground);
-}
-
 /* ── Live shared canvas + monochrome terminal (V3 commit grouping + V5 hairline divider inside .ml-win card chrome) ── */
 .kd-band {
   border: 1px solid var(--color-fd-border);

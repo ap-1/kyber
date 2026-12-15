@@ -549,11 +549,83 @@
   text-wrap: balance;
 }
 
-.kh-beat-status-row {
-  margin-top: 0.875rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.kh-demo-meta {
+  margin: 0.875rem 0 0;
+  text-align: center;
+  font: 400 0.75rem/1.25rem var(--font-code);
+  color: var(--color-fd-muted-foreground);
+}
+
+/* ── Beat 04: Reylo-style unified SELECT + live diff event card ── */
+.kh-sql-card {
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.75rem;
+  background: var(--color-fd-secondary);
+  overflow: hidden;
+  text-align: left;
+  box-shadow: var(--ml-win-shadow);
+}
+
+.kh-sql-tabs {
+  padding: 0.5625rem 0.75rem 0.5rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.875rem;
+}
+
+.kh-sql-tabs button {
+  display: inline-block;
+  margin: 0 0.0625rem;
+  padding: 0.375rem 0.625rem;
+  border: 0;
+  border-radius: 0.4375rem;
+  background: transparent;
+  font: 500 0.8125rem/1 var(--font-text);
+  white-space: nowrap;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.kh-sql-tabs button:hover {
+  color: var(--color-fd-foreground);
+}
+
+.kh-sql-tabs button.on {
+  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
+  color: var(--color-fd-headings);
+}
+
+.kh-sql-tabs button:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+}
+
+.kh-sql-row {
+  position: relative;
+}
+
+.kh-sql-label {
+  padding: 0.75rem 1.25rem 0;
+  font: 500 0.6875rem/1.25rem var(--font-text);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kh-sql-card .kh-code {
+  padding: 0.375rem 1.25rem 0.875rem;
+}
+
+.kh-sql-tray {
+  border-top: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+}
+
+.kh-sql-tray .kh-sql-row:not(:last-child) .kh-code {
+  padding-bottom: 0.25rem;
 }
 
 .kh-bp-beat .kh-visual {
