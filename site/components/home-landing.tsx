@@ -422,38 +422,33 @@ function Hero() {
 /* ── Beat 06: Works with any language or Postgres driver ─────────────────── */
 
 function AnyDriverVisual() {
-  const [tab, setTab] = useState<'ts' | 'node' | 'python' | 'go' | 'rust' | 'sql'>('ts');
+  const [tab, setTab] = useState<'ts' | 'python' | 'go' | 'rust' | 'sql'>('ts');
   return (
     <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
         {tab === 'ts'
           ? 'live.ts'
-          : tab === 'node'
-            ? 'live.mjs'
-            : tab === 'python'
-              ? 'live.py'
-              : tab === 'go'
-                ? 'main.go'
-                : tab === 'rust'
-                  ? 'main.rs'
-                  : 'watch.sql'}
+          : tab === 'python'
+            ? 'live.py'
+            : tab === 'go'
+              ? 'main.go'
+              : tab === 'rust'
+                ? 'main.rs'
+                : 'watch.sql'}
       </div>
       <div className="ml-tabs" role="tablist" aria-label="Postgres client language">
         <button type="button" role="tab" aria-selected={tab === 'ts'} className={tab === 'ts' ? 'on' : undefined} onClick={() => setTab('ts')}>
-          TypeScript
-        </button>
-        <button type="button" role="tab" aria-selected={tab === 'node'} className={tab === 'node' ? 'on' : undefined} onClick={() => setTab('node')}>
-          Node.js
+          TypeScript (postgres.js)
         </button>
         <button type="button" role="tab" aria-selected={tab === 'python'} className={tab === 'python' ? 'on' : undefined} onClick={() => setTab('python')}>
-          Python
+          Python (psycopg)
         </button>
         <button type="button" role="tab" aria-selected={tab === 'go'} className={tab === 'go' ? 'on' : undefined} onClick={() => setTab('go')}>
-          Go
+          Go (pgx)
         </button>
         <button type="button" role="tab" aria-selected={tab === 'rust'} className={tab === 'rust' ? 'on' : undefined} onClick={() => setTab('rust')}>
-          Rust
+          Rust (tokio-postgres)
         </button>
         <button type="button" role="tab" aria-selected={tab === 'sql'} className={tab === 'sql' ? 'on' : undefined} onClick={() => setTab('sql')}>
           SQL
@@ -461,32 +456,16 @@ function AnyDriverVisual() {
       </div>
       {tab === 'ts' && (
         <pre className="kh-code kh-pad">
-          <Cm>{'// first-party TypeScript driver (built on postgres.js)'}</Cm>{'\n'}
-          <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+          <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;postgres&quot;</Str>;{'\n'}
           {'\n'}
           <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
-          <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>{'\n'}
-          <Str>  select id, title from todos where owner = </Str>${'{'}<Str>&quot;ada&quot;</Str>{'}'}<Str> order by id</Str>{'\n'}
+          <Kw>const</Kw> [{'{ epoch }'}] = <Kw>await</Kw> sql<Str>`</Str>{'\n'}
+          <Str>  select id, epoch from kyber.subscribe(</Str>{'\n'}
+          <Str>    42, &apos;select id, title from todos where owner = $1 order by id&apos;, array[&apos;ada&apos;]</Str>{'\n'}
+          <Str>  )</Str>{'\n'}
           <Str>`</Str>;{'\n'}
-          {'\n'}
-          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) {'{'}{'\n'}
-          {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
-          {'}'}
-        </pre>
-      )}
-      {tab === 'node' && (
-        <pre className="kh-code kh-pad">
-          <Kw>import</Kw> {'{ Client }'} <Kw>from</Kw> <Str>&quot;pg&quot;</Str>;{'\n'}
-          {'\n'}
-          <Kw>const</Kw> db = <Kw>new</Kw> <Ty>Client</Ty>({'{'}{' '}connectionString: process.env.DATABASE_URL {'}'});{'\n'}
-          <Kw>await</Kw> db.<Fn>connect</Fn>();{'\n'}
-          {'\n'}
-          <Kw>const</Kw> {'{ rows: [sub] }'} = <Kw>await</Kw> db.<Fn>query</Fn>({'\n'}
-          {'  '}<Str>&quot;select id, epoch from kyber.subscribe($1, $2, $3)&quot;</Str>,{'\n'}
-          {'  '}[42, <Str>&quot;select id, title from todos where owner = $1 order by id&quot;</Str>, [<Str>&quot;ada&quot;</Str>]],{'\n'}
-          );{'\n'}
           <Kw>for</Kw> (<Kw>let</Kw> after = 0; ;) {'{'}{'\n'}
-          {'  '}<Kw>const</Kw> {'{ rows }'} = <Kw>await</Kw> db.<Fn>query</Fn>(<Str>&quot;select seq, sub, body from kyber.next($1, $2, 10000, $3)&quot;</Str>, [42, after, sub.epoch]);{'\n'}
+          {'  '}<Kw>const</Kw> rows = <Kw>await</Kw> sql<Str>`select seq, sub, body from kyber.next(42, </Str>${'{'}after{'}'}<Str>, 10000, </Str>${'{'}epoch{'}'}<Str>)`</Str>;{'\n'}
           {'  '}<Kw>for</Kw> (<Kw>const</Kw> row <Kw>of</Kw> rows) {'{'} after = row.seq; console.<Fn>log</Fn>(row.body); {'}'}{'\n'}
           {'}'}
         </pre>
@@ -983,22 +962,22 @@ export function HomeLanding() {
       heading: 'Works with any language or driver.',
       note: (
         <>
-          Use the first-party <code>kybersql</code> TypeScript driver, or subscribe over plain SQL with <code>kyber.subscribe()</code> and <code>kyber.next()</code> from any Postgres client — no replication protocol, no sidecar. See all ten clients in <a href="/docs#driver-examples">Driver examples</a>.
+          Subscribe over plain SQL with <code>kyber.subscribe()</code> and <code>kyber.next()</code> from any Postgres client — no replication protocol, no sidecar. See all ten clients in <a href="/docs#driver-examples">Driver examples</a>.
         </>
       ),
-      width: 'code',
+      width: 'medium',
       visual: <AnyDriverVisual />,
     },
     {
       id: 'driver',
       heading: (
         <>
-          Built on <code>postgres.js</code>, with read replicas and standby offload.
+          Or use <code>kybersql</code>, the first-party TypeScript driver.
         </>
       ),
       note: (
         <>
-          The <code>kybersql</code> driver decodes Postgres types, manages local row state, routes reads to LSN-synced replicas, and offloads live reruns to a Postgres 16+ physical standby.
+          Built on <code>postgres.js</code> 4.1 — decodes Postgres types, manages local row state, routes reads to LSN-synced replicas, and offloads live reruns to a Postgres 16+ physical standby.
         </>
       ),
       width: 'code',
