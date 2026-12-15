@@ -233,9 +233,9 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
                 <dd>Postgres 14–19, C, MIT</dd>
               </div>
               <div>
-                <dt>Source</dt>
+                <dt>Markdown</dt>
                 <dd>
-                  <a href={loaderData.markdown}>Markdown</a>
+                  <a href={loaderData.markdown}>View source</a>
                 </dd>
               </div>
             </dl>
