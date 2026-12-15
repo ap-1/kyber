@@ -4,7 +4,10 @@ title: "Live queries"
 
 ## Live queries
 
-Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Iterate the handle with `for await` to receive typed row events in commit order, or read `live.data` for the current result.
+Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Read `live.data` for the current result, consume row events in commit order with the **async iterator** (`for await`), or attach event callbacks (`onAdded`, `onChanged`, `onRemoved`, `onValue`).
+
+<Tabs items={["Async iterator", "Callbacks"]}>
+<Tab value="Async iterator">
 
 ```ts twoslash
 // @hover: live, event
@@ -32,6 +35,31 @@ for await (const event of live) {
   }
 }
 ```
+
+</Tab>
+<Tab value="Callbacks">
+
+```ts twoslash
+// @hover: live, e
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+// ---cut---
+type Todo = { id: number; title: string; done: boolean };
+
+await using live = await sql<Todo[]>`
+  select id, title, done from todos where owner = ${owner} order by id
+`.watch({
+  key: (todo) => todo.id,
+  onAdded: (e) => console.log("+", e.newIndex, e.row),
+  onChanged: (e) => console.log("~", e.previous, "→", e.row),
+  onRemoved: (e) => console.log("-", e.oldIndex, e.row),
+  onValue: (rows) => console.log("rows:", rows.length),
+});
+```
+
+</Tab>
+</Tabs>
 
 You can also pass a plain SQL string with `$1` parameters (`sql.watch<Todo[]>("select id, title from todos where owner = $1 order by id", [owner])`), a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`), or chain `.watch(options)` onto a lazy `sql\`...\`` query.
 

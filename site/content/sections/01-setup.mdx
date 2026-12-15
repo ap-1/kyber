@@ -131,7 +131,7 @@ Your running script prints the event as soon as the transaction commits:
 
 </div>
 
-### Startup errors
+<Details summary="Startup errors and slot waits">
 
 A live query that cannot start rejects with a `LiveError` naming the cause.
 
@@ -145,6 +145,8 @@ The first live query in a database waits for any open transactions to finish bef
 ```text
 (node:316) KyberWarning: A live query has waited 5 s for its worker's slot, which waits for the transactions running now to end: session 133 (kybersql), its transaction open 5 s.
 ```
+
+</Details>
 
 ### Skill
 

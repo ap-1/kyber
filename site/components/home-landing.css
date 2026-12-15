@@ -182,14 +182,18 @@
   pointer-events: none;
   user-select: none;
   color: var(--color-fd-primary);
-  filter: drop-shadow(0 1px 6px rgb(124 58 237 / 0.22));
+  filter:
+    drop-shadow(0 0 4px color-mix(in oklab, var(--dk-accent) 38%, transparent))
+    drop-shadow(0 0 12px color-mix(in oklab, var(--dk-accent) 22%, transparent));
 }
 
 .dark .kh-star-note {
-  color: #d2a6ff;
+  color: color-mix(in oklab, var(--dk-accent) 35%, white);
   filter:
-    drop-shadow(0 0 8px rgb(153 51 255 / 0.68))
-    drop-shadow(0 0 20px rgb(153 51 255 / 0.34));
+    drop-shadow(0 0 3px var(--dk-accent))
+    drop-shadow(0 0 10px var(--dk-accent))
+    drop-shadow(0 0 22px var(--dk-accent))
+    drop-shadow(0 0 44px color-mix(in oklab, var(--dk-accent) 70%, transparent));
 }
 
 @media (min-width: 1380px) {

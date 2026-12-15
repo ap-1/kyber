@@ -97,16 +97,20 @@
   display: inline;
 }
 
-/* ── Subtle purple plasma glow on "Leave a star!" & active TOC indicator ────── */
+/* ── Neon-tube purple glow on "Leave a star!" (matches homepage beat numbers) ─ */
 .dk-star {
-  filter: drop-shadow(0 1px 6px rgb(124 58 237 / 0.22));
+  filter:
+    drop-shadow(0 0 4px color-mix(in oklab, var(--dk-accent) 38%, transparent))
+    drop-shadow(0 0 12px color-mix(in oklab, var(--dk-accent) 22%, transparent));
 }
 
 .dark .dk-star {
-  color: #d2a6ff;
+  color: color-mix(in oklab, var(--dk-accent) 35%, white);
   filter:
-    drop-shadow(0 0 8px rgb(153 51 255 / 0.68))
-    drop-shadow(0 0 20px rgb(153 51 255 / 0.34));
+    drop-shadow(0 0 3px var(--dk-accent))
+    drop-shadow(0 0 10px var(--dk-accent))
+    drop-shadow(0 0 22px var(--dk-accent))
+    drop-shadow(0 0 44px color-mix(in oklab, var(--dk-accent) 70%, transparent));
 }
 
 /* ── Refined, restrained typography scale on /docs ─────────────────────────── */
@@ -144,6 +148,17 @@ html #nd-page .prose > h3 {
 
 html #nd-page .prose pre {
   font-size: 0.8125rem;
+}
+
+/* ── Unified docs accent: link underlines and TOC indicator share one purple ── */
+html #nd-page .prose a:not(.not-prose a) {
+  text-decoration-color: color-mix(in oklab, var(--color-fd-primary) 55%, transparent);
+  text-decoration-thickness: 1.5px;
+  transition: color 140ms, text-decoration-color 140ms;
+}
+
+html #nd-page .prose a:not(.not-prose a):hover {
+  text-decoration-color: var(--color-fd-primary);
 }
 
 /* ── Inline code stays intact in prose & TOC; table cells wrap cleanly ────────── */
