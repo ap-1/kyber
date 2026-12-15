@@ -263,6 +263,13 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
    * the commit in one and not in another: a cheap one waits for a slower one, up to 50 ms.
    */
   together?: boolean;
+  /**
+   * Delivers at most once a tick of this many milliseconds, with every commit since the last
+   * delivery: one batch of the net change, naming each of their transactions. A commit after a quiet
+   * tick is delivered at once. Live queries with one throttle tick together, and `sync()` waits for
+   * the next tick. 0, the default, delivers every commit; at most 60000.
+   */
+  throttle?: number;
 }
 
 /**
@@ -318,6 +325,10 @@ const retriable = (e: unknown): boolean => {
 const WARN_EVERY_MS = 60_000;
 /** How many whole results in a row may disagree with their digests before a live query ends. */
 const WHOLE_MISMATCHES = 3;
+/** The longest throttle, the extension's KYBER_THROTTLE_MAX_MS. */
+const THROTTLE_MAX_MS = 60_000;
+/** Whether the server's worker throttles (kyber.throttle): a library that defines the setting once kyber.version() has loaded it. */
+const THROTTLES = "with v as materialized (select kyber.version()) select pg_catalog.current_setting('kyber.throttle', true) is not null from v";
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -980,11 +991,20 @@ class Subscription<T> {
   /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
   canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
 
-  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean) {
+  /** Its `throttle`, in milliseconds: 0 for none. */
+  readonly throttle: number;
+  /** The tick of its last delivery, where this client throttles it (the server's worker does not). */
+  tick: number | undefined;
+  /** What arrived since then, held for the next tick: the latest result, every transaction it covers, and whether one was a resync. */
+  held: { run: Run; txids: string[]; resynced: boolean; timer: NodeJS.Timeout } | undefined;
+
+  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean, throttle: number) {
     this.id = id;
     this.statement = statement;
     this.role = as?.role;
-    this.settings = apart ? { ...as?.settings, "kyber.deliver_together": "off" } : as?.settings;
+    this.throttle = throttle;
+    const own = { ...(apart ? { "kyber.deliver_together": "off" } : {}), ...(throttle > 0 && !faults.unthrottled ? { "kyber.throttle": String(throttle) } : {}) };
+    this.settings = Object.keys(own).length ? { ...as?.settings, ...own } : as?.settings;
     this.key = key;
   }
 
@@ -1190,6 +1210,7 @@ export class LiveManager {
     // A separate watch route can lag the writer. Only on the same server may next take its own target.
     const target = this.#elsewhere ? await this.#persist(sub, () => this.#position(), deadline, timeout) : undefined;
     await this.#persist(sub, (cause) => this.#reach(sub, target, deadline, timeout, cause), deadline, timeout);
+    this.#flush(sub);
   }
 
   /**
@@ -1259,6 +1280,13 @@ export class LiveManager {
    * answers in time, asks the server in one trip (`awaitCommit`).
    */
   async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
+    // One this client's throttle holds is shown once it is handed out.
+    if (sub.held?.txids.includes(txid)) return this.#flush(sub);
+    await this.#awaitTxId(sub, txid, timeout);
+    this.#flush(sub);
+  }
+
+  async #awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
     const shown = () => !sub.resync && (sub.named.has(txid) || this.#server?.standing(sub, txid) === "shown");
     const server = this.#server;
@@ -1345,10 +1373,12 @@ export class LiveManager {
     let source = this.#sources.get(statement.source);
     if (source === undefined) this.#sources.set(statement.source, (source = this.#nextSource++));
     const as = options.as;
-    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null, options.together === false]);
+    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null, options.together === false, options.throttle ?? 0]);
   }
 
   open<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>, handle: LiveHandle<T>): Subscription<T> {
+    const throttle = options.throttle ?? 0;
+    if (!Number.isInteger(throttle) || throttle < 0 || throttle > THROTTLE_MAX_MS) throw new TypeError(`A live query's throttle is a whole number of milliseconds from 0 to ${THROTTLE_MAX_MS}, not ${String(options.throttle)}`);
     const key = this.#keyOf(statement, options as LiveQueryOptions<unknown> & Subscribed<unknown>);
     const shared = key === undefined ? undefined : (this.#shared.get(key) as Subscription<T> | undefined);
     if (shared) {
@@ -1359,7 +1389,7 @@ export class LiveManager {
       }
       return shared;
     }
-    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false);
+    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false, throttle);
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
@@ -1406,6 +1436,8 @@ export class LiveManager {
       }
       until = undefined;
       if (sub.closed) break;
+      // A joining handle starts from the result the others were handed.
+      this.#flush(sub);
       for (const h of round) if (sub.joining.delete(h)) this.#begin(sub, h, sub.runs - 1);
       void this.#release(sub);
     }
@@ -1504,8 +1536,25 @@ export class LiveManager {
     return this.#starting;
   }
 
-  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast = false): void {
+  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast = false, flushed = false): void {
     if (sub.closed) return;
+    // A server whose worker does not throttle: this client holds what comes within a tick that delivered already, for the next. The first result is never held.
+    if (sub.throttle > 0 && sub.started && !flushed && this.#server?.throttles === false) {
+      const tick = Math.floor(Date.now() / sub.throttle);
+      if (sub.held || sub.tick === tick) {
+        if (sub.held) {
+          sub.held.run = run;
+          sub.held.txids.push(...txids);
+          sub.held.resynced ||= resynced;
+        } else {
+          const timer = setTimeout(() => this.#flush(sub), (tick + 1) * sub.throttle - Date.now());
+          timer.unref();
+          sub.held = { run, txids: [...txids], resynced, timer };
+        }
+        return;
+      }
+      sub.tick = tick;
+    }
     try {
       if (fast) this.#deliverFast(sub, run, txids, resynced, read);
       else this.#deliver(sub, run, txids, resynced, read);
@@ -1520,6 +1569,20 @@ export class LiveManager {
     if (!sub.closed) sub.status = "live";
   }
 
+  /**
+   * Delivers what a client-side throttle held, as one delivery: the latest result, diffed against the last delivered (the
+   * worker's edits each followed a result this client did not hand out), with every transaction since.
+   */
+  #flush(sub: Subscription<any>): void {
+    const held = sub.held;
+    if (!held) return;
+    clearTimeout(held.timer);
+    sub.held = undefined;
+    if (sub.closed) return;
+    sub.tick = Math.floor(Date.now() / sub.throttle);
+    this.#receive(sub, held.run, held.txids, held.resynced, undefined, false, true);
+  }
+
   /** Ends a handle: its subscription goes on while another handle has it. */
   async close(sub: Subscription<any>, handle: LiveHandle<any>): Promise<void> {
     sub.detach(handle);
@@ -1531,6 +1594,8 @@ export class LiveManager {
     if (sub.closed || !sub.empty) return;
     sub.closed = true;
     sub.status = "closed";
+    clearTimeout(sub.held?.timer);
+    sub.held = undefined;
     this.#subs.delete(sub.id);
     this.#unshare(sub);
     if (!this.#server) {
@@ -1570,6 +1635,8 @@ export class LiveManager {
     sub.status = "error";
     sub.error = e;
     sub.closed = true;
+    clearTimeout(sub.held?.timer);
+    sub.held = undefined;
     this.#wake();
     this.#subs.delete(sub.id);
     this.#unshare(sub);
@@ -2095,6 +2162,8 @@ interface Held {
  * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
  */
 export const faults: {
+  /** A server whose worker does not throttle, as one before kyber.throttle: no live query sends the setting, and this client throttles them. */
+  unthrottled?: boolean | undefined;
   /** After a wait admits a retry, before it starts the next attempt. */
   retry?: ((cause: unknown, timeout?: number) => void) | undefined;
   status?: ((txid: string) => void) | undefined;
@@ -2272,6 +2341,8 @@ class Server {
   #conn: PgClient | undefined;
   readonly #reported: Record<string, string>;
   #checked = false;
+  /** Whether its worker throttles live queries (kyber.throttle): undefined until a throttled one asks. Where it does not, this client throttles them. */
+  throttles: boolean | undefined;
   #first = true;
   readonly #routed: boolean;
   #stopped = false;
@@ -2849,6 +2920,14 @@ class Server {
       void this.#nudgePrimary();
       this.#byId.set(id, sub);
       this.#ids.set(sub, id);
+      if (faults.unthrottled) this.throttles = false;
+      else if (sub.throttle > 0 && this.throttles === undefined) {
+        this.throttles = true;
+        void execute(this.#link.sql, THROTTLES, [], true).then(
+          (r) => (this.throttles = r.rows[0]?.[0] === "t"),
+          () => (this.throttles = undefined),
+        );
+      }
       // Closed while it was being made: nothing else would end it.
       if (sub.closed) return this.unsubscribe(sub);
       this.#listening ??= this.#listen(read, stream ? sub : undefined);
@@ -2873,6 +2952,8 @@ class Server {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
+    // Another worker may be another version's: the next throttled live query made asks again.
+    this.throttles = undefined;
     this.#told = 0;
     this.#heard = false;
     this.#after = "0";

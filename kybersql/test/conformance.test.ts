@@ -26,6 +26,22 @@ test("every connection's options give the settings a live query runs under", () 
   }
 });
 
+test("a throttled subscription's one body for several commits is their net change, and names each", () => {
+  const { bodies, xids, final } = vectors("throttle.json") as { bodies: string[]; xids: string[]; final: Text[] };
+  const [whole, ...edits] = bodies.map((b) => JSON.parse(b) as { rows: Text[]; edits: [string, number, unknown?][]; txids: string[]; digest: string });
+  const rows = whole!.rows;
+  for (const body of edits) {
+    for (const [op, i, x] of body.edits) {
+      if (op === "r") rows.splice(i, 1);
+      else if (op === "a") rows.splice(i, 0, x as Text);
+      else rows.splice(x as number, 0, ...rows.splice(i, 1));
+    }
+    assert.equal(Digest.of(rows).of(rows), body.digest);
+  }
+  assert.deepEqual(rows, final);
+  assert.deepEqual(edits.at(-1)!.txids, xids);
+});
+
 test("the recorded channel, read as docs/protocol.md says, ends at each subscription's fresh result", () => {
   const session = vectors("session.json") as {
     subscriptions: { name: string; id: string }[];

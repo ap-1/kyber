@@ -1270,6 +1270,48 @@ names_setting(Datum array, bool isnull, const char *name)
 	return false;
 }
 
+/* The value a subscription's settings give a setting, the last where several do; NULL where none does. */
+static char *
+setting_named(Datum array, bool isnull, const char *name)
+{
+	Datum	   *elems;
+	bool	   *nulls;
+	int			n = 0;
+	int			i;
+	char	   *value = NULL;
+
+	if (isnull)
+		return NULL;
+	deconstruct_array(DatumGetArrayTypeP(array), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+	for (i = 0; i + 1 < n; i += 2)
+	{
+		char	   *v;
+
+		if (nulls[i] || nulls[i + 1])
+			continue;
+		v = TextDatumGetCString(elems[i]);
+		if (pg_strcasecmp(v, name) == 0)
+			value = TextDatumGetCString(elems[i + 1]);
+		pfree(v);
+	}
+	return value;
+}
+
+/* A throttle as kyber.throttle reads it, in milliseconds: refused here, where the subscriber hears why, rather than as the query's first run fails. */
+static int
+parse_throttle(const char *value)
+{
+	int			ms;
+	const char *hint = NULL;
+
+	if (!parse_int(value, &ms, GUC_UNIT_MS, &hint) || ms < 0 || ms > KYBER_THROTTLE_MAX_MS)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid value for kyber.throttle: \"%s\"", value),
+				 errhint("A live query's throttle is a time from 0 to %d ms, as 100 or '100ms'.", KYBER_THROTTLE_MAX_MS)));
+	return ms;
+}
+
 /* Keeps a request for the end of this transaction. */
 static void
 request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, const char *query, Datum params, bool noparams, Datum settings, bool nosettings, XLogRecPtr after)
@@ -1293,6 +1335,27 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 		appendBinaryStringInfo(&data, query, strlen(query) + 1);
 	nparams = append_items(&data, params, noparams);
 	nsettings = append_items(&data, settings, nosettings);
+	/*
+	 * The session's kyber.throttle, where its settings do not name it, as kyber.deliver_together below: in milliseconds, so that one throttle is one key however it came. One its settings name is checked here.
+	 */
+	if (query)
+	{
+		char	   *named = setting_named(settings, nosettings, "kyber.throttle");
+
+		if (named != NULL)
+			(void) parse_throttle(named);
+		else if (kyber_throttle > 0)
+		{
+			char		ms[16];
+
+			snprintf(ms, sizeof(ms), "%d", kyber_throttle);
+			appendStringInfoChar(&data, 'v');
+			appendBinaryStringInfo(&data, "kyber.throttle", sizeof("kyber.throttle"));
+			appendStringInfoChar(&data, 'v');
+			appendBinaryStringInfo(&data, ms, strlen(ms) + 1);
+			nsettings += 2;
+		}
+	}
 	/* The session's kyber.deliver_together, where its settings do not name it: one setting, keyed as they are, whichever way it came. */
 	if (query && !kyber_deliver_together && !names_setting(settings, nosettings, "kyber.deliver_together"))
 	{
@@ -2445,6 +2508,9 @@ typedef struct LiveQuery
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	bool		wide;			/* its next run alone may be planned in parallel: its last read every table whole, or ran in parallel losing no keys (run_attempt) */
 	TimestampTz not_before;		/* dirty, it does not run again until then */
+	int			throttle_ms;	/* kyber.throttle in its settings: one turn a tick of this many milliseconds at most; 0 for none */
+	TimestampTz throttle_due;	/* the next tick after its last turn's, before which it takes no turn (query_due) */
+	bool		throttle_fresh; /* a subscription waits for its first result, which no throttle holds */
 	double		share_charged_ms;	/* for the wait in force, the smaller of what its share charged its last two runs or probe turns, or, held back, the query's it waits with; -1 for a lock's wait */
 	double		last_charged_ms;	/* what its share charged its last run or probe turn */
 	char		share_wait;		/* which count that wait went into: 'r' run_wait_ms, 'p' probe_wait_ms, 0 neither */
@@ -4994,9 +5060,11 @@ statement_key(StringInfo key, LiveQuery *q, bool any_identity)
 
 	appendStringInfo(key, "%u;", q->role);
 	key_part(key, q->query);
-	appendStringInfo(key, "%d;", q->nsettings);
 	for (i = 0; i + 1 < q->nsettings; i += 2)
 	{
+		/* A throttle says when a query runs, never how: queries of every throttle share a plan, and its families. */
+		if (q->settings[i] && pg_strcasecmp(q->settings[i], "kyber.throttle") == 0)
+			continue;
 		key_part(key, q->settings[i]);
 		if (any_identity && q->settings[i] && q->settings[i + 1] && (GetConfigOptionFlags(q->settings[i], true) & GUC_CUSTOM_PLACEHOLDER))
 		{
@@ -7111,6 +7179,19 @@ find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_s
 		/* A value that is no boolean fails the query's first run, as it fails to apply. */
 		if (settings[i] && settings[i + 1] && pg_strcasecmp(settings[i], "kyber.deliver_together") == 0 && parse_bool(settings[i + 1], &on))
 			q->apart = !on;
+		/* Checked as it was asked for (parse_throttle). A throttled query stands apart: its clients' other queries would otherwise wait out its ticks with it. */
+		if (settings[i] && settings[i + 1] && pg_strcasecmp(settings[i], "kyber.throttle") == 0)
+		{
+			int			ms;
+
+			if (parse_int(settings[i + 1], &ms, GUC_UNIT_MS, NULL) && ms > 0 && ms <= KYBER_THROTTLE_MAX_MS)
+			{
+				q->throttle_ms = ms;
+				q->apart = true;
+			}
+			else
+				q->throttle_ms = 0;
+		}
 	}
 	((QueryEntry *) hash_search(queries, &q->id, HASH_ENTER, NULL))->query = q;
 	old = MemoryContextSwitchTo(worker_cxt);
@@ -7397,6 +7478,7 @@ read_requests(void)
 			MemoryContextSwitchTo(cxt);
 			if (q->coarse)
 				coarse_changed = true;
+			q->throttle_fresh = q->throttle_ms > 0;
 			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
 			budget_charge(q);
@@ -12033,14 +12115,42 @@ wait_latch(long ms, TimestampTz due)
 		disable_timeout(due_timeout, false);
 }
 
+/*
+ * When a dirty query may take its turn: once its share or a lock lets it (not_before), and once its throttle's next tick has come. A subscription waiting for its first result is never held by a throttle.
+ */
+static TimestampTz
+query_due(LiveQuery *q)
+{
+	if (q->throttle_ms > 0 && !q->throttle_fresh && q->throttle_due > q->not_before)
+		return q->throttle_due;
+	return q->not_before;
+}
+
+/*
+ * A throttled query took its turn: the next waits for the next tick. Ticks are multiples of the throttle on the server's clock, the same for every query with that throttle, so that those a commit reached come due together and take one batch, and one family probe where they share a plan. A commit after a quiet tick is delivered at once; under constant commits a query takes one turn a tick.
+ */
+static void
+throttle_turn(LiveQuery *q)
+{
+	TimestampTz tick;
+
+	q->throttle_fresh = false;
+	if (q->throttle_ms <= 0)
+		return;
+	tick = (TimestampTz) q->throttle_ms * 1000;
+	q->throttle_due = (GetCurrentTimestamp() / tick + 1) * tick;
+}
+
 /* Whether a dirty query's time has not come. */
 static bool
 rerun_deferred(LiveQuery *q, TimestampTz now)
 {
-	if (q->not_before <= now)
+	TimestampTz due = query_due(q);
+
+	if (due <= now)
 		return false;
-	if (next_due == 0 || q->not_before < next_due)
-		next_due = q->not_before;
+	if (next_due == 0 || due < next_due)
+		next_due = due;
 	return true;
 }
 
@@ -12061,6 +12171,7 @@ charge_rerun(LiveQuery *q, double elapsed_ms, double charged_ms)
 	int			share = query_share(q);
 	TimestampTz wait;
 
+	throttle_turn(q);
 	q->last_charged_ms = charged;
 	q->prev_ms = q->last_ms;
 	q->last_ms = elapsed_ms;
@@ -12097,6 +12208,7 @@ charge_probe(LiveQuery *q, double elapsed_ms, double charged_ms)
 	TimestampTz now;
 	TimestampTz until;
 
+	throttle_turn(q);
 	q->last_charged_ms = charged;
 	q->last_probe_ms = elapsed_ms;
 	probe_ms += elapsed_ms;
@@ -12476,6 +12588,9 @@ warn_if_delayed(LiveQuery *q, TimestampTz now)
 	char	   *why;
 
 	if (kyber_rerun_delay_warn_after <= 0 || q->held || q->dirty_since == 0 || !TimestampDifferenceExceeds(q->dirty_since, now, kyber_rerun_delay_warn_after))
+		return;
+	/* Its subscriber asked for the wait its throttle makes. */
+	if (q->not_before <= now)
 		return;
 	/* Each pass meets it while it waits: its subscriptions are looked at once a second, not at every pass. */
 	if (q->delay_checked != 0 && !TimestampDifferenceExceeds(q->delay_checked, now, 1000))
@@ -17822,7 +17937,7 @@ run_batch(void)
 
 		if (q->dead || q->held)
 			continue;
-		if (check_turn(q) ? !check_can_yield(q) : q->not_before <= now)
+		if (check_turn(q) ? !check_can_yield(q) : query_due(q) <= now)
 		{
 			others_wait = true;
 			break;
@@ -18153,8 +18268,8 @@ again:
 		/* It ran in its family's turn. */
 		if (q->last_batch == batch_number || q->dead)
 			continue;
-		/* Held back with a query put off (hold_back). */
-		if (q->not_before > now && !check_turn(q))
+		/* Held back with a query put off (hold_back), or waiting for its throttle's tick. */
+		if (query_due(q) > now && !check_turn(q))
 			continue;
 		if (closing && !joins_turn(q, snap, now))
 			continue;
@@ -18948,7 +19063,7 @@ sync_answered(void)
 			if (owes_no_one(q))
 				continue;
 			/* Put off, it holds back only its own subscriptions, which wait for it as for a commit it has not shown (query_upto). */
-			if (q->not_before > put_off_after)
+			if (query_due(q) > put_off_after)
 			{
 				q->owes_sweep = true;
 				owing_sweep = true;
@@ -19011,8 +19126,8 @@ publish_progress(XLogRecPtr decoded)
 		 */
 		upto = query_upto(q);
 		processed = Min(processed, upto);
-		/* Put off for a while, by its share or a lock: it holds back its own channels, not every channel's. */
-		if (q->not_before > put_off_after)
+		/* Put off for a while, by its share, a lock or its throttle: it holds back its own channels, not every channel's. */
+		if (query_due(q) > put_off_after)
 		{
 			int			nmembers = list_length(q->members);
 

@@ -55,6 +55,8 @@ int			kyber_rerun_delay_warn_after = 5000;
 /* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
 int			kyber_rerun_max_share = 10;
 bool		kyber_deliver_together = true;
+/* The shortest time between two deliveries of one live query, in milliseconds; 0 for none. */
+int			kyber_throttle = 0;
 /* Read by clients alone: the library answers a read sent ahead either way. */
 static bool kyber_read_ahead = true;
 
@@ -178,6 +180,10 @@ _PG_init(void)
 							 "Whether a live query subscribed under it waits for the other live queries one commit reached on its client, so that the client sees the commit in all of them at once.",
 							 "Read as kyber.subscribe runs, from its session or from its settings. Off, the query delivers each commit as soon as its result is ready, and no other query waits for it.",
 							 &kyber_deliver_together, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.throttle",
+							"How often, at most, a live query subscribed under it delivers: once a tick of this many milliseconds, with every commit since; 0 for every commit.",
+							"Read as kyber.subscribe runs, from its session or from its settings. Every live query with one throttle ticks together, so the worker reruns them in one pass; a commit that finds its query's tick unused is delivered at once, and the next waits for the next tick. A first result is never held. A throttled query also neither waits for nor holds back the others on its client, as with kyber.deliver_together off.",
+							&kyber_throttle, 0, 0, KYBER_THROTTLE_MAX_MS, PGC_USERSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.read_ahead",
 							 "Whether a client may send reads of its live queries' results ahead of the last read's reply, on one connection, so that one always waits while results come faster than a round trip.",
 							 "Read by the client, from its session: kybersql reads ahead only where this is on. This library answers a read sent ahead either way.",

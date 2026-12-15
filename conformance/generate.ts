@@ -2,7 +2,7 @@
 //
 //   KYBER_TEST_PG=<url> node conformance/generate.ts
 //
-// digest.json and session.json come from a real worker, in a database this script makes and drops on
+// digest.json, throttle.json and session.json come from a real worker, in a database this script makes and drops on
 // that server (kyber_conformance). diff.json and settings.json come from kybersql's own functions,
 // which define those parts of a client. Run it again whenever a body's shape or the digest changes.
 import assert from "node:assert/strict";
@@ -97,6 +97,29 @@ try {
     digests.push({ case: name, rows, digest: body.digest as string });
   }
   write("digest.json", digests);
+
+  // throttle.json: a throttled subscription's whole result, then the one body that answers three commits made within a tick.
+  await sql.unsafe("create table cells (id int primary key, value int)");
+  await sql.unsafe("insert into cells values (1, 0), (2, 0), (3, 0)");
+  {
+    const query = "select id, value from cells order by id";
+    const throttled = [...settings, "kyber.throttle", "2000"];
+    const [sub] = await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe(50, $1, null, $2::text[])", [query, throttled]);
+    const own = (read: Row[]) => read.filter(([, id]) => id === sub!.id);
+    const [whole] = own(await drain(50, "0", sub!.epoch));
+    assert.ok(whole, "the throttled subscription has its first result");
+    // Ticks are multiples of the throttle on the server's clock: written as one begins, the first commit spends it and the next three wait for the one after.
+    await sql.unsafe("select pg_sleep(2 - mod(extract(epoch from clock_timestamp())::numeric, 2) + 0.05)");
+    await sql.unsafe("update cells set value = 1 where id = 3");
+    const [first] = own(await drain(50, whole[0], sub!.epoch));
+    const xids: string[] = [];
+    for (const w of ["update cells set value = 5 where id = 1", "update cells set value = 6 where id = 1", "delete from cells where id = 2"])
+      xids.push((await sql.unsafe<{ x: string }[]>(`${w} returning pg_current_xact_id()::text as x`))[0]!.x);
+    const held = own(await drain(50, first![0], sub!.epoch));
+    assert.equal(held.length, 1, "one body answers the three commits");
+    assert.deepEqual((JSON.parse(held[0]![2]) as { txids: string[] }).txids, xids);
+    write("throttle.json", { query, settings: throttled, bodies: [whole, first!, held[0]!].map(([, , body]) => body), xids, final: [["1", "6"], ["3", "1"]] });
+  }
 
   // session.json: one channel's every read through a run of commits, and each subscription's result at the end.
   await sql.unsafe("create table todos (id int primary key, owner text, title text, rank int)");

@@ -99,6 +99,15 @@ Pass `settings` as a flat key/value array (`array['TimeZone', 'UTC', 'DateStyle'
 
 Add `'kyber.deliver_together', 'off'` to deliver a query's results immediately rather than grouped with sibling queries on the same channel ([design](design.md#delivery)).
 
+Add `'kyber.throttle', '100'` to deliver at most once per 100 ms tick, up to 60000 ([design](design.md#throttled-queries)). Each body carries the net edits since the last one, and `txids` lists every transaction it covers. A value outside that range fails `kyber.subscribe` with SQLSTATE `22023`.
+
+Older workers ignore the setting and deliver every commit. To tell them apart, load the library, then look for the setting (`false` means the client must throttle for itself):
+
+```sql
+with v as materialized (select kyber.version())
+select current_setting('kyber.throttle', true) is not null from v;
+```
+
 Pass `as_role` (or `NULL` for the calling role) to run under another role the caller may `SET ROLE` to, preserving exact identifier case:
 
 ```sql

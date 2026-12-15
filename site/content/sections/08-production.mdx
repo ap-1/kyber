@@ -4,7 +4,7 @@ title: "Production"
 
 ## Production
 
-Kyber runs inside your Postgres server. Only a superuser can change `kyber.*` settings, via `ALTER SYSTEM` plus `SELECT pg_reload_conf()` (run `LOAD 'kyber'` first on Postgres 14 to 16 if not preloaded):
+Kyber runs inside your Postgres server. Only a superuser can change these settings, via `ALTER SYSTEM` plus `SELECT pg_reload_conf()` (run `LOAD 'kyber'` first on Postgres 14 to 16 if not preloaded):
 
 | Setting | Default | Purpose |
 | --- | --- | --- |

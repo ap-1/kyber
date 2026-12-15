@@ -506,6 +506,24 @@ const accounts = await sql`
 `.watch();
 ```
 
+#### Throttled queries
+
+To cap how often one live query delivers, pass `throttle` in milliseconds:
+
+```ts
+const cells = await sql`select id, value from cells where board = ${board} order by id`.watch({ throttle: 100 });
+```
+
+The driver sends this as `kyber.throttle` in the subscription's settings, and the worker holds the query back:
+
+- **Ticks:** time is divided into ticks of the throttle's length, on the server's clock. A query takes one turn per tick. The first commit in an unused tick runs at once, and later ones wait for the next tick, when the worker's timer wakes it even if no commit does.
+- **Coalescing:** a turn covers every commit since the last. Its edits are the net change, `txids` names each transaction, and a key changed many times is probed once. A query on the delta path that collects more changes than its cap runs whole instead.
+- **Sharing:** subscriptions with different throttles are separate queries on one kept plan. Queries with the same throttle come due together, so one family probe can answer them.
+- **Waiting:** `sync()` and `awaitTxId()` wait for the query's next tick. A throttled query is left out of coordinated delivery, as with `together: false`. Throttles up to 50 ms can delay `sync()` on other live queries by as much; longer ones hold back only their own subscriptions, up to 512 of them, and past that the others on their channel.
+- **Exceptions:** a first result is never held, and the run that makes one for a new subscriber can deliver to the others early. A repair found by a check is delivered when it is found.
+
+Against a worker without `kyber.throttle`, the driver holds deliveries to the same ticks itself. That limits events, but saves no work on the server.
+
 ### Pipelined read-ahead
 
 Over a network, reading one reply at a time caps delivery at one publication per round trip. The driver instead pipelines reads ahead on the same connection ([protocol](protocol.md#reading-ahead)), keeping one read in flight per publication arriving per round trip (averaged over the last four round trips) plus one, up to 16; below one publication per round trip (as on localhost), it reads one at a time.

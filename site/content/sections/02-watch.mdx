@@ -91,6 +91,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>(
     onError(err) {}, // called if the query fails after resolving
     onWaiting(wait) {}, // called while waiting for the worker slot
     share: true, // default: share one subscription across identical watches on this client
+    throttle: 100, // deliver at most once every 100 ms (default 0: every commit)
   },
 );
 
@@ -118,6 +119,24 @@ A live query reconnects across dropped connections and terminates on SQL or perm
 
 </Details>
 
+### Throttled updates
+
+To limit how often a busy query updates the UI, pass `throttle` in milliseconds:
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const board = 1;
+// ---cut---
+await using cells = await sql.watch<{ id: number; value: number }[]>(
+  "select id, value from cells where board = $1 order by id",
+  [board],
+  { throttle: 100 },
+);
+```
+
+Commits that arrive between updates are combined into one batch of net changes. Calls to `sync()` and `awaitTxId()` wait for the next update.
+
 ### Read-your-writes
 
 After committing a write, wait for a live query to catch up to that transaction or to the current WAL position.
@@ -141,4 +160,4 @@ Both resolve even when the transaction did not change the query's result or touc
 
 ### Shared subscriptions
 
-Identical `watch` calls on the same client (same SQL text, parameters, `sql.as()` identity, and decoder) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.
+Identical `watch` calls on the same client (same SQL text, parameters, `sql.as()` identity, decoder, and `throttle`) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.

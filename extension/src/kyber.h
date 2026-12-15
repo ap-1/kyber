@@ -80,6 +80,9 @@ extern char *kyber_core_mode;
 extern char *kyber_subscribe_after;
 extern bool kyber_qual_capture;
 extern bool kyber_deliver_together;
+extern int	kyber_throttle;
+/* The longest kyber.throttle: a subscription held this long holds its clients' sync() this long too. */
+#define KYBER_THROTTLE_MAX_MS 60000
 extern bool kyber_core_hooks_available(void);
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */

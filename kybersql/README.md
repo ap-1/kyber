@@ -277,7 +277,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>`
 await using live2 = await sql.watch<{ id: number; title: string }[]>(
   "select id, title from todos where owner = $1 order by id",
   ["ada"],
-  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, onAdded/onChanged/onRemoved/onValue/onError
+  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, throttle, onAdded/onChanged/onRemoved/onValue/onError
 );
 await using live3 = await sql.watch(listTodos, { owner: "ada" }, { // a Standard Query; resolves once its first result is in
   onAdded(e) {},                                                   // { row, newIndex, key, txids }
@@ -318,6 +318,14 @@ How `data` and coordinated delivery work:
 ```ts
 await using unread = await sql`select count(*)::int as n from messages where to_id = ${me} and not read`.watch({ together: false });
 ```
+
+To deliver at most once every 100 ms, however many commits arrive, pass `throttle`:
+
+```ts
+await using cells = await sql`select id, value from cells where board = ${board} order by id`.watch({ throttle: 100 });
+```
+
+Each batch is the net change since the last, and `sync()` waits for the next one ([design.md](../docs/design.md#throttled-queries)).
 
 #### Lifecycle, status, and errors
 

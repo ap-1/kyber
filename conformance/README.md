@@ -6,6 +6,7 @@ Test vectors that every client of [the protocol](../docs/protocol.md) must match
 | --- | --- | --- |
 | `digest.json` | Result rows and their expected digest | The worker |
 | `session.json` | Every `kyber.next` row on one channel across a run of commits, plus each subscription's final result | The worker |
+| `throttle.json` | One subscription under `kyber.throttle`: its whole result, the one body that covers several commits, their transactions, and the result after them | The worker |
 | `diff.json` | Before/after lists (keys + content) and expected Firestore-style row events | `kybersql/src/diff.ts` |
 | `settings.json` | Connection startup `options` and the settings forwarded to live queries | `kybersql/src/options.ts` |
 
