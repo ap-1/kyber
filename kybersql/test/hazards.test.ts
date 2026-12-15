@@ -9,7 +9,7 @@ import { dropWithWorker, faultsTest, liveSkip, onRing, restartWorker, sameAsRun,
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { reruns: number; deltas: number; probes: number };
+type Server = { reruns: number; deltas: number; probes: number; delta_breaks: number; delta_checks: number; delta_revalidations: number; delta_rests: number };
 type As = { role: string; settings: Record<string, string> };
 
 describe("the delta path's hazards", { skip }, () => {
