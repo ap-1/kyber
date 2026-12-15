@@ -33,6 +33,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 | [Supabase Realtime](https://supabase.com/docs/guides/realtime/postgres-changes) | Row changes on one table | Column filters | Supabase | Yes | Row-level security, checked per subscriber per change |
 | [Neon Realtime](https://neon.com/docs/realtime/overview) | Query results | Read-only, deterministic SQL | Neon | Yes | Your backend seals each query |
 | [Electric](https://electric.ax/docs/guides/shapes) | Rows of a shape | One table with a `WHERE` clause | A service beside any Postgres with logical replication | Yes | [A proxy you run](https://electric.ax/docs/guides/auth) |
+| [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) | Rows of one table that match a filter | Column filters | A library in your Node server, on any Postgres with logical replication | Yours | Yours |
 | [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Query results, in a client-side store | ZQL | A service with a replica, beside Postgres | Yes | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
@@ -59,6 +60,10 @@ On Neon, in public beta since October 2026, [Neon Realtime](https://neon.com/doc
 ### Electric
 
 [Electric](https://electric.ax/docs/guides/shapes) is a service that reads Postgres's logical replication and syncs shapes to clients: the rows of one table that match a `WHERE` clause, which can use subqueries on related tables. Joins and aggregates run in the client, often with TanStack DB. It works with any Postgres that allows logical replication, managed hosts included.
+
+### Drizzle Pulse
+
+[Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) is a library from the Drizzle team that runs inside your Node server. It reads Postgres's logical replication and checks each changed row against filters on one Drizzle table's columns. Each query's rows stay in memory and update after every commit, or arrive as insert, update and delete events. Carrying them to browsers is up to your server. It needs no extension, so it works with any Postgres that allows logical replication. Drizzle announced it with Drizzle ORM 1.0.0-rc.6, in November 2026.
 
 ### Zero
 
