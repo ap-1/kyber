@@ -207,6 +207,7 @@ interface Frame {
 }
 
 const RECONNECT_MS = 1500;
+const HIDDEN_GRACE_MS = 30_000;
 /**
  * A page sends what it has about once a frame, on a WebSocket, so its positions reach the server as steadily as they
  * were sampled. Without one, it posts them, a request at a time, at most this often.
@@ -505,7 +506,7 @@ export class SharedCanvas {
   #events?: EventSource;
   #lastId = 0;
   #batchSeq = 0;
-  #closed = false;
+  #session?: AbortController;
   #retry = 0;
   #cleanup: Array<() => void> = [];
 
@@ -568,36 +569,81 @@ export class SharedCanvas {
       () => cancelAnimationFrame(this.#peerFrame),
     );
 
+    // A visible window can be watching without focus. Keep both connections through short tab switches.
+    let pause = 0;
+    const visibility = () => {
+      clearTimeout(pause);
+      if (document.hidden) {
+        this.#end();
+        if (this.#session) {
+          pause = window.setTimeout(() => {
+            this.#disconnect();
+            this.#changed();
+          }, HIDDEN_GRACE_MS);
+        }
+      } else if (!this.#session) {
+        this.#resume();
+      }
+    };
+    document.addEventListener('visibilitychange', visibility);
+    this.#cleanup.push(() => {
+      document.removeEventListener('visibilitychange', visibility);
+      clearTimeout(pause);
+    });
+    visibility();
+  }
+
+  #resume() {
+    this.#session = new AbortController();
     void this.#connect();
     this.#openSocket();
   }
 
+  #disconnect() {
+    this.#session?.abort();
+    this.#session = undefined;
+    clearTimeout(this.#retry);
+    clearTimeout(this.#socketRetry);
+    this.#socket?.close();
+    this.#socket = undefined;
+    this.#events?.close();
+    this.#events = undefined;
+    this.#peers.clear();
+    this.#announced = false;
+    this.loaded = false;
+    this.status = { state: 'connecting' };
+  }
+
   /** The WebSocket this page sends on, opened again a while after it closes; posts carry what it can't meanwhile. */
   #openSocket() {
-    if (this.#closed) return;
+    if (!this.#session) return;
     const url = new URL(`${this.#opts.api}/events`, location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = (this.#socket = new WebSocket(url));
     socket.onopen = () => void this.#flush();
     socket.onclose = () => {
-      if (this.#socket === socket) this.#socket = undefined;
+      if (this.#socket !== socket) return;
+      this.#socket = undefined;
       this.#socketRetry = window.setTimeout(() => this.#openSocket(), RECONNECT_MS);
     };
   }
 
   /** Fetches the last 60 s, paints it, then streams every commit after the last event it held. */
   async #connect() {
+    const signal = this.#session?.signal;
+    if (!signal) return;
     try {
-      const res = await fetch(`${this.#opts.api}/replay`);
+      const res = await fetch(`${this.#opts.api}/replay`, { signal });
       if (!res.ok) throw new Error(String(res.status));
       const doc = (await res.json()) as { now: number; lastId: number; events: Row[] };
-      if (this.#closed) return;
+      if (signal.aborted) return;
       const offset = Date.now() - doc.now;
       this.#scene = new Scene();
       for (const r of doc.events) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset);
       this.#lastId = doc.lastId;
     } catch {
-      return this.#reconnect();
+      if (!signal.aborted) this.#reconnect();
+      return;
     }
     this.#paint();
     this.loaded = true;
@@ -606,13 +652,17 @@ export class SharedCanvas {
   }
 
   #stream() {
-    if (this.#closed) return;
+    if (!this.#session) return;
     const es = new EventSource(`${this.#opts.api}/stream?since=${this.#lastId}`);
     this.#events = es;
-    es.onmessage = (msg) => this.#receive(msg.data);
+    es.onmessage = (msg) => {
+      if (this.#events === es) this.#receive(msg.data);
+    };
     // The server's own buffer catches a stream up from the last event this page saw, so it reopens from there.
     es.onerror = () => {
+      if (this.#events !== es) return;
       es.close();
+      this.#events = undefined;
       this.status = { state: 'offline' };
       this.#changed();
       this.#reconnect();
@@ -620,7 +670,7 @@ export class SharedCanvas {
   }
 
   #reconnect() {
-    if (this.#closed) return;
+    if (!this.#session) return;
     clearTimeout(this.#retry);
     this.#retry = window.setTimeout(() => (this.loaded ? this.#stream() : void this.#connect()), RECONNECT_MS);
   }
@@ -735,13 +785,9 @@ export class SharedCanvas {
   }
 
   destroy() {
-    this.#closed = true;
-    clearTimeout(this.#retry);
+    this.#disconnect();
     clearTimeout(this.#out.timer);
     clearTimeout(this.#pen.cursorTimer);
-    clearTimeout(this.#socketRetry);
-    this.#socket?.close();
-    this.#events?.close();
     for (const fn of this.#cleanup) fn();
   }
 

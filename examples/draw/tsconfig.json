@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "server.ts", "tail-prod.ts", "clear.ts", "vite.config.ts"]
+  "include": ["src", "server.ts", "tail-prod.ts", "clear.ts", "vite.config.ts", "*.test.ts"]
 }

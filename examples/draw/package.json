@@ -8,6 +8,7 @@
     "server": "node --env-file-if-exists=.env.local server.ts",
     "clear": "node --env-file-if-exists=.env.local clear.ts",
     "build": "vite build && vite build --ssr server.ts --outDir dist-server",
+    "test": "node --test visibility.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

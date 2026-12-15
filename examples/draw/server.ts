@@ -147,7 +147,7 @@ const sql = postgres(DATABASE_URL, { max: 8, onnotice: () => {} });
 const streams = new Map<http.ServerResponse, string>();
 /** The last 60 s of events, oldest first, for a page that connects now. */
 const recent: EventRow[] = [];
-let replay = { text: '', gz: Buffer.alloc(0), at: 0, dirty: true };
+let replay = { text: '', gz: Buffer.alloc(0), at: 0 };
 let statusDue = false;
 /** When each visitor sent the batch a transaction wrote, for their round trip. */
 const sentAt = new Map<string, Map<string, number>>();
@@ -372,7 +372,6 @@ async function flush() {
 function remember(row: EventRow) {
   if (row.type === 'canvas_cleared') recent.length = 0;
   recent.push(row);
-  replay.dirty = true;
   const old = Date.now() - LIFETIME_MS;
   let drop = 0;
   while (drop < recent.length && (recent[drop]!.at < old || recent.length - drop > MAX_REPLAY)) drop++;
@@ -393,11 +392,12 @@ function since(id: number): EventRow[] {
 
 /** The last 60 s as one JSON document, built at most every REPLAY_EVERY_MS however many pages open at once. */
 function replayDocument() {
-  if (replay.dirty && Date.now() - replay.at >= REPLAY_EVERY_MS) {
+  // Pages date the strokes relative to this snapshot's clock, which ages even when nobody draws.
+  if (Date.now() - replay.at >= REPLAY_EVERY_MS) {
     const old = Date.now() - LIFETIME_MS;
     const events = recent.filter((r) => r.at >= old);
     const text = JSON.stringify({ now: Date.now(), lastId: recent.at(-1)?.id ?? 0, events });
-    replay = { text, gz: gzipSync(text), at: Date.now(), dirty: false };
+    replay = { text, gz: gzipSync(text), at: Date.now() };
   }
   return replay;
 }
