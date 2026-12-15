@@ -12,7 +12,7 @@ Pick an existing tool over Kyber when your constraints fit one of the cases belo
 | A few seconds of staleness is acceptable | Polling or refetching after writes |
 | Offline reads, optimistic UI, or local-first browser store | A sync engine such as Zero or Electric |
 | Reactivity built into the platform, not tied to Postgres | Convex |
-| Large aggregates over joins under heavy write volume | An incremental view engine such as Materialize or `pg_ivm` (Kyber keeps one table's aggregates by group, and reruns an aggregate over a join whole) |
+| Continuous analytics with simultaneous multi-table writes, outer-join aggregates, or shared intermediate views | A dedicated streaming IVM engine such as Materialize or Feldera (Kyber maintains per-group aggregate states on one table and across 2–5 inner-joined tables when one joined input changes per worker turn with warm state and complete before/after images; otherwise it probes affected groups or reruns whole) |
 | Zero third-party C code allowed on the primary | Run Kyber on a [PG 16+ physical standby](#live-queries-on-a-standby), or use an external service |
 
 Here is how Kyber compares with polling, built-in notifications, managed realtime features, and sync engines:
