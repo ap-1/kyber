@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { faultsTest, probationBuilt, Reader, sleep } from "./helpers.ts";
@@ -45,13 +45,16 @@ const server = async (sql: Postgres): Promise<State> => {
     }
   }
 };
-/** Clients of the standby, ended with the suite: one a failed test left open keeps the process alive. */
+/** Clients a test opens, ended after it: one a failed test left open keeps its live queries, and with them the standby's worker, which a later test waits to see end. */
 const clients: Postgres[] = [];
 const client = (url: string, options: ConstructorParameters<typeof Postgres>[1]) => {
   const c = new Postgres(url, options);
   clients.push(c);
   return c;
 };
+afterEach(async () => {
+  for (const c of clients.splice(0)) await c.end().catch(() => {});
+});
 const until = async (what: string, ok: () => boolean | Promise<boolean>, ms = 30_000) => {
   const deadline = Date.now() + ms;
   while (!(await ok())) {
@@ -71,6 +74,18 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   let primary: Postgres;
   let standby: Postgres;
   let replayed: () => Promise<void>;
+  /**
+   * For a test that turns hot_standby_feedback off and holds the worker to going on: without the feedback, a catalog row
+   * the primary removes while the standby's slot still needs it invalidates that slot and restarts the worker, whose counts
+   * start again from none, as an earlier test's catalog changes did on CI. The catalogs are vacuumed now, and a logical slot
+   * on the primary holds back their cleanup alone until the test ends: the vacuum of a watched table still removes its rows.
+   */
+  const holdCatalogs = async (t: { after: (fn: () => Promise<unknown>) => void }) => {
+    await primary.query("vacuum pg_class, pg_attribute, pg_type, pg_depend, pg_statistic, pg_index, pg_constraint, pg_attrdef");
+    await primary.query("select pg_create_logical_replication_slot('kyber_test_catalogs', 'pgoutput')");
+    t.after(() => primary.query("select pg_drop_replication_slot('kyber_test_catalogs')"));
+    await replayed();
+  };
 
   before(async () => {
     initdb(primaryDir);
@@ -365,10 +380,11 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   });
 
   // A standby runs a query in parallel as a primary does, and a recovery conflict reaches the parallel workers as it reaches the worker: each is cancelled, and the leader hears it as an error in its own transaction, which a standby's run has no subtransaction under.
-  test("a run in parallel on a standby, and a recovery conflict that cancels it and its workers: the worker goes on, and the result is the primary's", { timeout: 180_000 }, async () => {
+  test("a run in parallel on a standby, and a recovery conflict that cancels it and its workers: the worker goes on, and the result is the primary's", { timeout: 180_000 }, async (t) => {
     const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
     // No delta path, which folds each write into the aggregates and runs nothing.
     configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", "set kyber.delta_path = off", "set parallel_setup_cost = 0", "set parallel_tuple_cost = 0", "set min_parallel_table_scan_size = 0", "set parallel_leader_participation = off");
+    await holdCatalogs(t);
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     // Slow enough a run that a conflict meets it: each row's value is worked for.
     const text = "select count(*)::int as n, sum(length(repeat(md5(id::text), 60)))::int8 as l from parallel_big";
@@ -741,8 +757,9 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("a recovery conflict cancels a rerun, which runs again: no error, no restart, the right result", { timeout: 120_000 }, async () => {
+  test("a recovery conflict cancels a rerun, which runs again: no error, no restart, the right result", { timeout: 120_000 }, async (t) => {
     run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set kyber.rerun_timeout = 0", "-c", "alter system set hot_standby_feedback = off", "-c", "alter system set kyber.rerun_max_share = 100", "-c", "select pg_reload_conf()");
+    await holdCatalogs(t);
     await sleep(300);
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     await sql.query("create table slow (id int primary key, v int not null)");
@@ -756,7 +773,9 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await sql.query("update slow set v = v + 1");
       await sql.query("vacuum slow");
       await sleep(100);
-      conflicts = (await server(standby)).conflicts;
+      const now = await server(standby);
+      assert.equal(now.epoch, before.epoch, "the worker went on, its counts with it");
+      conflicts = now.conflicts;
     }
     assert.ok(conflicts > before.conflicts, "a rerun was cancelled");
     await live.sync({ timeout: 60_000 });
@@ -773,11 +792,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
       // An aggregate takes the delta path, which would leave the family nothing to run.
       configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", ...(path === "family" ? ["set kyber.delta_aggregates = off"] : []));
-      // Without hot_standby_feedback, a catalog row the primary removes while the standby's slot still needs it invalidates that slot and restarts the worker, which this test does not ask about. So the catalogs are vacuumed before its live queries start, and a logical slot on the primary holds their cleanup back, and only theirs, until it ends: the vacuum of a watched table still removes that table's rows.
-      await primary.query("vacuum pg_class, pg_attribute, pg_type, pg_depend, pg_statistic, pg_index, pg_constraint, pg_attrdef");
-      await primary.query("select pg_create_logical_replication_slot('kyber_test_catalogs', 'pgoutput')");
-      t.after(() => primary.query("select pg_drop_replication_slot('kyber_test_catalogs')"));
-      await replayed();
+      await holdCatalogs(t);
       const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
       const table = "interrupt_" + path;
       await sql.query(`create table ${table} (id int primary key, owner int, v int)`);
