@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/reylosql/kyber"><img src="https://img.shields.io/github/stars/reylosql/kyber?style=social" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
   <a href="docs/quickstart.md">Quickstart</a> &nbsp;·&nbsp;
   <a href="https://kybersql.com/docs">Docs</a> &nbsp;·&nbsp;
   <a href="https://kybersql.com/whitepaper">Whitepaper</a> &nbsp;·&nbsp;
@@ -271,5 +275,9 @@ Kyber is in preview for self-hosted Postgres 14–19. Anything commits cannot tr
   - [TypeScript driver](kybersql/README.md)
   - [Postgres extension](extension/README.md)
   - [Query tracking and delivery](docs/design.md)
+
+---
+
+Support Kyber by [starring the repository](https://github.com/reylosql/kyber).
 
 [MIT License](LICENSE)
