@@ -21,11 +21,15 @@ test("an await no delivery answers costs one trip cold and none once proofs come
     await live.awaitTxId(first!.x);
     assert.ok(asked.length <= 1, `the first await asked ${asked.length} times`);
     asked.length = 0;
-    // Woken: commits that reach no query are answered by the worker's proofs, with no request of their own.
+    // Woken: commits that reach no query are answered by the worker's proofs, with no request of their own. An await asks
+    // once no proof has come for 20 ms, which a runner that stalls meets in a correct run: waiting longer here, one that
+    // asks is one no proof answered.
+    faults.proofWaitMs = 5_000;
     for (let i = 2; i <= 21; i++) {
       const [row] = await db.query<{ x: string }>(write, [i]);
       await live.awaitTxId(row!.x);
     }
+    faults.proofWaitMs = undefined;
     assert.deepEqual(asked, []);
     // A rollback is no commit: its await is refused, where a proof that took finished for committed would resolve it.
     let aborted = "";
@@ -40,6 +44,7 @@ test("an await no delivery answers costs one trip cold and none once proofs come
     await live.close();
   } finally {
     faults.status = undefined;
+    faults.proofWaitMs = undefined;
     await db.end();
   }
 });

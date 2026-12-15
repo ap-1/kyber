@@ -1058,11 +1058,12 @@ export class LiveManager {
     try {
       // The listener's read in flight returns for a proof: wait for one, while they keep coming.
       if (server?.woken) {
+        const wait = faults.proofWaitMs ?? PROOF_WAIT_MS;
         let since = Date.now();
         let serial = server.serial;
         let skipped = 0;
-        while (this.#server === server && server.woken && Date.now() - since < PROOF_WAIT_MS && deadline - Date.now() > 2) {
-          await this.#progress(Math.max(1, Math.min(PROOF_WAIT_MS - (Date.now() - since), deadline - Date.now() - 2)));
+        while (this.#server === server && server.woken && Date.now() - since < wait && deadline - Date.now() > 2) {
+          await this.#progress(Math.max(1, Math.min(wait - (Date.now() - since), deadline - Date.now() - 2)));
           if (shown()) return;
           const standing = server.standing(sub, txid);
           if (standing === "behind") break;
@@ -1710,6 +1711,8 @@ export const faults: {
   listen?: (() => Promise<void>) | undefined;
   /** In place of READER_MAX_BYTES. */
   readerMaxBytes?: number | undefined;
+  /** In place of PROOF_WAIT_MS. */
+  proofWaitMs?: number | undefined;
   /** Called with the channel of each subscription this client makes. */
   channel?: ((channel: string) => void) | undefined;
 } = {};

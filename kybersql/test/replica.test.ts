@@ -234,7 +234,11 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       // The first await asks the primary, and nudges the standby's listener to be woken for proofs.
       await live.awaitTxId(await write(1, "warm"), { timeout: 20_000 });
       asked.length = 0;
+      // An await asks once no proof has come for 20 ms, which a runner that stalls between a commit and its proof meets in a
+      // correct run. Waiting longer here, an await that asks is one no proof of the standby's answered.
+      faults.proofWaitMs = 5_000;
       for (let i = 0; i < 10; i++) await live.awaitTxId(await write(1, `unrelated ${i}`), { timeout: 20_000 });
+      faults.proofWaitMs = undefined;
       assert.deepEqual(asked, [], "commits that reach no query of the standby's are answered by its proofs");
       // With replay paused, the standby has not shown the commit, and nothing may say it has.
       await standby.query("select pg_wal_replay_pause()");
@@ -250,6 +254,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       assert.equal(live.data.find((r) => r.id === 7)?.title, "paused");
     } finally {
       faults.status = undefined;
+      faults.proofWaitMs = undefined;
       // Open, it would keep the standby's worker for the next test's wait for it to end.
       await live.close();
     }
