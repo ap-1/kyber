@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
+import { loadavg } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import postgres from "../../src/index.ts";
 import { feed } from "./postgres.mjs";
@@ -15,10 +16,10 @@ const rename = operation === "rename";
 const broadcast = ["refetch", "push", "patch"].includes(mode);
 const url = process.env.KYBER_BENCH_PG;
 const documentStore = mode === "convex" || mode === "firestore";
-if ((!documentStore && (!url || (!broadcast && !["kyber", "neon"].includes(mode)))) ||
+if ((!documentStore && (!url || (!broadcast && !["kyber", "neon", "changes"].includes(mode)))) ||
     !["rename", "demote"].includes(operation) || (mode === "patch" && rename) ||
     !Number.isInteger(size) || size < 1 || size > 1000 || !Number.isSafeInteger(writes) || writes < 1 || writes > 3000) {
-  throw new Error("Configure the test backend and run leaderboard.mjs kyber|neon|refetch|push|patch|convex|firestore [size:1-1000] [writes:1-3000] [demote|rename]. Patch only handles demotions.");
+  throw new Error("Configure the test backend and run leaderboard.mjs kyber|neon|changes|refetch|push|patch|convex|firestore [size:1-1000] [writes:1-3000] [demote|rename]. Patch only handles demotions.");
 }
 if (mode === "neon" && (!process.env.NEON_REALTIME_SECRET || !process.env.NEON_REALTIME_URL)) {
   throw new Error("Missing NEON_REALTIME_SECRET or NEON_REALTIME_URL");
@@ -41,6 +42,11 @@ async function seed() {
     await tx.unsafe(`insert into public.${table} select i, 'player-' || i, 5001 - i from generate_series(1,5000) i`);
     await tx.unsafe(`create index on public.${table}(points desc, id)`);
     await tx.unsafe(`analyze public.${table}`);
+    if (mode === "changes") {
+      await tx.unsafe(`alter table public.${table} disable row level security`);
+      await tx.unsafe(`grant select on public.${table} to anon`);
+      await tx.unsafe(`alter publication supabase_realtime add table public.${table}`);
+    }
     if (broadcast) {
       // The specialized patch assumes every write knocks the leader out.
       const payload = {
@@ -80,6 +86,18 @@ async function listen(emit, fail) {
     };
     sub.onChange(observe);
     observe(sub.getSnapshot());
+  } else if (mode === "changes") {
+    let closed = false;
+    service = await feed("changes", table, table, () => {
+      if (!closed) reader.unsafe(query, [], { prepare: true }).then((rows) => { if (!closed) emit([...rows]); }, fail);
+    }, fail);
+    const origClose = service.close;
+    service.close = () => {
+      closed = true;
+      return origClose();
+    };
+    await service.ready;
+    emit([...await reader.unsafe(query, [], { prepare: true })]);
   } else {
     let ranking;
     const update = (payload) => {
@@ -172,7 +190,7 @@ async function run() {
   assert.ok(received > 0);
   return {
     mode, size, writes, initialMs, repeats, received, bytesPerChange: received / writes,
-    operation, sockets: reads,
+    operation, sockets: reads, node: process.version, measuredAt: new Date().toISOString(), hostLoad: loadavg(),
     emulator: mode === "firestore" && !!process.env.FIRESTORE_EMULATOR_HOST,
     neonEvents: mode === "neon" ? neonEvents : undefined,
     fromSend: percentiles(samples.map((s) => s.fromSend)),
@@ -197,4 +215,4 @@ try {
     await writer?.end();
   }
 }
-console.log(JSON.stringify(result));
+process.stdout.write(JSON.stringify(result) + "\n", () => process.exit(0));

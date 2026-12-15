@@ -15,7 +15,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (!groups.has(key)) groups.set(key, {
       mode, kind, rate, offered: 0, writes: 0, duration: 0, seconds: 0, frames: 0,
       skippedBackpressure: 0, skippedLate: 0, hasSkipBreakdown: false,
-      send: [], write: [], reply: [], runs: [],
+      send: [], write: [], reply: [], gaps: [], runs: [],
     });
     const g = groups.get(key);
     assert.ok(samples.length && samples.length <= offered && samples.at(-1).seen !== null);
@@ -28,6 +28,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     g.send.push(...seen.map((s) => s.seen - s.sent));
     g.write.push(...samples.map((s) => s.ack - s.sent));
     g.reply.push(...seen.map((s) => s.seen - s.ack));
+    if (kind === "paced" && seen.length > 1) {
+      for (let i = 1; i < seen.length; i++) g.gaps.push(seen[i].seen - seen[i - 1].seen);
+    }
     if (typeof skippedBackpressure === "number" || typeof skippedLate === "number") {
       g.hasSkipBreakdown = true;
       g.skippedBackpressure += skippedBackpressure ?? 0;
@@ -62,6 +65,8 @@ if (paced.length) {
     "results/s": (g.send.length * 1000 / g.duration).toFixed(1),
     "60 Hz intervals with a new result/s": (g.frames / g.seconds).toFixed(1), "each run": g.runs.join(", "),
     "median from send (ms)": ms(g.send, "p50"),
+    "reply to result (ms)": ms(g.reply, "p50"),
+    "median gap (ms)": g.gaps.length ? ms(g.gaps, "p50") : "—",
     ...(g.hasSkipBreakdown ? { "skipped (bp/late)": `${g.skippedBackpressure}/${g.skippedLate}` } : {}),
   })));
 }

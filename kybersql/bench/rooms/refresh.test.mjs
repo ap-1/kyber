@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createConcurrentVerifier, expectedBoard, initialScores, verifyBoard, writeForVersion } from "./race.mjs";
 import { freshFrames, measureTicks, summarize } from "./refresh.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 test("mixed promotion and demotion leaderboard maintains exact top 10 over 2,000 writes", () => {
   const scores = new Map(initialScores().map((r) => [r.id, r.score]));
@@ -131,5 +136,76 @@ test("concurrent verifier accepts reordered in-flight writes and rejects corrupt
   // Finally v=27 demotes 509 and all writes ack.
   const w27 = writeForVersion(27);
   scores.set(w27.id, w27.score);
-  assert.deepEqual(verifier.verify(top10(), 27, 27), { v: 27, settled: 27 });
+  assert.deepEqual(verifier.verify(top10(), 27, 27, true), { v: 27, settled: 27 });
+
+  // Mid-burst (draining=false): even if ackedPrefix catches up to sent on a
+  // phase-0 multiple of 3, never settle mid-burst so a lagging reader snapshot
+  // with an earlier promote (e.g. v=28) and the next write (v=31) stays valid.
+  const w28 = writeForVersion(28);
+  const w29 = writeForVersion(29);
+  const w30 = writeForVersion(30);
+  const w31 = writeForVersion(31);
+  scores.set(w29.id, w29.score); // looks like expectedBoard(30) before w28/w30
+  assert.deepEqual(verifier.verify(top10(), 30, 30, false), { v: 29, settled: null });
+  scores.set(w28.id, w28.score);
+  scores.set(w31.id, w31.score);
+  assert.deepEqual(verifier.verify(top10(), 31, 30, false), { v: 31, settled: null });
+  scores.set(w30.id, w30.score);
+  assert.deepEqual(verifier.verify(top10(), 31, 31, true), { v: 30, settled: 31 });
+});
+
+test("speed-summary.mjs and wire-summary.mjs run offline with zero dependencies", () => {
+  const speedFixture = JSON.stringify({
+    mode: "kyber",
+    trials: [
+      {
+        kind: "isolated",
+        offered: 2,
+        duration: 50,
+        samples: [
+          { v: 1, sent: 0, ack: 1, seen: 2 },
+          { v: 2, sent: 20, ack: 21, seen: 22 },
+        ],
+      },
+      {
+        kind: "paced",
+        rate: 60,
+        offered: 60,
+        duration: 1000,
+        start: 100,
+        skippedBackpressure: 0,
+        skippedLate: 0,
+        samples: [
+          { v: 3, sent: 100, due: 100, ack: 101, seen: 102 },
+          { v: 4, sent: 117, due: 117, ack: 118, seen: 119 },
+        ],
+      },
+    ],
+  }) + "\n";
+  const speedOut = execFileSync(process.execPath, [join(HERE, "speed-summary.mjs")], {
+    input: speedFixture,
+    encoding: "utf8",
+  });
+  assert.match(speedOut, /reply to result \(ms\)/);
+  assert.match(speedOut, /median gap \(ms\)/);
+
+  const wireFixture = JSON.stringify({
+    mode: "kyber",
+    size: 1000,
+    operation: "demote",
+    writes: 2,
+    received: 440,
+    bytesPerChange: 220,
+    repeats: 0,
+    samples: [
+      { id: 1, fromSend: 2.0, fromAck: 0.4, write: 1.6 },
+      { id: 2, fromSend: 2.2, fromAck: 0.5, write: 1.7 },
+    ],
+  }) + "\n";
+  const wireOut = execFileSync(process.execPath, [join(HERE, "wire-summary.mjs")], {
+    input: wireFixture,
+    encoding: "utf8",
+  });
+  assert.match(wireOut, /220\.0/);
+  assert.match(wireOut, /demote/);
 });

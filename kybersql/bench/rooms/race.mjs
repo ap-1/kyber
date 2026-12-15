@@ -101,18 +101,18 @@ export function createConcurrentVerifier() {
 
   return {
     get reorderedCount() { return reorderedCount; },
-    verify(rows, sent, ackedPrefix = sent) {
+    verify(rows, sent, ackedPrefix = sent, draining = true) {
       syncTouched(sent);
       const exact = verifyBoard(rows);
       // Only advance settled at quiet boundaries (initial state, single-write
-      // isolated step where only one write occurred since settled, or full drain
-      // where every write 1..sent has been acknowledged). Mid-burst snapshots stay
-      // verified against (settled, sent] so reader stream lag can never collide
-      // with a premature settled jump.
+      // isolated step where only one write occurred since settled, or end-of-burst
+      // drain where every write 1..sent has been acknowledged and no new writes
+      // are being issued). Never settle mid-burst so lagging reader snapshots
+      // can never collide with a cleared touched map.
       const canSettle = exact !== null && exact === sent && (
         exact === 0 ||
-        exact === settled + 1 ||
-        ackedPrefix === sent
+        (exact === settled + 1 && ackedPrefix === sent) ||
+        (draining && ackedPrefix === sent)
       );
       if (canSettle) {
         const prev = settled;
@@ -198,9 +198,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const seconds = Number(length);
   const rates = order.split(",").map(Number);
   const includeSerial = process.env.BENCH_NO_SERIAL !== "1";
+  const writerCount = Number(process.env.BENCH_WRITERS ?? "1");
+  const maxPending = Number(process.env.BENCH_MAX_PENDING ?? "64");
   if (!["kyber", "neon", "changes", "convex", "firestore"].includes(mode) ||
-      ![count, seconds, ...rates].every((x) => Number.isSafeInteger(x) && x > 0) ||
-      seconds > 60 || count > 1000 || rates.length > 16 || rates.some((x) => x > 2000)) {
+      ![count, seconds, writerCount, maxPending, ...rates].every((x) => Number.isSafeInteger(x) && x > 0) ||
+      writerCount > 64 || maxPending > 1024 || seconds > 60 || count > 1000 || rates.length > 16 || rates.some((x) => x > 20000)) {
     throw new Error("Usage: node race.mjs kyber|neon|changes|convex|firestore [count] [seconds] [rates]");
   }
   if (mode === "neon" && (!process.env.NEON_REALTIME_SECRET || !process.env.NEON_REALTIME_URL)) {
@@ -215,28 +217,29 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const { anyApi } = await import("convex/server");
     const url = process.env.CONVEX_BENCH_URL;
     if (!url) throw new Error("Missing CONVEX_BENCH_URL");
-    const writer = new ConvexClient(url);
+    const writers = Array.from({ length: writerCount }, () => new ConvexClient(url));
     const reader = new ConvexClient(url);
     const players = [];
     return {
       async listen(check, fail) {
         for (let i = 0; i < initial.length; i += 250) {
-          players.push(...await writer.mutation(anyApi.race.seed, { run, rows: initial.slice(i, i + 250) }));
+          players.push(...await writers[0].mutation(anyApi.race.seed, { run, rows: initial.slice(i, i + 250) }));
         }
         reader.onUpdate(anyApi.race.top, { run }, check, fail);
       },
       write: (v) => {
         const { id, score } = writeForVersion(v);
-        return writer.mutation(anyApi.race.setScore, { player: players[id], score });
+        // Key by player id so writes to the same document stay FIFO on one client.
+        return writers[id % writers.length].mutation(anyApi.race.setScore, { player: players[id], score });
       },
       async close() {
         await reader.close();
         try {
           for (let i = 0; i < players.length; i += 250) {
-            await writer.mutation(anyApi.scores.remove, { players: players.slice(i, i + 250) });
+            await writers[0].mutation(anyApi.scores.remove, { players: players.slice(i, i + 250) });
           }
         } finally {
-          await writer.close();
+          await Promise.all(writers.map((w) => w.close()));
         }
       },
     };
@@ -284,11 +287,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   function pg() {
     const url = process.env.KYBER_BENCH_PG;
     if (!url) throw new Error("Set KYBER_BENCH_PG to a disposable database");
-    const writer = postgres(url, { max: 1, max_pipeline: 1024, onnotice: () => {} });
+    const writer = postgres(url, { max: writerCount, max_pipeline: 1024, onnotice: () => {} });
     const reader = postgres(url, { max: 1, onnotice: () => {} });
     const table = `public.${run}`;
     const query = `select id, score from ${table} where league = $1 order by score desc, id limit 10`;
     const league = 7;
+    const byDoc = writerCount > 1 ? new Map() : null;
     let service;
     let seeded = false;
     return {
@@ -366,7 +370,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       },
       write: (v) => {
         const { id, score } = writeForVersion(v);
-        return writer.unsafe(`update ${table} set score = $1 where id = $2`, [score, id], { prepare: true });
+        const runUpdate = () => writer.unsafe(`update ${table} set score = $1 where id = $2`, [score, id], { prepare: true });
+        if (!byDoc) return runUpdate();
+        const prev = byDoc.get(id) ?? Promise.resolve();
+        const next = prev.catch(() => {}).then(runUpdate);
+        byDoc.set(id, next);
+        return next;
       },
       async close() {
         try {
@@ -380,18 +389,22 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
 
   const backend = mode === "convex" ? await convex() : mode === "firestore" ? await firestore() : pg();
-  const unordered = mode === "firestore";
+  const unordered = mode === "firestore" || writerCount > 1;
   const verifier = unordered ? createConcurrentVerifier() : null;
   let sentCount = 0;
   let ackedPrefix = 0;
   const ackedSet = new Set();
   let lastRows = null;
   let lastRowsAcked = 0;
+  let draining = false;
+  let drainTimer = null;
   let emitFn = null;
   let result;
   try {
     const adapter = {
       write: (v) => {
+        draining = false;
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
         sentCount = v;
         const p = Promise.resolve(backend.write(v));
         if (!unordered) return p;
@@ -400,17 +413,26 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           while (ackedSet.has(ackedPrefix + 1)) {
             ackedSet.delete(++ackedPrefix);
           }
-          // When the final pending write of a burst acks and the latest delivered
-          // board already equals exact expectedBoard(sentCount), settle now.
-          if (lastRows && emitFn && ackedPrefix === sentCount) {
-            const exact = verifyBoard(lastRows);
-            if (exact === sentCount && exact - 1 <= lastRowsAcked) {
-              const checked = verifier.verify(lastRows, sentCount, ackedPrefix);
-              if (checked && checked.settled !== null) emitFn(checked.v, checked.settled);
-            }
-          }
           return res;
         });
+      },
+      onDrain: (target) => {
+        if (!unordered) return;
+        draining = true;
+        if (lastRows && emitFn && ackedPrefix === target && sentCount === target && verifyBoard(lastRows) === target) {
+          const settleNow = () => {
+            drainTimer = null;
+            if (draining && lastRows && emitFn && ackedPrefix === target && sentCount === target && verifyBoard(lastRows) === target) {
+              const checked = verifier.verify(lastRows, target, ackedPrefix, true);
+              if (checked && checked.settled !== null) emitFn(checked.v, checked.settled);
+            }
+          };
+          if (target % 3 !== 0 || lastRowsAcked >= target - 2) settleNow();
+          else {
+            drainTimer = setTimeout(settleNow, 250);
+            drainTimer.unref();
+          }
+        }
       },
       listen: (emit, fail) => {
         emitFn = emit;
@@ -421,20 +443,21 @@ if (import.meta.url === `file://${process.argv[1]}`) {
             emit(v);
             return;
           }
+          if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
           lastRows = rows;
           lastRowsAcked = ackedPrefix;
-          const checked = verifier.verify(rows, sentCount, ackedPrefix);
+          const checked = verifier.verify(rows, sentCount, ackedPrefix, draining);
           if (checked === null) return fail(new Error("Invalid top ten: " + JSON.stringify(rows.slice(0, 3))));
           emit(checked.v, checked.settled);
         }, fail);
       },
     };
-    result = await measureTicks(adapter, { count, seconds, rates, includeSerial, unordered });
+    result = await measureTicks(adapter, { count, seconds, rates, includeSerial, unordered, maxPending });
   } finally {
     await backend.close();
   }
   process.stdout.write(JSON.stringify({
-    mode, players: initial.length, workload: "mixed-rise-demote", seconds,
+    mode, writers: writerCount, players: initial.length, workload: "mixed-rise-demote", seconds,
     ...(verifier ? { reorderedSnapshots: verifier.reorderedCount } : {}),
     node: process.version, measuredAt: new Date().toISOString(), hostLoad: loadavg(), ...result,
   }) + "\n", () => process.exit(0));

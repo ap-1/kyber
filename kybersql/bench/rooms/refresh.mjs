@@ -8,7 +8,7 @@ import { percentiles } from "./workload.mjs";
 // `emit(v, settled)` records `v` as an observed distinct board while requiring
 // `settled === target` (exact full prefix) to resolve startup, isolated writes,
 // and trial drains.
-export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000, includeSerial = true, unordered = false }) {
+export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000, includeSerial = true, unordered = false, maxPending = 64 }) {
   let latest = -1;
   let sent = 0;
   let repeated = 0;
@@ -85,6 +85,7 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
   async function roundTrip(samples) {
     await timed(async () => {
       await write(samples);
+      adapter.onDrain?.(sent);
       await waitFor(sent);
     });
   }
@@ -132,11 +133,13 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
         // Don't replay an overdue burst or let the client queue grow unbounded.
         // Unsent slots still count against the offered workload.
         if (stopped) return;
-        if (pending.size >= 64) {
+        if (pending.size >= maxPending) {
           skippedBackpressure++;
           continue;
         }
-        if (performance.now() >= due + 1000 / rate) {
+        // Only skip as late if the loop fell a full millisecond AND a full interval behind,
+        // so sub-millisecond rates (>1,000/s) are not falsely dropped by single-tick jitter.
+        if (performance.now() >= due + Math.max(1, 1000 / rate)) {
           skippedLate++;
           continue;
         }
@@ -145,6 +148,7 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
       }
       if (!samples.length) throw new Error("No write fit the requested interval");
       await Promise.all(pending);
+      adapter.onDrain?.(sent);
       await waitFor(sent);
     }, timeout + seconds * 1000);
     const cpuDiff = process.cpuUsage(cpuStart);

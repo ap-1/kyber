@@ -14,15 +14,30 @@
   },
   "targets": {
     "kyber": {
-      "provider": "GCP",
+      "provider": "GCP (self-managed single-AZ VM)",
       "machineType": "c3-standard-4",
       "zone": "us-east4-b",
       "postgres": "18.7 (Ubuntu 18.7-1.pgdg24.04+5)",
       "kyberRevision": "475191d3766996373b793ea74e2102f6bb97267c",
-      "tls": "sslmode=verify-full",
+      "tls": "sslmode=verify-full (private VPC cross-zone)",
       "readAhead": true,
       "fsync": true,
       "synchronousCommit": true
+    },
+    "neon": {
+      "provider": "Neon Realtime (hosted beta)",
+      "region": "aws-us-east-1",
+      "postgres": "18.7 (1a43115)",
+      "compute": "4 CU (4 vCPU, 16 GiB RAM)",
+      "clientVersion": "@neon/realtime 0.2.3",
+      "connection": "Direct Neon Postgres endpoint (pooled=false, port 5432, sslmode=require) + Neon Realtime WSS endpoint"
+    },
+    "firestore": {
+      "provider": "Google Cloud Firestore (Firebase Blaze)",
+      "edition": "Standard (Native mode)",
+      "location": "us-east4 (Northern Virginia)",
+      "clientVersion": "@google-cloud/firestore 9.4.1",
+      "notes": "Per-document write chaining and concurrent out-of-order board verification on scheduled leaderboard runs; single authors collection listener with in-memory join on 1,000-room workload"
     },
     "convex": {
       "provider": "Convex Cloud",
@@ -43,133 +58,136 @@
         "maxBytesPerSecond": 100000,
         "maxConcurrentUsers": 200
       }
-    },
-    "firestore": {
-      "provider": "Google Cloud Firestore (Firebase Blaze)",
-      "edition": "Standard (Native mode)",
-      "location": "us-east4 (Northern Virginia)",
-      "clientVersion": "@google-cloud/firestore 9.4.1",
-      "notes": "Per-document write chaining and concurrent out-of-order board verification on scheduled leaderboard runs; single authors collection listener with in-memory join on 1,000-room workload"
-    },
-    "neon": {
-      "provider": "Neon Realtime (hosted beta)",
-      "region": "aws-us-east-1",
-      "postgres": "18",
-      "compute": "4 CU (4 vCPU, 16 GiB RAM)",
-      "clientVersion": "@neon/realtime 0.2.3",
-      "connection": "Neon pooler endpoint (port 5432, sslmode=require) + Neon Realtime HTTPS/WSS endpoint"
     }
   },
-  "leaderboardRun": {
-    "measuredAt": "2026-12-15T17:08:11.308Z",
+  "rotatedFiveWayRun": {
+    "measuredAt": "2026-12-15T19:04:08.171Z",
+    "workloads": [
+      "leaderboard",
+      "rooms",
+      "wire"
+    ],
     "systems": [
       "kyber",
+      "neon",
+      "firestore",
       "convex",
       "changes"
     ],
-    "tcpRtt": {
-      "kyberPostgres": {
-        "port": 5432,
-        "samples": 50,
-        "minMs": 0.78,
-        "p50Ms": 0.97,
-        "p95Ms": 1.22
+    "serverInfo": {
+      "kyber": {
+        "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+        "ssl": "on",
+        "read_ahead": "on",
+        "fsync": "on",
+        "sync_commit": "on"
       },
-      "convexCloud": {
-        "port": 443,
-        "samples": 50,
-        "minMs": 2.06,
-        "p50Ms": 2.46,
-        "p95Ms": 3.15
+      "neon": {
+        "version": "PostgreSQL 18.7 (1a43115) on aarch64-unknown-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+        "tlsTermination": "Neon proxy (sslmode=require)",
+        "pooled": false
       },
-      "supabasePostgres": {
-        "port": 5432,
-        "samples": 50,
-        "minMs": 3.38,
-        "p50Ms": 4.59,
-        "p95Ms": 7.5
-      },
-      "supabaseRealtime": {
-        "port": 443,
-        "samples": 50,
-        "minMs": 2.27,
-        "p50Ms": 2.78,
-        "p95Ms": 3.19
+      "changes": {
+        "version": "PostgreSQL 17.12 on aarch64-unknown-linux-gnu, compiled by gcc (GCC) 15.2.0, 64-bit"
       }
-    }
-  },
-  "roomsRun": {
-    "measuredAt": "2026-12-15T17:35:38.251Z",
-    "systems": [
-      "kyber",
-      "convex",
-      "changes"
-    ],
+    },
     "tcpRtt": {
       "kyberPostgres": {
         "port": 5432,
         "samples": 50,
-        "minMs": 0.67,
+        "minMs": 0.66,
         "p50Ms": 0.79,
-        "p95Ms": 0.91
+        "p95Ms": 0.97
       },
-      "convexCloud": {
-        "port": 443,
-        "samples": 50,
-        "minMs": 1.9,
-        "p50Ms": 2.39,
-        "p95Ms": 3.11
-      },
-      "supabasePostgres": {
-        "port": 5432,
-        "samples": 50,
-        "minMs": 3.5,
-        "p50Ms": 4.3,
-        "p95Ms": 7.47
-      },
-      "supabaseRealtime": {
-        "port": 443,
-        "samples": 50,
-        "minMs": 1.9,
-        "p50Ms": 2.57,
-        "p95Ms": 3.33
-      }
-    }
-  },
-  "firestoreRun": {
-    "measuredAt": "2026-12-15T17:55:27.783Z",
-    "systems": [
-      "firestore"
-    ],
-    "tcpRtt": {
       "firestore": {
         "port": 443,
         "samples": 50,
-        "minMs": 0.78,
-        "p50Ms": 0.97,
-        "p95Ms": 1.32
-      }
-    }
-  },
-  "neonRun": {
-    "measuredAt": "2026-12-15T18:28:00.890Z",
-    "systems": [
-      "neon"
-    ],
-    "tcpRtt": {
-      "neonPostgres": {
-        "port": 5432,
+        "minMs": 0.99,
+        "p50Ms": 1.17,
+        "p95Ms": 1.6
+      },
+      "convexCloud": {
+        "port": 443,
         "samples": 50,
-        "minMs": 3.2,
-        "p50Ms": 4.78,
-        "p95Ms": 7.3
+        "minMs": 1.82,
+        "p50Ms": 2.37,
+        "p95Ms": 2.98
+      },
+      "supabaseRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 2.18,
+        "p50Ms": 2.88,
+        "p95Ms": 3.38
       },
       "neonRealtime": {
         "port": 443,
         "samples": 50,
-        "minMs": 2.25,
-        "p50Ms": 3.09,
-        "p95Ms": 3.78
+        "minMs": 2.17,
+        "p50Ms": 3.24,
+        "p95Ms": 4.15
+      },
+      "supabasePostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.46,
+        "p50Ms": 4.28,
+        "p95Ms": 5.02
+      },
+      "neonPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.93,
+        "p50Ms": 5.19,
+        "p95Ms": 6.74
+      }
+    }
+  },
+  "multiWriterRun": {
+    "measuredAt": "2026-12-15T19:49:12.514Z",
+    "writers": 8,
+    "rounds": 3,
+    "systems": [
+      "kyber",
+      "neon",
+      "firestore",
+      "convex"
+    ],
+    "tcpRtt": {
+      "kyberPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 0.65,
+        "p50Ms": 0.78,
+        "p95Ms": 0.93
+      },
+      "firestore": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 0.78,
+        "p50Ms": 0.99,
+        "p95Ms": 1.34
+      },
+      "convexCloud": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 1.75,
+        "p50Ms": 2.32,
+        "p95Ms": 3.02
+      },
+      "neonRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 2.42,
+        "p50Ms": 3.31,
+        "p95Ms": 4.18
+      },
+      "neonPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.68,
+        "p50Ms": 4.78,
+        "p95Ms": 6.99
       }
     }
   }

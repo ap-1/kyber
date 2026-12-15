@@ -4,20 +4,32 @@ set -euo pipefail
 # Reproducible, single-service isolated self-hosted benchmark suite for Kyber.
 # Runs one database service at a time on a shared Docker bridge network so no
 # background engine competes for CPU or WAL decoding during another system's trial.
+# Every service (including self-hosted Convex) starts from a fresh identical data
+# snapshot on every trial.
 #
 # Usage:
 #   ./benchmarks/run-self-hosted.sh <output-dir> [rounds=5] [isolated=100] [paced_sec=4] [rooms=1000] [renames=100]
+#
+# Environment overrides:
+#   WORKLOADS  Space-separated subset of: leaderboard rooms wire multiwriter overhead
+#              (default: "leaderboard rooms wire multiwriter overhead")
+#   WIRE_ROUNDS=3  WIRE_WRITES=50  MULTI_ROUNDS=3  OVERHEAD_ROUNDS=3
 #
 # Modes tested per round (rotated order):
 #   Server-maintained live queries: kyber, convex
 #   Postgres table change feed:     changes (Supabase Postgres Changes + refetch/join)
 
 OUT_DIR="${1:?Usage: $0 <output-dir> [rounds] [isolated] [paced_sec] [rooms] [renames]}"
-ROUNDS="${2:-5}"
+ROUNDS="${2:-${ROUNDS:-5}}"
 ISO_COUNT="${3:-100}"
 PACED_SEC="${4:-4}"
 ROOMS_N="${5:-1000}"
 RENAMES_N="${6:-100}"
+WORKLOADS="${WORKLOADS:-leaderboard rooms wire multiwriter overhead}"
+WIRE_ROUNDS="${WIRE_ROUNDS:-3}"
+WIRE_WRITES="${WIRE_WRITES:-50}"
+MULTI_ROUNDS="${MULTI_ROUNDS:-3}"
+OVERHEAD_ROUNDS="${OVERHEAD_ROUNDS:-3}"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NET="kyber-bench-net"
@@ -25,10 +37,12 @@ PG_KYBER_IMG="kyber-bench-pg-kyber:pg18"
 PG_SUPA_IMG="kyber-bench-pg-supa:pg18"
 CLIENT_IMG="kyber-bench-client:node26"
 CONVEX_IMG="${CONVEX_IMG:-ghcr.io/convex/convex-backend@sha256:3f80ac31cae019a7bf7cd638bf4c2b046e3f0f1038fe673c1e7679c1a43577f7}"
-REALTIME_IMG="${REALTIME_IMG:-public.ecr.aws/supabase/realtime:v2.143.4}"
+REALTIME_IMG="${REALTIME_IMG:-public.ecr.aws/supabase/realtime@sha256:35e99d3f1cbba5aa5585e8ac3cf70ecc54909ee4aee0626effed93c60fb41439}"
 
 mkdir -p "$OUT_DIR/raw"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+EMPTY_CTX="$(mktemp -d)"
+CX_SEED_TAR="$(mktemp "${TMPDIR:-/tmp}/bench-cx-seed.XXXXXX.tar")"
 
 stop_all() {
   docker rm -fv bench-pg-kyber bench-pg-supa bench-rt bench-cx >/dev/null 2>&1 || true
@@ -37,8 +51,20 @@ cleanup() {
   stop_all
   docker volume rm bench-cx-data bench-pg-supa-data >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf "$EMPTY_CTX" "$CX_SEED_TAR"
 }
 trap cleanup EXIT
+
+wait_for() {
+  local label="$1" retries="$2" delay="$3"
+  shift 3
+  for _ in $(seq 1 "$retries"); do
+    if "$@"; then return 0; fi
+    sleep "$delay"
+  done
+  echo "Timed out waiting for $label" >&2
+  exit 1
+}
 
 echo "=== Building isolated benchmark images ==="
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
@@ -51,8 +77,8 @@ COPY . /src
 RUN make -C /src clean && make -C /src -j4 with_llvm=no && make -C /src install with_llvm=no && rm -rf /src
 DOCKER
 
-# 2. Plain Postgres 18 + wal2json (NO Kyber extension loaded)
-docker build -q -t "$PG_SUPA_IMG" -f - "$REPO_ROOT" <<'DOCKER'
+# 2. Plain Postgres 18 + wal2json (NO Kyber extension loaded; minimal build context)
+docker build -q -t "$PG_SUPA_IMG" -f - "$EMPTY_CTX" <<'DOCKER'
 FROM postgres:18
 RUN apt-get update -qq && apt-get install -y --no-install-recommends postgresql-18-wal2json && rm -rf /var/lib/apt/lists/*
 DOCKER
@@ -74,7 +100,24 @@ echo "=== Pulling Convex and Supabase Realtime images ==="
 docker pull -q "$CONVEX_IMG" >/dev/null
 docker pull -q "$REALTIME_IMG" >/dev/null
 
-# Record exact host and image environment
+# Verify Kyber Postgres settings once and record exact host/image environment
+stop_all
+docker run -d --name bench-pg-kyber --network "$NET" \
+  -e POSTGRES_HOST_AUTH_METHOD=trust \
+  "$PG_KYBER_IMG" \
+  -c shared_preload_libraries=kyber \
+  -c wal_level=logical \
+  -c max_replication_slots=16 \
+  -c max_wal_senders=16 \
+  -c fsync=on \
+  -c synchronous_commit=on >/dev/null
+wait_for "kyber postgres" 40 0.5 docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
+docker exec bench-pg-kyber psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS kyber;" >/dev/null
+KYBER_READ_AHEAD="$(docker exec bench-pg-kyber psql -U postgres -tAc "SHOW kyber.read_ahead;")"
+KYBER_FSYNC="$(docker exec bench-pg-kyber psql -U postgres -tAc "SHOW fsync;")"
+KYBER_SYNC_COMMIT="$(docker exec bench-pg-kyber psql -U postgres -tAc "SHOW synchronous_commit;")"
+stop_all
+
 PG_VER="$(docker run --rm "$PG_KYBER_IMG" postgres --version)"
 NODE_VER="$(docker run --rm "$CLIENT_IMG" node -v)"
 CONVEX_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$CONVEX_IMG" 2>/dev/null || echo "$CONVEX_IMG")"
@@ -93,6 +136,11 @@ cat > "$OUT_DIR/env.json" <<JSON
   "memory": "$MEM_TOTAL",
   "kernel": "$(uname -srm)",
   "postgres": "$PG_VER",
+  "kyberSettings": {
+    "readAhead": "$KYBER_READ_AHEAD",
+    "fsync": "$KYBER_FSYNC",
+    "synchronousCommit": "$KYBER_SYNC_COMMIT"
+  },
   "node": "$NODE_VER",
   "convexImage": "$CONVEX_DIGEST",
   "realtimeImage": "$REALTIME_DIGEST",
@@ -105,25 +153,26 @@ cat > "$OUT_DIR/env.json" <<JSON
 JSON
 cat "$OUT_DIR/env.json"
 
-# Prepare Convex volume once and deploy functions, then stop container
-echo "=== Initializing Convex functions once ==="
+# Prepare Convex functions once, snapshot /convex/data into a clean tarball,
+# and restore a fresh copy before every single Convex trial so storage state
+# never accumulates across trials.
+echo "=== Initializing Convex functions and snapshotting clean data volume ==="
 stop_all
 docker volume rm bench-cx-data >/dev/null 2>&1 || true
 docker volume create bench-cx-data >/dev/null
 docker run -d --name bench-cx --network "$NET" -v bench-cx-data:/convex/data "$CONVEX_IMG" >/dev/null
-for i in $(seq 1 40); do
-  if docker run --rm --network "$NET" "$CLIENT_IMG" node -e 'fetch("http://bench-cx:3210/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
-    break
-  fi
-  sleep 1
-done
+wait_for "convex init" 40 1 docker run --rm --network "$NET" "$CLIENT_IMG" \
+  node -e 'fetch("http://bench-cx:3210/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
 CX_ADMIN_KEY="$(docker exec bench-cx ./generate_admin_key.sh | tail -n 1 | tr -d '\r\n')"
 docker run --rm --network "$NET" \
   -e CONVEX_SELF_HOSTED_URL=http://bench-cx:3210 \
   -e CONVEX_SELF_HOSTED_ADMIN_KEY="$CX_ADMIN_KEY" \
   "$CLIENT_IMG" \
   ./node_modules/.bin/convex deploy --typecheck disable --codegen disable -y
-stop_all
+docker stop -t 15 bench-cx >/dev/null
+docker rm bench-cx >/dev/null
+docker run --rm -v bench-cx-data:/convex/data:ro "$PG_SUPA_IMG" tar -C /convex/data -cf - . > "$CX_SEED_TAR"
+docker volume rm bench-cx-data >/dev/null 2>&1 || true
 
 # Shared Realtime secrets (disposable local benchmark only)
 API_JWT_SECRET="$(openssl rand -hex 32)"
@@ -153,21 +202,35 @@ start_service() {
       -c max_wal_senders=16 \
       -c fsync=on \
       -c synchronous_commit=on >/dev/null
-    for i in $(seq 1 40); do
-      docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
-      sleep 0.5
-    done
+    wait_for "kyber postgres" 40 0.5 docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
     docker exec bench-pg-kyber psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS kyber;" >/dev/null
+  elif [ "$mode" = "plain-replica" ]; then
+    docker run -d --name bench-pg-kyber --network "$NET" \
+      -e POSTGRES_HOST_AUTH_METHOD=trust \
+      "$PG_SUPA_IMG" \
+      -c wal_level=replica \
+      -c fsync=on \
+      -c synchronous_commit=on >/dev/null
+    wait_for "plain replica postgres" 40 0.5 docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
+  elif [ "$mode" = "plain-logical" ]; then
+    docker run -d --name bench-pg-kyber --network "$NET" \
+      -e POSTGRES_HOST_AUTH_METHOD=trust \
+      "$PG_SUPA_IMG" \
+      -c wal_level=logical \
+      -c max_replication_slots=16 \
+      -c max_wal_senders=16 \
+      -c fsync=on \
+      -c synchronous_commit=on >/dev/null
+    wait_for "plain logical postgres" 40 0.5 docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
   elif [ "$mode" = "convex" ]; then
+    docker volume rm bench-cx-data >/dev/null 2>&1 || true
+    docker volume create bench-cx-data >/dev/null
+    docker run --rm -i -v bench-cx-data:/convex/data "$PG_SUPA_IMG" tar -C /convex/data -xf - < "$CX_SEED_TAR"
     docker run -d --name bench-cx --network "$NET" -v bench-cx-data:/convex/data "$CONVEX_IMG" >/dev/null
-    for i in $(seq 1 40); do
-      if docker run --rm --network "$NET" "$CLIENT_IMG" node -e 'fetch("http://bench-cx:3210/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
-        break
-      fi
-      sleep 0.5
-    done
+    wait_for "convex backend" 40 0.5 docker run --rm --network "$NET" "$CLIENT_IMG" \
+      node -e 'fetch("http://bench-cx:3210/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
   else
-    # broadcast or changes: clean plain Postgres 18 + wal2json + Supabase Realtime
+    # changes: clean plain Postgres 18 + wal2json + Supabase Realtime
     docker run -d --name bench-pg-supa --network "$NET" \
       -e POSTGRES_HOST_AUTH_METHOD=trust \
       "$PG_SUPA_IMG" \
@@ -177,10 +240,7 @@ start_service() {
       -c output_plugin_libraries=wal2json \
       -c fsync=on \
       -c synchronous_commit=on >/dev/null
-    for i in $(seq 1 40); do
-      docker exec bench-pg-supa pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
-      sleep 0.5
-    done
+    wait_for "supabase postgres" 40 0.5 docker exec bench-pg-supa pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
     docker exec -i bench-pg-supa psql -U postgres -v ON_ERROR_STOP=1 >/dev/null <<SQL
 CREATE ROLE supabase_admin WITH SUPERUSER LOGIN PASSWORD '$DB_PASSWORD';
 CREATE ROLE anon NOLOGIN;
@@ -215,12 +275,8 @@ SQL
       -e ERL_AFLAGS='-proto_dist inet_tcp' \
       -e RUN_JANITOR=true \
       "$REALTIME_IMG" >/dev/null
-    for i in $(seq 1 60); do
-      if docker run --rm --network "$NET" "$CLIENT_IMG" node -e 'fetch("http://127.bench:4000/healthcheck").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'; then
-        break
-      fi
-      sleep 1
-    done
+    wait_for "supabase realtime" 60 1 docker run --rm --network "$NET" "$CLIENT_IMG" \
+      node -e 'fetch("http://127.bench:4000/healthcheck").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
     docker exec bench-pg-supa psql -U postgres -v ON_ERROR_STOP=1 \
       -c "UPDATE _realtime.tenants SET max_events_per_second = 10000, max_bytes_per_second = 10000000;" >/dev/null
     # Ensure Realtime WebSocket accepts connections before measurement starts
@@ -245,6 +301,7 @@ run_client() {
   fi
   docker run --rm --network "$NET" \
     -e BENCH_NO_SERIAL=1 \
+    -e BENCH_WRITERS="${BENCH_WRITERS:-1}" \
     -e KYBER_BENCH_PG="$pg_url" \
     -e CONVEX_BENCH_URL="http://bench-cx:3210" \
     -e SUPABASE_REALTIME_URL="ws://127.bench:4000/socket" \
@@ -267,36 +324,105 @@ RATE_ORDERS=(
   "480,240,960,120,60,1920"
 )
 
-: > "$OUT_DIR/leaderboard.jsonl"
-: > "$OUT_DIR/rooms.jsonl"
-
-echo "=== Workload 1: Top-10 leaderboard ($ROUNDS rotated rounds) ==="
-for r in $(seq 1 "$ROUNDS"); do
-  idx=$(( (r - 1) % 5 ))
-  rates="${RATE_ORDERS[$idx]}"
-  for mode in ${MODE_ORDERS[$idx]}; do
-    echo "[leaderboard r=$r mode=$mode rates=$rates] load=$(cut -d' ' -f1-3 /proc/loadavg)"
-    start_service "$mode"
-    out="$OUT_DIR/raw/race-r${r}-${mode}.json"
-    run_client "$mode" node race.mjs "$mode" "$ISO_COUNT" "$PACED_SEC" "$rates" > "$out"
-    cat "$out" >> "$OUT_DIR/leaderboard.jsonl"
-    stop_all
+if [[ " $WORKLOADS " == *" leaderboard "* ]]; then
+  : > "$OUT_DIR/leaderboard.jsonl"
+  echo "=== Workload 1: Top-10 leaderboard ($ROUNDS rotated rounds) ==="
+  for r in $(seq 1 "$ROUNDS"); do
+    idx=$(( (r - 1) % 5 ))
+    rates="${RATE_ORDERS[$idx]}"
+    for mode in ${MODE_ORDERS[$idx]}; do
+      echo "[leaderboard r=$r mode=$mode rates=$rates] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+      start_service "$mode"
+      out="$OUT_DIR/raw/race-r${r}-${mode}.json"
+      run_client "$mode" node race.mjs "$mode" "$ISO_COUNT" "$PACED_SEC" "$rates" > "$out"
+      cat "$out" >> "$OUT_DIR/leaderboard.jsonl"
+      stop_all
+    done
   done
-done
+fi
 
-echo "=== Workload 2: Chat join across $ROOMS_N rooms ($ROUNDS rotated rounds) ==="
-for r in $(seq 1 "$ROUNDS"); do
-  idx=$(( (r - 1) % 5 ))
-  for mode in ${MODE_ORDERS[$idx]}; do
-    echo "[rooms r=$r mode=$mode] load=$(cut -d' ' -f1-3 /proc/loadavg)"
-    start_service "$mode"
-    out="$OUT_DIR/raw/rooms-r${r}-${mode}.json"
-    run_client "$mode" node run.mjs "$mode" "$ROOMS_N" "$RENAMES_N" > "$out"
-    cat "$out" >> "$OUT_DIR/rooms.jsonl"
-    stop_all
+if [[ " $WORKLOADS " == *" rooms "* ]]; then
+  : > "$OUT_DIR/rooms.jsonl"
+  echo "=== Workload 2: Chat join across $ROOMS_N rooms ($ROUNDS rotated rounds) ==="
+  for r in $(seq 1 "$ROUNDS"); do
+    idx=$(( (r - 1) % 5 ))
+    for mode in ${MODE_ORDERS[$idx]}; do
+      echo "[rooms r=$r mode=$mode] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+      start_service "$mode"
+      out="$OUT_DIR/raw/rooms-r${r}-${mode}.json"
+      run_client "$mode" node run.mjs "$mode" "$ROOMS_N" "$RENAMES_N" > "$out"
+      cat "$out" >> "$OUT_DIR/rooms.jsonl"
+      stop_all
+    done
   done
-done
+fi
+
+if [[ " $WORKLOADS " == *" wire "* ]]; then
+  : > "$OUT_DIR/wire.jsonl"
+  echo "=== Workload 3: Wire bandwidth (20/100/1000 demote + 1000 rename, $WIRE_ROUNDS rotated rounds) ==="
+  for spec in "20:demote" "100:demote" "1000:demote" "1000:rename"; do
+    size="${spec%%:*}"
+    op="${spec##*:}"
+    for r in $(seq 1 "$WIRE_ROUNDS"); do
+      idx=$(( (r - 1) % 5 ))
+      for mode in ${MODE_ORDERS[$idx]}; do
+        echo "[wire r=$r size=$size op=$op mode=$mode] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+        start_service "$mode"
+        out="$OUT_DIR/raw/wire-r${r}-${size}-${op}-${mode}.json"
+        run_client "$mode" node leaderboard.mjs "$mode" "$size" "$WIRE_WRITES" "$op" > "$out"
+        cat "$out" >> "$OUT_DIR/wire.jsonl"
+        stop_all
+      done
+    done
+  done
+fi
+
+if [[ " $WORKLOADS " == *" multiwriter "* ]]; then
+  : > "$OUT_DIR/multiwriter.jsonl"
+  echo "=== Workload 4: Multi-writer concurrency (8 writers, $MULTI_ROUNDS rotated rounds) ==="
+  MULTI_ORDERS=("kyber convex" "convex kyber" "kyber convex")
+  MULTI_RATES=("240,480,960,1920" "1920,960,480,240" "480,1920,240,960")
+  for r in $(seq 1 "$MULTI_ROUNDS"); do
+    idx=$(( (r - 1) % 3 ))
+    rates="${MULTI_RATES[$idx]}"
+    for mode in ${MULTI_ORDERS[$idx]}; do
+      echo "[multiwriter r=$r mode=$mode rates=$rates] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+      start_service "$mode"
+      out="$OUT_DIR/raw/multi-r${r}-${mode}.json"
+      BENCH_WRITERS=8 run_client "$mode" node race.mjs "$mode" 20 "$PACED_SEC" "$rates" > "$out"
+      cat "$out" >> "$OUT_DIR/multiwriter.jsonl"
+      stop_all
+    done
+  done
+fi
+
+if [[ " $WORKLOADS " == *" overhead "* ]]; then
+  : > "$OUT_DIR/overhead.jsonl"
+  echo "=== Workload 5: Unwatched-table Postgres write overhead ($OVERHEAD_ROUNDS rotated rounds) ==="
+  OVH_ORDERS=(
+    "plain-replica plain-logical kyber-idle kyber-1000"
+    "plain-logical kyber-idle kyber-1000 plain-replica"
+    "kyber-idle kyber-1000 plain-replica plain-logical"
+  )
+  for r in $(seq 1 "$OVERHEAD_ROUNDS"); do
+    idx=$(( (r - 1) % 3 ))
+    for label in ${OVH_ORDERS[$idx]}; do
+      echo "[overhead r=$r label=$label] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+      case "$label" in
+        plain-replica) start_service plain-replica ;;
+        plain-logical) start_service plain-logical ;;
+        kyber-*)       start_service kyber ;;
+      esac
+      out="$OUT_DIR/raw/overhead-r${r}-${label}.json"
+      run_client kyber node overhead.mjs "$label" 200 1000 4 > "$out"
+      cat "$out" >> "$OUT_DIR/overhead.jsonl"
+      stop_all
+    done
+  done
+fi
 
 echo "=== Summaries ==="
-docker run --rm -i "$CLIENT_IMG" node speed-summary.mjs < "$OUT_DIR/leaderboard.jsonl"
-docker run --rm -i "$CLIENT_IMG" node summary.mjs < "$OUT_DIR/rooms.jsonl"
+if [ -s "$OUT_DIR/leaderboard.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node speed-summary.mjs < "$OUT_DIR/leaderboard.jsonl"; fi
+if [ -s "$OUT_DIR/rooms.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node summary.mjs < "$OUT_DIR/rooms.jsonl"; fi
+if [ -s "$OUT_DIR/wire.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node wire-summary.mjs < "$OUT_DIR/wire.jsonl"; fi
+if [ -s "$OUT_DIR/multiwriter.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node speed-summary.mjs < "$OUT_DIR/multiwriter.jsonl"; fi
