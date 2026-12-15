@@ -186,7 +186,7 @@ describe("the live oracle, the delta path", { skip }, () => {
       await dropWithWorker(admin, "kyber_test_delta_oracle");
     };
     // No key: a table logged whole is keyed by its whole row, its copies a multiset.
-    const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"], rev: ["a", "b"], uidx: ["c", "d"], full_rev: ["a", "b"], copies: [] };
+    const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"], rev: ["a", "b"], uidx: ["c", "d"], full_rev: ["a", "b"], copies: [], board: ["id"] };
     before(async () => {
       await drop();
       await admin.query("create database kyber_test_delta_oracle template template0");
@@ -216,6 +216,9 @@ describe("the live oracle, the delta path", { skip }, () => {
       await sql.query("create index on full_rev (owner)");
       await sql.query("create table copies (g int not null, v int)");
       await sql.query("alter table copies replica identity full");
+      // A leaderboard, read by its index of the score and the key: windows of it that lose rows take the next ones from the rows their runs read past them.
+      await sql.query("create table board (id int primary key, score int not null, name text)");
+      await sql.query("create index on board (score, id)");
       await sql.query("create table audit (seq bigserial primary key, xid text not null, tab text not null, old_row jsonb, new_row jsonb)");
       await sql.query("create table commits (xid text primary key, ord bigint not null)");
       await sql.query("create sequence commit_order");
@@ -232,7 +235,8 @@ describe("the live oracle, the delta path", { skip }, () => {
       await sql.query("insert into uidx select c * 10 + d, 'c' || c, d, (c + d) % 4, 'u' || c || d from generate_series(0, 2) c, generate_series(1, 3) d");
       await sql.query("insert into full_rev select a, b, (a + b) % 4, 'f' || a || b from generate_series(1, 10) a, generate_series(1, 6) b");
       await sql.query("insert into copies select g % 5, g % 3 from generate_series(1, 40) g");
-      await sql.query("analyze items, full_rows, pairs, rev, uidx, full_rev, copies");
+      await sql.query("insert into board select g, g % 97, 'b' || g from generate_series(1, 400) g");
+      await sql.query("analyze items, full_rows, pairs, rev, uidx, full_rev, copies, board");
       for (const t of Object.keys(tables)) await shadow.query(`create temp table shadow_${t} (like ${t} including defaults)`);
       // SQL functions Postgres inlines, each with a twin over its shadow: the statements that call them take the path through their bodies.
       for (const [db, t] of [[sql, ""], [shadow, "shadow_"]] as const) {
@@ -299,6 +303,9 @@ describe("the live oracle, the delta path", { skip }, () => {
         // A table with no key, each row its own key and its copies under it.
         { table: "copies", text: "select g, v from {} where g < 3", bag: true },
         { table: "copies", text: "select g, v, g * 10 + v as gv from {} where v is not null", bag: true },
+        // Windows a leaderboard's writes leave short, filled from the rows past them; the second's score is not shown.
+        { table: "board", text: "select id, score, name from {} order by score, id limit 128" },
+        { table: "board", text: "select id, name from {} order by score desc, id desc limit 160" },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       await replica?.replayed(sql);
@@ -313,7 +320,17 @@ describe("the live oracle, the delta path", { skip }, () => {
       const value = (n: number, each: number) => (rand(each) === 0 ? "null" : String(rand(n)));
       const write = (): string => {
         const id = 1 + rand(140);
-        switch (rand(28)) {
+        switch (rand(33)) {
+          case 28:
+            return `update board set score = score + ${1 + rand(40)} where id = (select id from board order by score, id limit 1)`;
+          case 29:
+            return `delete from board where id = (select id from board order by score desc, id desc limit 1)`;
+          case 30:
+            return `insert into board values (${1 + rand(440)}, ${rand(97)}, 'n${rand(50)}') on conflict (id) do update set score = excluded.score`;
+          case 31:
+            return `update board set score = ${rand(97)} where id = ${1 + rand(440)}`;
+          case 32:
+            return `update board set name = name || '.' where id = ${1 + rand(440)}`;
           case 24:
             return `insert into copies values (${rand(5)}, ${value(3, 6)})`;
           case 25:

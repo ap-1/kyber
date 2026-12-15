@@ -650,6 +650,39 @@ const workloads: Workload[] = [
     covers: (a, b) => (b.deltas - a.deltas > 200 ? (b.delta_checks - a.delta_checks > 0 ? null : "no delta check ran") : `only ${b.deltas - a.deltas} deltas`),
   },
   {
+    name: "reserve",
+    // The rows a LIMIT window's runs read past it, kept as keys and sort values: taken one at a time and eight at once as the window loses its first rows, and read again when they run out.
+    db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2" },
+    stateInQueries: true,
+    async setup(c) {
+      await c.admin.query("create table lk_lead (id int primary key, score int not null, name text not null)");
+      await c.admin.query("create index on lk_lead (score, id)");
+      await c.admin.query("insert into lk_lead select x, x, 'b' || x from generate_series(1, 20000) x");
+      await c.admin.query("analyze lk_lead");
+    },
+    async round(c, st) {
+      st.c ??= c.client(4);
+      st.w ??= c.client(4);
+      if (!st.h) {
+        st.h = new Holds();
+        // A reserve of 32, of 128, and of 512 once a commit leaves the last window eight short.
+        for (const n of [200, 600, 2500]) st.h.add(`select id, score, name from lk_lead order by score, id limit ${n}`, []);
+      }
+      await st.h.ensure(st.c);
+      const before = await c.probe.server();
+      // The first row goes to the end, a commit at a time, and then the first eight at once.
+      for (let i = 0; i < 64; i++) {
+        await st.w.query("update lk_lead set score = (select max(score) from lk_lead) + 1 where id = (select id from lk_lead order by score, id limit 1)");
+        await st.h.sync();
+      }
+      await st.w.query("update lk_lead set score = score + (select max(score) from lk_lead) where id in (select id from lk_lead order by score, id limit 8)");
+      await st.h.sync();
+      const after = await c.probe.server();
+      return after.deltas - before.deltas + after.reruns - before.reruns;
+    },
+    covers: (a, b) => (b.deltas - a.deltas > 150 ? (b.delta_checks - a.delta_checks > 0 ? null : "no delta check ran") : `only ${b.deltas - a.deltas} deltas`),
+  },
+  {
     name: "aggregates",
     // What the worker keeps for a statement's groups: states moved by commits of one row and of hundreds, read again where an inverse declines, let go at a run, made for every group at once, and begun and ended with their groups.
     db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2", "kyber.delta_probation": "0" },

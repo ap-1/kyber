@@ -1968,6 +1968,31 @@ kyber_decoder_forget_text(LogicalDecodingContext *ctx, int64 id)
 		e->sub->has_text = false;
 }
 
+/*
+ * Whether a later change to the driving row under this key reaches a query on the delta path whatever it does to the row: its table's every change does (coarse), its old rows are matched whole ('F'), or the key is among those its scans returned or it learned ('K'). A range reaches a row that comes into it, and only the key a row that leaves it, so a row a window takes from the reserve must be one of these: a key the read set let go since its run (kyber_decoder_drop_key) is not.
+ */
+bool
+kyber_decoder_watches_key(LogicalDecodingContext *ctx, int64 id, Oid relid, const char *key)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	ListCell   *lc;
+	PackedKey	k;
+
+	if (e == NULL || !e->sub->delta || strlen(key) >= KYBER_KEY_SIZE || !pack_key(key, strlen(key), &k))
+		return false;
+	foreach(lc, e->sub->rels)
+	{
+		DRel	   *rel = lfirst(lc);
+
+		if (rel->driving && rel->relid == relid &&
+			(rel->coarse || rel->mode == 'F' ||
+			 (rel->mode == 'K' && rel->keyed && keyset_has(&rel->keys, &k))))
+			return true;
+	}
+	return false;
+}
+
 bool
 kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 {

@@ -126,7 +126,7 @@ Retaining packed keys, sort values, and lookup indexes on the delta path adds wo
 | Query shape | Delta-path support | Falls back to full rerun |
 | --- | --- | --- |
 | Single-table & joined `SELECT` | Driving table with unique-index replica identity (or keyless table under `REPLICA IDENTITY FULL`); up to 4 joined tables; inlined CTEs; unordered multisets | `OFFSET`, row locking, set-returning targets, volatile functions, DDL/`TRUNCATE`, streamed bulk transactions |
-| `ORDER BY ... LIMIT N` | Treated as a bounded window; inserts/updates inside or past the window probe directly | `LIMIT ... WITH TIES`, or a delete leaving a gap inside a full window |
+| `ORDER BY ... LIMIT N` | Treated as a bounded window; inserts/updates inside or past the window probe directly; a full window over an integer score and key index fills a gap from rows its last run read past it | `LIMIT ... WITH TIES`, or any other gap left inside a full window |
 | Correlated sublinks | Single-table sublinks equating a column via mergejoinable strict equality (row maps up to `kyber.delta_members`, 100k rows) | Multi-table sublinks, non-mergejoinable predicates, or maps exceeding `kyber.delta_members` |
 | Partitioned windows | Probed per partition; order-sensitive windows (`row_number()`, `lag()`) require a unique `NOT NULL` index covering `PARTITION BY` + `ORDER BY` | Unpartitioned windows, windows beside `GROUP BY`, or order-sensitive windows without a unique `NOT NULL` index |
 | `UNION` / `UNION ALL` | `UNION ALL` over matching single-column keys; `UNION` over byte-exact columns probed by value | Mixed `UNION`/`UNION ALL`, `NULL` rows in `UNION`, or joins inside arms |
