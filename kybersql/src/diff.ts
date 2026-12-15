@@ -233,6 +233,52 @@ export function script(edits: readonly (readonly [string, number, unknown?])[], 
   return { gone, placed, added };
 }
 
+/** The most removed rows times rows placed that `followSimple` pairs by a walk, with no map. */
+const SIMPLE_PAIRS = 1024;
+
+/**
+ * `follow`'s edits where they are simple to make, else undefined: no row the worker moved, and each
+ * row added that pairs with a removed row of its identity takes that row's place among the rows
+ * that stay, the pairs in the order the old rows were. Then no row moves, and the edits are the
+ * removals of the rows no added row claimed, from the end, and each new index in order: the row
+ * added, or the row that changed where it stands. A delivery of a few rows changed, added or
+ * removed is this, and makes no map, set, sort or closure.
+ */
+export function followSimple(oldIds: readonly string[], oldSigs: readonly string[], gone: readonly number[], placed: readonly Placed[], addIds: readonly string[], addSigs: readonly string[]): Edit[] | undefined {
+  if (gone.length * placed.length > SIMPLE_PAIRS) return undefined;
+  // The old row each placed row pairs with, -1 for none, and which removed rows are claimed.
+  const pairs: number[] = [];
+  const claimed: boolean[] = [];
+  let lastOld = -1;
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i]!;
+    if (!("add" in p)) return undefined;
+    const id = addIds[p.add];
+    // The removed rows of one identity are claimed by occurrence, the first first.
+    let g = 0;
+    while (g < gone.length && (claimed[g] || oldIds[gone[g]!] !== id)) g++;
+    if (g === gone.length) {
+      pairs.push(-1);
+      continue;
+    }
+    claimed[g] = true;
+    const old = gone[g]!;
+    // As many rows that stay come before it in the old list (all but the g removed before it) as in the new (all but the i added before it), and after the last pair's.
+    if (old - g !== p.at - i || old <= lastOld) return undefined;
+    lastOld = old;
+    pairs.push(old);
+  }
+  const edits: Edit[] = [];
+  for (let g = gone.length - 1; g >= 0; g--) if (!claimed[g]) edits.push({ kind: "removed", index: gone[g]!, oldIndex: gone[g]! });
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i] as { at: number; add: number };
+    const old = pairs[i]!;
+    if (old < 0) edits.push({ kind: "added", index: p.at, newIndex: p.at });
+    else if (oldSigs[old] !== addSigs[p.add]) edits.push({ kind: "changed", index: p.at, from: p.at, oldIndex: old, newIndex: p.at });
+  }
+  return edits;
+}
+
 /** How many of these ascending numbers are below `x`. */
 function below(sorted: readonly number[], x: number): number {
   let lo = 0;

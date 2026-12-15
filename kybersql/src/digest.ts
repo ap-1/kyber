@@ -17,6 +17,9 @@ export type Hash = [hi: number, lo: number];
 const encoder = new TextEncoder();
 let scratch = new Uint8Array(256);
 
+/** The hash `hashOf` last worked out, as its two halves. */
+export const hash = { hi: 0, lo: 0 };
+
 /**
  * A row's hash: its values' text in order, each with its length in front; NULL its own marker.
  *
@@ -26,6 +29,12 @@ let scratch = new Uint8Array(256);
  * objects, and halves of 32 bits need a division for the high product's carry; either costs two to four times as much.
  */
 export function rowHash(row: readonly (string | null)[]): Hash {
+  hashInto(row);
+  return [hash.hi, hash.lo];
+}
+
+/** `rowHash` into `hash`, its two halves, where no array is made for it: the one loop both run. */
+function hashInto(row: readonly (string | null)[]): void {
   let h0 = 0x2325;
   let h1 = 0x8422;
   let h2 = 0x9ce4;
@@ -62,7 +71,8 @@ export function rowHash(row: readonly (string | null)[]): Hash {
       h3 = t3 & 0xffff;
     }
   }
-  return [((h3 << 16) | h2) >>> 0, ((h1 << 16) | h0) >>> 0];
+  hash.hi = ((h3 << 16) | h2) >>> 0;
+  hash.lo = ((h1 << 16) | h0) >>> 0;
 }
 
 const hex = (h: Hash) => h[0].toString(16).padStart(8, "0") + h[1].toString(16).padStart(8, "0");
@@ -84,6 +94,72 @@ function held(row: readonly (string | null)[]): { hash: Hash; hex: string } {
 }
 
 const NONE = hex([0, 0]);
+
+/** A row's values together, in UTF-16 units, up to which it is hashed again where it is needed: below it, hashing costs less than remembering the hash by the row (a WeakMap entry, which every collection walks). */
+export const SHORT_ROW = 256;
+
+/** Whether a row is short: its values' text together under SHORT_ROW. */
+export function short(row: readonly (string | null)[]): boolean {
+  let n = 0;
+  for (let i = 0; i < row.length; i++) {
+    const v = row[i];
+    if (v !== null && v !== undefined && (n += v.length) >= SHORT_ROW) return false;
+  }
+  return true;
+}
+
+/** The hashes of long rows, by their text arrays, as HELD keeps them but without the hex, which the comparison below never makes. */
+const LONG = new WeakMap<readonly (string | null)[], Hash>();
+
+/** Puts a row's hash in `hash`: worked out again for a short row and remembered for a long one, and no array made for it. */
+export function hashOf(row: readonly (string | null)[]): void {
+  if (short(row)) return hashInto(row);
+  let h = LONG.get(row);
+  if (h === undefined) {
+    hashInto(row);
+    LONG.set(row, (h = [hash.hi, hash.lo]));
+  }
+  hash.hi = h[0];
+  hash.lo = h[1];
+}
+
+/** Whether `text` has the hex digits of the 32 bits `x` at `at`, lowercase as the worker writes them. */
+function hexAt(text: string, at: number, x: number): boolean {
+  for (let i = at + 7; i >= at; i--, x >>>= 4) {
+    const d = x & 15;
+    if (text.charCodeAt(i) !== (d < 10 ? 48 + d : 87 + d)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether `text` is the digest of `count` rows whose XOR is `xhi`, `xlo` and whose first and last rows are these: the
+ * string `Digest.ends` writes, compared digit by digit, so that no string is made for a delivery's check.
+ */
+export function digestIs(text: string, count: number, xhi: number, xlo: number, first: readonly (string | null)[] | undefined, last: readonly (string | null)[] | undefined): boolean {
+  let digits = 1;
+  for (let x = count; x >= 10; x = Math.floor(x / 10)) digits++;
+  if (text.length !== digits + 51) return false;
+  for (let i = digits - 1, x = count; i >= 0; i--, x = Math.floor(x / 10)) if (text.charCodeAt(i) !== 48 + (x % 10)) return false;
+  return (
+    text.charCodeAt(digits) === 58 &&
+    hexAt(text, digits + 1, xhi) &&
+    hexAt(text, digits + 9, xlo) &&
+    text.charCodeAt(digits + 17) === 58 &&
+    rowAt(text, digits + 18, count && first) &&
+    text.charCodeAt(digits + 34) === 58 &&
+    rowAt(text, digits + 35, count && last)
+  );
+}
+
+/** Whether `text` has a row's hash at `at`, or 0 for none. */
+function rowAt(text: string, at: number, row: readonly (string | null)[] | undefined | 0): boolean {
+  if (!row) return hexAt(text, at, 0) && hexAt(text, at + 8, 0);
+  hashOf(row);
+  const rhi = hash.hi;
+  const rlo = hash.lo;
+  return hexAt(text, at, rhi) && hexAt(text, at + 8, rlo);
+}
 
 /** The digest a held result is kept with: its rows' XOR, updated row by row. */
 export class Digest {

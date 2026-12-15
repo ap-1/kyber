@@ -8,8 +8,8 @@ import { randomBytes } from "node:crypto";
 import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import type { Endpoint, Stream } from "./https.ts";
-import { Digest } from "./digest.ts";
-import { diff, type Edit, follow, type Script, script, splice, type Splice } from "./diff.ts";
+import { Digest, digestIs, hash, hashOf, short } from "./digest.ts";
+import { diff, type Edit, follow, followSimple, type Placed, type Script, script, splice, type Splice } from "./diff.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -95,6 +95,11 @@ function rowText(row: readonly (string | null)[]): string {
   return text;
 }
 
+/** A row's text as JSON: written again for a short row, which costs less than remembering it, and remembered for a long one, by `rowText`. */
+function textOf(row: readonly (string | null)[]): string {
+  return short(row) ? JSON.stringify(row) : rowText(row);
+}
+
 /** Moves a list kept beside a result's rows as the worker's edits (`script`) move the rows, in place: `adds` are what it holds for the rows added. */
 function placeAll<V>(list: V[], read: Script, adds: readonly V[]): void {
   const splices: Splice<V>[] = [];
@@ -104,6 +109,58 @@ function placeAll<V>(list: V[], read: Script, adds: readonly V[]): void {
     else splices.push({ at: p.from, insert: false }, { at: p.at, insert: true, row: list[p.old]! });
   }
   if (!splice(list, splices)) throw new LiveError("A live query's edits named a row its result does not have");
+}
+
+/**
+ * Whether one body number is past another. Both are an int8 as Postgres prints it, digits with no leading zero, so the
+ * longer is the larger and two of a length compare as text; anything else, by BigInt, as before.
+ */
+function later(a: string, b: string): boolean {
+  if (a.charCodeAt(0) === 45 || b.charCodeAt(0) === 45 || (a.length > 1 && a.charCodeAt(0) === 48) || (b.length > 1 && b.charCodeAt(0) === 48)) return BigInt(a) > BigInt(b);
+  return a.length !== b.length ? a.length > b.length : a > b;
+}
+
+/** Whether a result's own edits take the row at old index `o`: a removal, or a move. */
+function taken(read: Script, o: number): boolean {
+  const { gone, placed } = read;
+  let lo = 0;
+  let hi = gone.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (gone[mid]! < o) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < gone.length && gone[lo] === o) return true;
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i]!;
+    if (!("add" in p) && p.old === o) return true;
+  }
+  return false;
+}
+
+/**
+ * The first row of the list a result's own edits (`script`) leave, read before they are made: the row they place at
+ * index 0, else the first of the rows that stay, which keep their order behind the placed ones.
+ */
+function firstAfter(rows: readonly Text[], read: Script): Text | undefined {
+  const p = read.placed[0];
+  if (p && p.at === 0) return ("add" in p ? read.added[p.add] : rows[p.old]) as Text;
+  for (let o = 0; o < rows.length; o++) if (!taken(read, o)) return rows[o];
+  return undefined;
+}
+
+/** The last row of the `count` the edits leave, read before they are made, as `firstAfter` reads the first. */
+function lastAfter(rows: readonly Text[], read: Script, count: number): Text | undefined {
+  const p = read.placed[read.placed.length - 1];
+  if (p && p.at === count - 1) return ("add" in p ? read.added[p.add] : rows[p.old]) as Text;
+  for (let o = rows.length - 1; o >= 0; o--) if (!taken(read, o)) return rows[o];
+  return undefined;
+}
+
+/** A proof's text, which #applyPage parses only when it comes to it. */
+const unread = Symbol("unread");
+interface Unread {
+  [unread]: string;
 }
 
 /** Whether a result's columns are a typed query's, by count and name in order: then each value is the column's it was typed for. */
@@ -264,6 +321,12 @@ const WHOLE_MISMATCHES = 3;
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
+/**
+ * Which path a page of deliveries takes, read as each is taken: `#applyPage`, or `#applyBefore`, the general path it
+ * specializes, which only the tests and kybersql/bench/delivery.ts choose, to hold the two against each other.
+ */
+export const delivery = { fast: true };
+
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
   override name = "LiveError";
@@ -354,6 +417,46 @@ export interface LiveQuery<T, L extends boolean = ListOf<T>> extends AsyncIterab
   close(): Promise<void>;
 }
 
+/** The latest transactions named, as many as it keeps, each once: the oldest goes when another comes. */
+export class Named {
+  readonly #set = new Set<string>();
+  /** The same transactions in the order they came, a ring from `#oldest`. */
+  #came: string[] = [];
+  #oldest = 0;
+  readonly #keeps: number;
+
+  constructor(keeps: number) {
+    this.#keeps = keeps;
+  }
+
+  has(txid: string): boolean {
+    return this.#set.has(txid);
+  }
+
+  clear(): void {
+    this.#set.clear();
+    this.#came = [];
+    this.#oldest = 0;
+  }
+
+  add(txid: string): void {
+    if (this.#set.has(txid)) return;
+    this.#set.add(txid);
+    if (this.#set.size <= this.#keeps) {
+      this.#came.push(txid);
+      return;
+    }
+    // The set's first is the oldest, which its iterator finds by walking past every entry deleted before it. The newest takes its place in the ring.
+    if (delivery.fast) this.#set.delete(this.#came[this.#oldest]!);
+    else this.#set.delete(this.#set.values().next().value!);
+    this.#came[this.#oldest] = txid;
+    this.#oldest = (this.#oldest + 1) % this.#came.length;
+  }
+}
+
+/** How many handles of this process are returning their first result: while none is, a publication need not look for one to wait for. */
+let openingHandles = 0;
+
 /**
  * The live query behind the handle `watch()` gives: the methods its subscription calls are not the
  * handle's. Handles of one shared subscription each have their own rows, events and readers.
@@ -386,6 +489,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   #held: (() => void)[] | undefined;
   /** Settles once what was held has been delivered. */
   #out: Promise<void> | undefined;
+  /** Whether `openingHandles` counts it: from its first result until it is out, or until it closes and so leaves its subscription. */
+  #counted = false;
   /** Settles once the first result is in, or the live query failed or closed before it. */
   readonly ready: Promise<LiveQuery<T>>;
 
@@ -550,6 +655,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#runsAt = runsAt;
     this.#repairsAt = repairsAt;
     this.#held = [];
+    if (!this.#closed) this.#count(true);
     const check = this.#statement.check;
     if (!check) return this.#open();
     // Its parameters' types are checked: until then nothing of it is out, and a change they make it miss is never shown.
@@ -579,12 +685,19 @@ class LiveHandle<T> implements LiveQuery<T> {
         const held = this.#held!;
         this.#held = undefined;
         this.#out = undefined;
+        this.#count(false);
         for (const f of held) if (!this.#closed) f();
         resolve();
       }),
     );
     this.#settle?.resolve(this);
     this.#settle = undefined;
+  }
+
+  #count(opening: boolean): void {
+    if (opening === this.#counted) return;
+    this.#counted = opening;
+    openingHandles += opening ? 1 : -1;
   }
 
   /**
@@ -709,6 +822,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     if (this.#closed) return;
     this.#stop();
     this.#closed = true;
+    this.#count(false);
     this.#unlisten?.();
     this.#settle?.reject(new LiveError("The live query closed before its first result"));
     this.#settle = undefined;
@@ -779,6 +893,30 @@ interface Fresh {
   shared?: unknown[] | undefined;
 }
 
+/** The rows a result's own edits place, in their new order, which #handFast takes each edit's new row from: their text, where they are (`placed`), and, decoded once for the subscription, the rows the one handle there is may take. */
+interface Placing {
+  rows: Text[];
+  placed: readonly Placed[];
+  shared: unknown[];
+}
+
+/** No identity for an event: #hand's keyOf gave `{}`, which spread nothing. */
+const NO_KEY = Symbol("no key");
+
+/** An event's identity as #hand's keyOf gives it: the key option's value, else the key columns' values of a row that is an object, else NO_KEY. */
+function keyFor(row: unknown, key: ((row: never) => unknown) | undefined, names: readonly string[] | undefined): unknown {
+  if (key) return key(row as never);
+  if (names && row !== null && typeof row === "object") return Object.fromEntries(names.map((c) => [c, (row as Record<string, unknown>)[c]]));
+  return NO_KEY;
+}
+
+/** Whether two lists of identities are the same, item by item. */
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /** The handles of a subscription whose `key` is one function, or none: one set of row identities, so one set of edits. */
 interface Group {
   ids: string[];
@@ -809,7 +947,7 @@ class Subscription<T> {
   /** Why it failed. */
   error: unknown;
   /** The transactions deliveries named, the latest thousand. */
-  named = new Set<string>();
+  readonly named = new Named(1000);
   /** How many times its result was found not to be the worker's, and made again. */
   repairs = 0;
   /** How many whole results in a row had another digest than the worker's. */
@@ -838,10 +976,7 @@ class Subscription<T> {
   }
 
   saw(txids: readonly string[]): void {
-    for (const t of txids) {
-      this.named.add(t);
-      if (this.named.size > 1000) this.named.delete(this.named.values().next().value!);
-    }
+    for (const t of txids) this.named.add(t);
   }
 
   /** Every handle it serves, started or not. */
@@ -1312,7 +1447,7 @@ export class LiveManager {
           channel,
           stream,
           (sub, e) => this.#fail(sub, e),
-          (sub, run, txids, resynced, read) => this.#receive(sub, run, txids, resynced, read),
+          (sub, run, txids, resynced, read, fast) => this.#receive(sub, run, txids, resynced, read, fast),
           (install) => this.#publish(install),
           () => this.#wake(),
           this.#elsewhere && !this.#onMain ? nudge : undefined,
@@ -1339,10 +1474,11 @@ export class LiveManager {
     return this.#starting;
   }
 
-  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined): void {
+  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast = false): void {
     if (sub.closed) return;
     try {
-      this.#deliver(sub, run, txids, resynced, read);
+      if (fast) this.#deliverFast(sub, run, txids, resynced, read);
+      else this.#deliver(sub, run, txids, resynced, read);
     } catch (e) {
       this.#fail(sub, e);
       return;
@@ -1628,8 +1764,8 @@ export class LiveManager {
       claimed.add(m.old);
     }
     let text = prev.text;
-    for (const o of read.gone) text -= prev.sigs[o]!.length;
-    for (const sig of addSigs) text += sig.length;
+    for (let g = 0; g < read.gone.length; g++) text -= prev.sigs[read.gone[g]!]!.length;
+    for (let a = 0; a < addSigs.length; a++) text += addSigs[a]!.length;
     // A group with no key of any kind holds the result's own `sigs` as its identities: each list moves once.
     for (const m of classes) placeAll(m.ids, read, m.adds);
     if (!classes.some((m) => m.ids === prev.sigs)) placeAll(prev.sigs, read, addSigs);
@@ -1643,6 +1779,168 @@ export class LiveManager {
       group.ids = m.ids;
       this.#handAll(sub, group, next, m.edits, fresh, sole, false, columns, txids, false);
     }
+  }
+
+  /**
+   * #deliver for edits #take took, with less work: a list whose statement decodes each row alone follows them in
+   * #followFast; anything else is #deliver's.
+   */
+  #deliverFast<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean, read?: Script): void {
+    const prev = sub.state;
+    if (!read || !prev?.list || !sub.started || resynced || !sub.statement.rowwise || prev.fields !== run.fields) return this.#deliver(sub, run, txids, resynced, read);
+    const typed = sub.statement.typed;
+    if (typed && !sameColumns(run.fields, typed.names)) throw new LiveError(staleColumns(run.fields, typed.names));
+    sub.saw(txids);
+    this.#followFast(sub, prev, run, read, txids);
+  }
+
+  /**
+   * #follow with less work: the rows the edits place decoded once, as there, and the handles' edits from
+   * `followSimple` where it makes them, else `follow`; no map, set or closure for the groups, which are
+   * usually one.
+   */
+  #followFast<T>(sub: Subscription<T>, prev: State<T>, run: Run, read: Script, txids: string[]): void {
+    const added = read.added as Text[];
+    const placed = read.placed;
+    const addSigs: string[] = [];
+    for (let a = 0; a < added.length; a++) addSigs.push(prev.shape + textOf(added[a]!));
+    const placedRows: Text[] = [];
+    for (let i = 0; i < placed.length; i++) placedRows.push(run.rows[placed[i]!.at]!);
+    const decoded = sub.statement.decode(placedRows, run.fields);
+    if (!Array.isArray(decoded) || decoded.length !== placedRows.length) throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
+    const fresh: Placing = { rows: placedRows, placed, shared: decoded };
+    // One handle alone may have the rows decoded for the subscription: nothing else holds them. Read before any key ends a handle.
+    const alone = sub.groups.size === 1;
+    let sole = false;
+    const columns = keyColumns(sub.statement.key, run.fields);
+    type Made = { old: string[]; adds: string[]; edits: Edit[]; ids: string[] };
+    // Each group's class, in the order of the groups: groups whose identities were one list share its edits while their keys agree on the rows added.
+    const groups: Group[] = [];
+    const made: Made[] = [];
+    const classes: Made[] = [];
+    for (const k of sub.groups.keys()) {
+      const group = sub.groups.get(k)!;
+      const key = k as ((row: never) => unknown) | undefined;
+      if (alone) sole = group.handles.size === 1;
+      let adds: string[];
+      try {
+        if (key) {
+          adds = [];
+          for (let i = 0; i < placed.length; i++) if ("add" in placed[i]!) adds.push(identity(key(decoded[i] as never)));
+        } else if (columns) {
+          adds = [];
+          for (let a = 0; a < added.length; a++) adds.push(JSON.stringify(columns.map((c) => added[a]![c])));
+        } else adds = addSigs;
+      } catch (e) {
+        // The handles' own `key` threw: theirs alone end.
+        for (const h of [...group.handles]) this.drop(sub, h, e);
+        continue;
+      }
+      let m: Made | undefined;
+      for (let c = 0; c < classes.length; c++)
+        if (classes[c]!.old === group.ids && sameIds(classes[c]!.adds, adds)) {
+          m = classes[c];
+          break;
+        }
+      if (!m) {
+        const edits = followSimple(group.ids, prev.sigs, read.gone, placed, adds, addSigs) ?? follow(group.ids, prev.sigs, read.gone, placed, adds, addSigs, run.rows.length);
+        classes.push((m = { old: group.ids, adds, edits, ids: group.ids }));
+      }
+      groups.push(group);
+      made.push(m);
+    }
+    // Each list of identities moves as the result's rows do, in place for the first class that had it, a copy for any other.
+    for (let c = 1; c < classes.length; c++)
+      for (let d = 0; d < c; d++)
+        if (classes[d]!.old === classes[c]!.old) {
+          classes[c]!.ids = classes[c]!.old.slice();
+          break;
+        }
+    let text = prev.text;
+    for (const o of read.gone) text -= prev.sigs[o]!.length;
+    for (const sig of addSigs) text += sig.length;
+    // A group with no key of any kind holds the result's own `sigs` as its identities: each list moves once.
+    let sigsMoved = false;
+    for (let c = 0; c < classes.length; c++) {
+      const m = classes[c]!;
+      placeAll(m.ids, read, m.adds);
+      if (m.ids === prev.sigs) sigsMoved = true;
+    }
+    if (!sigsMoved) placeAll(prev.sigs, read, addSigs);
+    const next: State<T> = { rows: run.rows, fields: run.fields, value: undefined, sigs: prev.sigs, shape: prev.shape, text, list: true };
+    sub.state = next;
+    sub.canon = undefined;
+    sub.frozen = undefined;
+    for (let g = 0; g < groups.length; g++) {
+      const group = groups[g]!;
+      const m = made[g]!;
+      group.ids = m.ids;
+      if (m.edits.length === 0) continue;
+      for (const h of group.handles) {
+        try {
+          this.#handFast(sub, h, next, m.edits, fresh, sole, columns, txids);
+        } catch (e) {
+          this.drop(sub, h, e);
+        }
+      }
+    }
+  }
+
+  /**
+   * #hand for edits #followFast made: its events, with rows decoded for it alone (removed and previous rows are the
+   * ones it held), and its rows brought to the new result. Each edit's new row is found by walking the placed rows,
+   * whose new indexes rise as the edits' do.
+   */
+  #handFast<T>(sub: Subscription<T>, h: LiveHandle<T>, next: State<T>, edits: Edit[], fresh: Placing, sole: boolean, columns: number[] | undefined, named: readonly string[]): void {
+    // The handle's own, as each subscription's were.
+    const txids = named.slice();
+    const some = sole ? fresh.shared : (sub.statement.decode(fresh.rows, next.fields) as unknown[]);
+    const key = h.key;
+    const names = columns && sub.statement.key;
+    const rows = h.current as unknown[];
+    // The rows each edit puts in, in the edits' order, and then every splice at once. A row that only moved keeps the object it was.
+    const puts: unknown[] = [];
+    const splices: Splice<unknown>[] = [];
+    let j = 0;
+    for (let i = 0; i < edits.length; i++) {
+      const e = edits[i]!;
+      if (e.kind === "removed") {
+        puts.push(undefined);
+        splices.push({ at: e.index, insert: false });
+        continue;
+      }
+      let row: unknown;
+      if (e.kind === "changed" && e.same) row = rows[e.oldIndex];
+      else {
+        while (fresh.placed[j]!.at !== e.newIndex) j++;
+        row = some[j];
+      }
+      puts.push(row);
+      if (e.kind === "added") splices.push({ at: e.index, insert: true, row });
+      else splices.push({ at: e.from, insert: false }, { at: e.index, insert: true, row });
+    }
+    const removed = splice(rows, splices)!;
+    const events: LiveEvent<T>[] = [];
+    let gone = 0;
+    for (let i = 0; i < edits.length; i++) {
+      const e = edits[i]!;
+      const row = puts[i];
+      // The row's identity, where the result has one: the key option's value, else the key columns' values; as #hand's keyOf spread it.
+      if (e.kind === "removed") {
+        const old = removed[gone++];
+        const k = keyFor(old, key, names);
+        events.push((k === NO_KEY ? { kind: "removed", row: old, oldIndex: e.index, txids } : { kind: "removed", row: old, oldIndex: e.index, key: k, txids }) as LiveEvent<T>);
+      } else if (e.kind === "added") {
+        const k = keyFor(row, key, names);
+        events.push((k === NO_KEY ? { kind: "added", row, newIndex: e.index, txids } : { kind: "added", row, newIndex: e.index, key: k, txids }) as LiveEvent<T>);
+      } else {
+        const previous = removed[gone++];
+        const k = keyFor(row, key, names);
+        events.push((k === NO_KEY ? { kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, txids } : { kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, key: k, txids }) as LiveEvent<T>);
+      }
+    }
+    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced: false }, { rows: next.sigs.length, text: next.text }, rows);
+    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced: false } satisfies LiveTrace);
   }
 
   /** A group's handles' delivery, each that a handler of another has not closed or ended by now; none where nothing changed. */
@@ -1873,8 +2171,8 @@ class Server {
   #partial: [string, string, Record<string, unknown>][] = [];
   readonly #link: Link;
   readonly #fail: (sub: Subscription<any>, e: unknown) => void;
-  /** Hands a subscription its result, with the worker's edits as `script` reads them where it came as edits to the last. */
-  readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void;
+  /** Hands a subscription its result, with the worker's edits as `script` reads them where it came as edits to the last, and `fast` where #take took them. */
+  readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast?: boolean) => void;
   readonly #wake: () => void;
   /** This client's channel: a random 63-bit number its results are written under. */
   readonly channel: string;
@@ -1944,7 +2242,7 @@ class Server {
     channel: string,
     stream: Stream | undefined,
     fail: (sub: Subscription<any>, e: unknown) => void,
-    deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void,
+    deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast?: boolean) => void,
     publish: (install: () => void) => void,
     wake: () => void,
     nudge?: () => Promise<unknown>,
@@ -2061,61 +2359,190 @@ class Server {
    * be text now and decoded later, which would read as changed rows.
    */
   #apply(rows: [string, string, string][], h: PgHandle, epoch: string): Promise<void> {
-    const next = this.#applying.then(async () => {
+    // Which path a page takes is read as it is taken.
+    const next = this.#applying.then(() => (delivery.fast ? this.#applyPage(rows, h, epoch) : this.#applyBefore(rows, h, epoch)));
+    this.#applying = next.catch(() => {});
+    return next;
+  }
+
+  /** The general path, as #apply took every page before `#applyPage`, which takes each step with less work: test/delivery-paths.test.ts holds the two against each other. */
+  async #applyBefore(rows: [string, string, string][], h: PgHandle, epoch: string): Promise<void> {
+    if (epoch !== this.#epoch) return;
+    // What an earlier read already brought (each read returns bodies in order, from the last it acknowledged) is left out.
+    const fresh = rows.filter(([seq, id]) => id === "0" || id === "-1" || BigInt(seq) > BigInt(this.#after));
+    const bodies: [string, string, Record<string, unknown>][] = [];
+    // Each body this page carried by its number, parsed once, for the aliases that name it.
+    const carried = new Map<string, Record<string, unknown>>();
+    for (const [seq, id, text] of fresh) {
+      const body = JSON.parse(text) as Record<string, unknown>;
+      if (id !== "-2") {
+        bodies.push([seq, id, body]);
+        if (id !== "0" && id !== "-1") carried.set(seq, body);
+        continue;
+      }
+      // Subscriptions whose bodies were another's this publication carried, word for word but their numbers:
+      // "<seq> <sub>:<n> <sub>:<n>;<seq> …", each run after the body it names.
+      const at = bodies.length;
+      for (const run of (body.same as string).split(";")) {
+        const [same, ...subs] = run.split(" ");
+        for (const each of subs) {
+          const [sub, n] = each.split(":") as [string, string];
+          bodies.push([seq, sub, { same, n: Number(n), continues: true }]);
+        }
+      }
+      if (bodies.length > at && body.continues !== true) delete bodies[bodies.length - 1]![2].continues;
+    }
+    // Each gets the body it names, on this page or one before it, under its own number and with its own place in the
+    // publication. They share that body's values: nothing changes an edit's rows, and a whole result's rows are copied
+    // as #receive takes them, since the held rows are changed in place.
+    const named = new Map<string, Record<string, unknown> | undefined>();
+    for (const [i, [seq, id, alias]] of bodies.entries()) {
+      if (typeof alias.same !== "string") continue;
+      let base = named.get(alias.same);
+      if (!named.has(alias.same)) {
+        const found = carried.get(alias.same) ?? this.#partial.find(([s]) => s === alias.same)?.[2];
+        if (found && typeof found.same !== "string") {
+          const { continues: _, ...rest } = found;
+          base = rest;
+        }
+        named.set(alias.same, base);
+      }
+      const continues = alias.continues === true ? { continues: true } : {};
+      bodies[i] = [seq, id, base ? { ...base, n: alias.n, ...continues } : { lost: true, ...continues }];
+    }
+    // The worker can write a subscription's first body before this client reads the reply to the
+    // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
+    // being made, rather than being taken for a dropped one's and lost: within a bound, so that
+    // a pool every connection of which waits here can still make them.
+    if (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
+      await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
+    }
+    if (bodies.some(([, id]) => id !== "0" && id !== "-1")) {
+      this.#heard = true;
+      this.#makingUntil = undefined;
+    }
+    for (const [, id, body] of bodies) {
+      const sub = this.#byId.get(id);
+      if (!sub || !Array.isArray(body.cols)) continue;
+      const fields = (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 }));
+      try {
+        await sub.statement.learn?.(fields, h, false);
+      } catch (e) {
+        // The connection went, as close() ends the listener's: nothing of this read is applied, so the caller reads it again.
+        if (transient(e)) throw e;
+        this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
+      }
+    }
+    for (const [seq, id, original] of bodies) {
+      // Type loading and a handle's first turn can both yield to a subscription on a
+      // replacement worker. Its sequence and publication start over.
       if (epoch !== this.#epoch) return;
+      if (id === "-1") {
+        this.#prove(original);
+        continue;
+      }
+      if (id === "0") {
+        this.#receive(seq, id, original);
+        continue;
+      }
+      // A publication can span several reads. Acknowledge each page, but install nothing
+      // until the worker's last body for this channel under that snapshot.
+      this.#after = seq;
+      this.#partial.push([seq, id, original]);
+      if (original.continues === true) continue;
+      const publication = this.#partial;
+      this.#partial = [];
+      // A handle still returning its initialData holds back the whole publication, not just
+      // its own handlers. A handler on another handle can read its data too.
+      const opening: Promise<void>[] = [];
+      for (const [, key] of publication) {
+        const sub = this.#byId.get(key);
+        if (sub) for (const handle of sub.handles()) if (handle.opening) opening.push(handle.opening);
+      }
+      if (opening.length) await Promise.all(opening);
+      if (epoch !== this.#epoch) return;
+      this.#publish(() => {
+        for (const [number, key, raw] of publication) {
+          const body = faults.body ? faults.body(Number(key), raw) : raw;
+          if (body !== null) this.#receive(number, key, body);
+        }
+      });
+    }
+    this.#wake();
+  }
+
+  /**
+   * #applyBefore's page with less work: body numbers compared as text, the aliases and the columns' types looked at
+   * only where the page has them, and each subscription's edits taken by #take.
+   */
+  #applyPage(rows: [string, string, string][], h: PgHandle, epoch: string): Promise<void> | undefined {
+    if (epoch !== this.#epoch) return;
+    const bodies: [string, string, Record<string, unknown>][] = [];
+    // Each body this page carried by its number, for the aliases that name it: made at the page's first alias.
+    let carried: Map<string, Record<string, unknown>> | undefined;
+    let subs = false;
+    let wholes = false;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      const seq = row[0];
+      const id = row[1];
+      const text = row[2];
       // What an earlier read already brought (each read returns bodies in order, from the last it acknowledged) is left out.
-      const fresh = rows.filter(([seq, id]) => id === "0" || id === "-1" || BigInt(seq) > BigInt(this.#after));
-      const bodies: [string, string, Record<string, unknown>][] = [];
-      // Each body this page carried by its number, parsed once, for the aliases that name it.
-      const carried = new Map<string, Record<string, unknown>>();
-      for (const [seq, id, text] of fresh) {
-        const body = JSON.parse(text) as Record<string, unknown>;
-        if (id !== "-2") {
-          bodies.push([seq, id, body]);
-          if (id !== "0" && id !== "-1") carried.set(seq, body);
-          continue;
+      if (id !== "0" && id !== "-1" && !later(seq, this.#after)) continue;
+      // A proof is read in its turn, after the publications before it are installed: nothing before it needs it.
+      if (id === "-1") {
+        bodies.push([seq, id, { [unread]: text } as Unread as unknown as Record<string, unknown>]);
+        continue;
+      }
+      const body = JSON.parse(text) as Record<string, unknown>;
+      if (id !== "-2") {
+        bodies.push([seq, id, body]);
+        if (id !== "0" && id !== "-1") {
+          subs = true;
+          if (Array.isArray(body.cols)) wholes = true;
+          carried?.set(seq, body);
         }
-        // Subscriptions whose bodies were another's this publication carried, word for word but their numbers:
-        // "<seq> <sub>:<n> <sub>:<n>;<seq> …", each run after the body it names.
-        const at = bodies.length;
-        for (const run of (body.same as string).split(";")) {
-          const [same, ...subs] = run.split(" ");
-          for (const each of subs) {
-            const [sub, n] = each.split(":") as [string, string];
-            bodies.push([seq, sub, { same, n: Number(n), continues: true }]);
-          }
+        continue;
+      }
+      if (!carried) {
+        carried = new Map();
+        for (const [s, b, parsed] of bodies) if (b !== "0" && b !== "-1") carried.set(s, parsed);
+      }
+      const at = bodies.length;
+      for (const run of (body.same as string).split(";")) {
+        const [same, ...named] = run.split(" ");
+        for (const each of named) {
+          const [sub, n] = each.split(":") as [string, string];
+          bodies.push([seq, sub, { same, n: Number(n), continues: true }]);
+          subs = true;
         }
-        if (bodies.length > at && body.continues !== true) delete bodies[bodies.length - 1]![2].continues;
       }
-      // Each gets the body it names, on this page or one before it, under its own number and with its own place in the
-      // publication. They share that body's values: nothing changes an edit's rows, and a whole result's rows are copied
-      // as #receive takes them, since the held rows are changed in place.
-      const named = new Map<string, Record<string, unknown> | undefined>();
-      for (const [i, [seq, id, alias]] of bodies.entries()) {
-        if (typeof alias.same !== "string") continue;
-        let base = named.get(alias.same);
-        if (!named.has(alias.same)) {
-          const found = carried.get(alias.same) ?? this.#partial.find(([s]) => s === alias.same)?.[2];
-          if (found && typeof found.same !== "string") {
-            const { continues: _, ...rest } = found;
-            base = rest;
-          }
-          named.set(alias.same, base);
-        }
-        const continues = alias.continues === true ? { continues: true } : {};
-        bodies[i] = [seq, id, base ? { ...base, n: alias.n, ...continues } : { lost: true, ...continues }];
-      }
-      // The worker can write a subscription's first body before this client reads the reply to the
-      // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
-      // being made, rather than being taken for a dropped one's and lost: within a bound, so that
-      // a pool every connection of which waits here can still make them.
-      if (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
-        await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
-      }
-      if (bodies.some(([, id]) => id !== "0" && id !== "-1")) {
-        this.#heard = true;
-        this.#makingUntil = undefined;
-      }
+      if (bodies.length > at && body.continues !== true) delete bodies[bodies.length - 1]![2].continues;
+    }
+    // As #applyBefore gives each alias the body it names; an alias can name a whole result.
+    if (carried) {
+      this.#resolve(bodies, carried);
+      wholes = true;
+    }
+    // Most pages wait for nothing: they are taken now, with no promise made for them.
+    if (wholes || (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id)))) return this.#applyWaiting(bodies, subs, wholes, h, epoch);
+    if (subs) {
+      this.#heard = true;
+      this.#makingUntil = undefined;
+    }
+    return this.#install(bodies, 0, epoch);
+  }
+
+  /** The rest of a page that waits first, as #applyBefore does: for the subscriptions being made, and for its whole results' columns' types. */
+  async #applyWaiting(bodies: [string, string, Record<string, unknown>][], subs: boolean, wholes: boolean, h: PgHandle, epoch: string): Promise<void> {
+    if (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
+      await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
+    }
+    if (subs) {
+      this.#heard = true;
+      this.#makingUntil = undefined;
+    }
+    if (wholes)
       for (const [, id, body] of bodies) {
         const sub = this.#byId.get(id);
         if (!sub || !Array.isArray(body.cols)) continue;
@@ -2128,53 +2555,94 @@ class Server {
           this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
         }
       }
-      for (const [seq, id, original] of bodies) {
-        // Type loading and a handle's first turn can both yield to a subscription on a
-        // replacement worker. Its sequence and publication start over.
-        if (epoch !== this.#epoch) return;
-        if (id === "-1") {
-          if (original.epoch === this.#epoch && typeof original.serial === "string" && !this.#expired(original.told as number) && original.told === this.#told && BigInt(original.serial) > this.#serial) {
-            this.#serial = BigInt(original.serial);
-            this.#newest = BigInt(original.newest as string);
-            this.#mask = BigInt(original.mask as string);
-            this.#except = new Set(original.except as string[]);
-            this.#proving = true;
-            if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
-            faults.progress?.(this.#newest, this.#mask);
-          }
-          continue;
-        }
-        if (id === "0") {
-          this.#receive(seq, id, original);
-          continue;
-        }
-        // A publication can span several reads. Acknowledge each page, but install nothing
-        // until the worker's last body for this channel under that snapshot.
-        this.#after = seq;
-        this.#partial.push([seq, id, original]);
-        if (original.continues === true) continue;
-        const publication = this.#partial;
-        this.#partial = [];
-        // A handle still returning its initialData holds back the whole publication, not just
-        // its own handlers. A handler on another handle can read its data too.
-        const opening: Promise<void>[] = [];
+    return this.#install(bodies, 0, epoch);
+  }
+
+  /**
+   * A page's bodies from `from` on, in order, each publication installed once its last body is in, as #applyBefore
+   * installs them: a promise only where one waits for a handle still returning its first result.
+   */
+  #install(bodies: [string, string, Record<string, unknown>][], from: number, epoch: string): Promise<void> | undefined {
+    for (let i = from; i < bodies.length; i++) {
+      const entry = bodies[i]!;
+      const seq = entry[0];
+      const id = entry[1];
+      const original = entry[2];
+      if (epoch !== this.#epoch) return;
+      if (id === "-1") {
+        this.#prove(JSON.parse((original as unknown as Unread)[unread]) as Record<string, unknown>);
+        continue;
+      }
+      if (id === "0") {
+        this.#receive(seq, id, original);
+        continue;
+      }
+      this.#after = seq;
+      this.#partial.push([seq, id, original]);
+      if (original.continues === true) continue;
+      const publication = this.#partial;
+      this.#partial = [];
+      // A handle still returning its initialData holds back the whole publication: looked for only while one is.
+      if (openingHandles > 0) {
+        const waits: Promise<void>[] = [];
         for (const [, key] of publication) {
           const sub = this.#byId.get(key);
-          if (sub) for (const handle of sub.handles()) if (handle.opening) opening.push(handle.opening);
+          if (sub) for (const handle of sub.handles()) if (handle.opening) waits.push(handle.opening);
         }
-        if (opening.length) await Promise.all(opening);
-        if (epoch !== this.#epoch) return;
-        this.#publish(() => {
-          for (const [number, key, raw] of publication) {
-            const body = faults.body ? faults.body(Number(key), raw) : raw;
-            if (body !== null) this.#receive(number, key, body);
-          }
-        });
+        if (waits.length)
+          return Promise.all(waits).then(() => {
+            if (epoch !== this.#epoch) return;
+            this.#publish(() => this.#takeAll(publication));
+            return this.#install(bodies, i + 1, epoch);
+          });
       }
-      this.#wake();
-    });
-    this.#applying = next.catch(() => {});
-    return next;
+      this.#publish(() => this.#takeAll(publication));
+    }
+    this.#wake();
+    return undefined;
+  }
+
+  /** A publication's bodies, each to #take, as the test's faults leave them. */
+  #takeAll(publication: [string, string, Record<string, unknown>][]): void {
+    for (let p = 0; p < publication.length; p++) {
+      const entry = publication[p]!;
+      const raw = entry[2];
+      const body = faults.body ? faults.body(Number(entry[1]), raw) : raw;
+      if (body !== null) this.#take(entry[0], entry[1], body);
+    }
+  }
+
+  /** Gives each alias among `bodies` the body it names, as #applyBefore does: on this page (`carried`) or one before it. */
+  #resolve(bodies: [string, string, Record<string, unknown>][], carried: Map<string, Record<string, unknown>>): void {
+    const named = new Map<string, Record<string, unknown> | undefined>();
+    for (let i = 0; i < bodies.length; i++) {
+      const [seq, id, alias] = bodies[i]!;
+      if (typeof alias.same !== "string") continue;
+      let base = named.get(alias.same);
+      if (!named.has(alias.same)) {
+        const found = carried.get(alias.same) ?? this.#partial.find(([s]) => s === alias.same)?.[2];
+        if (found && typeof found.same !== "string") {
+          const { continues: _, ...rest } = found;
+          base = rest;
+        }
+        named.set(alias.same, base);
+      }
+      const continues = alias.continues === true ? { continues: true } : {};
+      bodies[i] = [seq, id, base ? { ...base, n: alias.n, ...continues } : { lost: true, ...continues }];
+    }
+  }
+
+  /** A proof of the worker's, taken where it is newer than the last and of this worker and lease. */
+  #prove(proof: Record<string, unknown>): void {
+    if (proof.epoch === this.#epoch && typeof proof.serial === "string" && !this.#expired(proof.told as number) && proof.told === this.#told && BigInt(proof.serial) > this.#serial) {
+      this.#serial = BigInt(proof.serial);
+      this.#newest = BigInt(proof.newest as string);
+      this.#mask = BigInt(proof.mask as string);
+      this.#except = new Set(proof.except as string[]);
+      this.#proving = true;
+      if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
+      faults.progress?.(this.#newest, this.#mask);
+    }
   }
 
   /** An await begins: from the listener's next read, until a few proofs have come with none, a proof is a reason to return. */
@@ -2599,6 +3067,58 @@ class Server {
     const resynced = sub.resync;
     sub.resync = false;
     this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced, read);
+  }
+
+  /**
+   * #receive for edits in the worker's order to a result this client holds, with less work: the digest checked
+   * against the rows the edits would leave before any changes, with no string made for it, then the held rows
+   * changed in place, moves among them. Every other body, and edits in another order, #receive takes.
+   */
+  #take(seq: string, id: string, body: Record<string, unknown>): void {
+    const sub = id === "0" ? undefined : this.#byId.get(id);
+    const held = sub && this.#rows.get(sub);
+    const raw = body.edits;
+    if (!sub || !held || !Array.isArray(raw) || body.lost === true || body.warning || typeof body.error === "string" || Array.isArray(body.cols)) return this.#receive(seq, id, body);
+    const n = typeof body.n === "number" ? body.n : undefined;
+    // Edits apply to the result the body before them left: one missed, or seen twice, and they do not.
+    if (n !== undefined && held.n !== undefined && n !== held.n + 1) return this.#receive(seq, id, body);
+    const read = script(raw as Edits, held.rows.length);
+    if (!read) return this.#receive(seq, id, body);
+    if (later(seq, this.#after)) this.#after = seq;
+    const txids = (body.txids as string[]) ?? [];
+    const { gone, placed } = read;
+    const added = read.added as Text[];
+    // A decode that returns the rows it is given made them the first result's frozen `initialData`, which stays as it was.
+    const rows = Object.isFrozen(held.rows) ? held.rows.slice() : held.rows;
+    let xhi = held.digest.hi;
+    let xlo = held.digest.lo;
+    for (let g = 0; g < gone.length; g++) {
+      hashOf(rows[gone[g]!]!);
+      xhi = (xhi ^ hash.hi) >>> 0;
+      xlo = (xlo ^ hash.lo) >>> 0;
+    }
+    for (let a = 0; a < added.length; a++) {
+      hashOf(added[a]!);
+      xhi = (xhi ^ hash.hi) >>> 0;
+      xlo = (xlo ^ hash.lo) >>> 0;
+    }
+    const count = rows.length - gone.length + added.length;
+    if (typeof body.digest === "string" && !digestIs(body.digest, count, xhi, xlo, firstAfter(rows, read), lastAfter(rows, read, count))) return this.#repair(sub);
+    placeAll(rows, read, added);
+    held.rows = rows;
+    held.n = n;
+    held.digest.hi = xhi;
+    held.digest.lo = xlo;
+    sub.wholeMismatches = 0;
+    if (!sub.started || sub.resync) {
+      sub.named.clear();
+      this.#admitted.set(sub, this.#serial);
+      if (this.#asked) this.#unplaced.delete(sub);
+      else this.#unplaced.add(sub);
+    }
+    const resynced = sub.resync;
+    sub.resync = false;
+    this.#deliver(sub, { rows, fields: held.fields }, txids, resynced, read, true);
   }
 
   /** When each subscription was last warned about, so that a query slow at every rerun warns once a minute. */
