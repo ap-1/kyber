@@ -699,7 +699,7 @@ describe("one rerun per shared query", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number; pass_gap_ms: number; gap_waits: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number; scrubs: number; pass_gap_ms: number; gap_waits: number };
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
@@ -777,7 +777,10 @@ describe("one rerun per shared query", { skip }, () => {
       await live.sync();
       const b = await server();
       assert.ok(b.gap_waits > a.gap_waits, "the burst's passes waited for more");
-      assert.ok(b.batches - a.batches < 40, `300 commits in ${b.batches - a.batches} batches`);
+      // The batches that took the commits in: a scrub, a batch of its own, checks what the path built in the worker's spare time, which the gap does not
+      // govern, and a slower runner leaves more of. 17 to 19 of about 35 here with the gap, and 180 of about 340 without it.
+      const took = b.batches - b.scrubs - (a.batches - a.scrubs);
+      assert.ok(took < 40, `300 commits in ${took} batches, besides ${b.scrubs - a.scrubs} scrubs`);
       await sameAsRun(live.data, sql, text);
     } finally {
       await opened?.close();
