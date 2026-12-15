@@ -137,6 +137,24 @@ jobs:
             /tmp/kyber-cluster-*.log
             extension/test/regression.diffs
 
+  typecheck:
+    # The driver's types, which no other job here checks: a test that reads a field its type lacks runs, and only tsc refuses it. Two such commits reached main on 2026-12-15.
+    name: The driver's types
+    needs: tested
+    if: needs.tested.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - run: nub install --frozen-lockfile && nub run typecheck
+        working-directory: kybersql
+
   neon:
     # Neon's own changes to Postgres, on its public storage and compute images (scripts/neon.py): the extension built against Neon's fork of 17.5, which predates GetXLogInsertEndRecPtr(), its regression suite on a Neon primary, its install by a user's role through the trusted control file, and a live query on a Neon read replica, whose decoding Neon's WAL reader would hold forever.
     name: Neon's compute
