@@ -146,11 +146,17 @@ html #nd-page .prose pre {
   font-size: 0.8125rem;
 }
 
-/* ── Inline code never breaks across lines in docs prose & TOC ──────────────── */
-html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [class~='not-prose'] *)),
+/* ── Inline code stays intact in prose & TOC; table cells wrap cleanly ────────── */
+html #nd-page .prose :where(code):not(:where(pre code, table code, [class~='not-prose'], [class~='not-prose'] *)),
 #nd-toc code,
 [data-toc-popover] code {
   white-space: nowrap;
+}
+
+html #nd-page .prose table code,
+html #nd-page .prose td:first-child code {
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 /* ── Single-page /docs layout: top bar + docs left, table of contents right ── */

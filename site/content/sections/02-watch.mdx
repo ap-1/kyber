@@ -21,16 +21,13 @@ await using live = await sql.watch<Todo[]>`
 for await (const event of live) {
   switch (event.kind) {
     case "added":
-      event.row;
-      //    ^?
+      console.log("+", event.newIndex, event.row);
       break;
     case "changed":
-      event.previous;
-      //    ^?
+      console.log("~", event.previous, "→", event.row);
       break;
     case "removed":
-      event.oldIndex;
-      //    ^?
+      console.log("-", event.oldIndex, event.row);
       break;
   }
 }
@@ -76,7 +73,6 @@ live.runCount; // total worker runs
 live.repairCount; // times the client's rebuilt result differed from the worker's and was resynced
 
 for await (const batch of live.batches()) {
-  //             ^?
   console.log(batch.txids, batch.events.length, batch.value);
 }
 

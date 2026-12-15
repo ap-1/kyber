@@ -31,28 +31,13 @@ Pick Docker for a local cluster, or install into an existing Postgres 14 to 19 s
 <Tabs items={["Docker", "PGXN / .deb", "From source"]}>
 <Tab value="Docker" id="install-docker">
 
-Published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.1`) extend the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, `wal_level = logical` configured for Postgres 14 to 18, and hybrid ML-KEM TLS (`X25519MLKEM768`) enabled from Postgres 18.
+Published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.1`) extend the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, and `wal_level = logical` configured for Postgres 14 to 18.
 
 ```sh
 docker run -d --name kyber -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/reylosql/kyber:18
-docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_level"
 ```
 
-Verify the extension version and WAL level from the output.
-
-```text
- version 
----------
- 0.1.1
-(1 row)
-
- wal_level 
------------
- logical
-(1 row)
-```
-
-Connect at `postgres://postgres:postgres@localhost:5432/postgres`. Substitute `docker exec kyber psql -U postgres` wherever the commands below show `sudo -u postgres psql`.
+Connect at `postgres://postgres:postgres@localhost:5432/postgres`.
 
 </Tab>
 <Tab value="PGXN / .deb" id="install-pgxn-deb">
@@ -67,21 +52,20 @@ pgxn install --testing kyber
 sudo apt install ./postgresql-18-kyber_0.1.1-1_amd64.deb
 ```
 
-On Postgres 14 to 18, enable logical WAL and restart the server (skip this on Postgres 19, which enables it automatically on the first live query), then create the extension as a superuser in each database.
+On Postgres 14 to 18, set `wal_level = logical` and restart Postgres (skip this on Postgres 19, which enables it automatically on the first live query), then create the extension as a superuser in each database.
 
 ```sh
 sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical"
 # restart Postgres, e.g.: sudo systemctl restart postgresql
 sudo -u postgres psql -c "CREATE EXTENSION kyber"
-sudo -u postgres psql -c "SELECT kyber.version()"
 ```
 
-No `shared_preload_libraries` entry and no further restart are required. To upgrade an existing installation, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`.
+No `shared_preload_libraries` entry is required. To upgrade an existing installation, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`.
 
 </Tab>
 <Tab value="From source" id="install-from-source">
 
-Install the Postgres server development headers for your major version, then build and install from the repository root.
+Install the Postgres server development headers for your major version, then build and install from the repository root (pass `PG_CONFIG=/path/to/pg_config` for a non-default install such as Homebrew).
 
 ```sh
 sudo apt-get install -y build-essential postgresql-server-dev-18
@@ -89,106 +73,46 @@ make -C extension
 sudo make -C extension install
 ```
 
-To target a specific installation such as Homebrew, pass `PG_CONFIG` explicitly.
-
-```sh
-make -C extension PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
-make -C extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
-```
-
-On Postgres 14 to 18, enable logical WAL and restart the server. Postgres 19 enables logical WAL automatically on the first live query, so skip this step on 19.
+On Postgres 14 to 18, set `wal_level = logical` and restart Postgres (skip this on Postgres 19), then create the extension as a superuser in each database.
 
 ```sh
 sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical"
 # restart Postgres, e.g.: sudo systemctl restart postgresql
-sudo -u postgres psql -c "SHOW wal_level"
-```
-
-Create the extension as a superuser in each database that will run live queries.
-
-```sh
 sudo -u postgres psql -c "CREATE EXTENSION kyber"
-sudo -u postgres psql -c "SELECT kyber.version()"
 ```
 
-No `shared_preload_libraries` entry and no further restart are required. To upgrade an existing installation, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`. A database with no active live queries runs no worker and holds no replication slot.
+No `shared_preload_libraries` entry is required. A database with no active live queries runs no worker and holds no replication slot.
 
 </Tab>
 </Tabs>
 
-### Installing the driver
-
-Create a project directory and install `kybersql` from npm.
+### Install the driver
 
 ```sh
-mkdir todo-live && cd todo-live
-npm init -y && npm pkg set type=module
 npm install kybersql
 ```
 
-### First live query
+### Watch a query
 
-Create a table with an index on the filtered column and seed one row.
-
-```sh
-sudo -u postgres psql \
-  -c "create table todos (id int primary key, owner text not null, title text not null)" \
-  -c "create index on todos (owner)" \
-  -c "insert into todos values (1, 'ada', 'Write the docs')"
-```
-
-The index is what makes waking selective. Without an index on `owner`, Postgres performs a sequential scan, and every write to `todos` reruns the query.
-
-Save the watcher below as `live.ts`.
-
-```ts twoslash title="live.ts"
-// @hover: live, event
-import { postgres } from "kybersql";
-
-const sql = postgres(process.env.DATABASE_URL!);
-const owner = "ada";
-
-await using live = await sql.watch<{ id: number; title: string }[]>`
-  select id, title from todos where owner = ${owner} order by id
-`;
-
-console.log("first result", live.data);
-
-for await (const event of live) {
-  //             ^?
-  if (event.kind === "added") console.log("added", event.newIndex, event.row);
-  if (event.kind === "changed") console.log("changed", event.oldIndex, event.newIndex, event.row);
-  if (event.kind === "removed") console.log("removed", event.oldIndex, event.row);
-}
-
-await sql.end();
-```
-
-Run it with Node 24.
+Set `DATABASE_URL` to your Postgres connection string and run `live.ts` (from the example above) against any existing table. Filter through an index so unrelated writes don't rerun the query.
 
 ```sh
-DATABASE_URL=postgres://postgres@localhost:5432/postgres node live.ts
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres node live.ts
 ```
 
-In a second terminal, commit four changes to `todos`.
+Commit a write in `psql` (or any other client):
 
-```sh
-sudo -u postgres psql \
-  -c "insert into todos values (2, 'ada', 'Ship it')" \
-  -c "update todos set title = 'Write the quickstart' where id = 1" \
-  -c "insert into todos values (3, 'bob', 'Not for ada')" \
-  -c "delete from todos where id = 2"
+```sql
+insert into todos (id, owner, title) values (2, 'ada', 'Ship it');
 ```
 
-Only commits touching Ada's index range wake the query and print events. Commits that reach the worker together arrive as one batch, so line order can differ across runs.
+Your running script prints the event as soon as the transaction commits:
 
 ```text
-first result [ { id: 1, title: 'Write the docs' } ]
-added 1 { id: 2, title: 'Ship it' }
-removed 0 { id: 1, title: 'Write the docs' }
-added 0 { id: 1, title: 'Write the quickstart' }
-removed 1 { id: 2, title: 'Ship it' }
+{ kind: 'added', row: { id: 2, title: 'Ship it' }, newIndex: 1, txids: ['742'] }
 ```
+
+</div>
 
 ### Startup errors
 
@@ -204,8 +128,6 @@ The first live query in a database waits for any open transactions to finish bef
 ```text
 (node:316) KyberWarning: A live query has waited 5 s for its worker's slot, which waits for the transactions running now to end: session 133 (kybersql), its transaction open 5 s.
 ```
-
-</div>
 
 ### Skill
 
