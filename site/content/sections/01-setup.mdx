@@ -34,7 +34,9 @@ Pick Docker for a local cluster, or install into an existing Postgres 14 to 19 s
 Published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.1`) extend the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, and `wal_level = logical` configured for Postgres 14 to 18.
 
 ```sh
-docker run -d --name kyber -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/reylosql/kyber:18
+docker run -d --name kyber -p 5432:5432 \
+  -e POSTGRES_PASSWORD=postgres \
+  ghcr.io/reylosql/kyber:18
 ```
 
 Connect at `postgres://postgres:postgres@localhost:5432/postgres`.

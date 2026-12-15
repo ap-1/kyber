@@ -122,6 +122,21 @@
     drop-shadow(0 0 24px rgb(153 51 255 / 0.72));
 }
 
+/* ── Words for a mouse or a finger: "Hover" where there is hover, "Tap" on a touch screen ── */
+.kh-touch-only {
+  display: none;
+}
+
+@media (hover: none) {
+  .kh-hover-only {
+    display: none;
+  }
+
+  .kh-touch-only {
+    display: inline;
+  }
+}
+
 /* ── Refined, restrained typography scale on /docs ─────────────────────────── */
 #nd-page h1 {
   font-size: 2rem;

@@ -312,6 +312,7 @@
 
 /* ── SVG diagrams ──────────────────────────────────────────────────────────── */
 .kh-svg-wrap {
+  container-type: inline-size;
   padding: 0.875rem;
   overflow-x: auto;
 }
@@ -320,6 +321,25 @@
   display: block;
   width: 100%;
   height: auto;
+}
+
+/* A diagram drawn 660 wide has 9.5–12px lettering, which a phone's figure shrank to 5px. Below
+   560px of figure the same diagram is drawn top to bottom, 300 wide, so its lettering stays near
+   its own size. */
+.kh-svg-tall {
+  display: none;
+}
+
+@container (max-width: 560px) {
+  .kh-svg-wide {
+    display: none;
+  }
+
+  .kh-svg-tall {
+    display: block;
+    max-width: 20rem;
+    margin-inline: auto;
+  }
 }
 
 .kh-svg-server {
@@ -494,7 +514,8 @@ button.kh-rw-mark {
 }
 
 button.kh-rw-mark:hover,
-button.kh-rw-mark:focus-visible {
+button.kh-rw-mark:focus-visible,
+button.kh-rw-mark[data-open] {
   background: color-mix(in oklab, var(--color-fd-foreground) 7%, transparent);
   outline: none;
 }
@@ -560,7 +581,8 @@ button.kh-rw-mark:focus-visible {
 }
 
 .kh-rw-mark:hover .kh-rw-tip,
-.kh-rw-mark:focus-visible .kh-rw-tip {
+.kh-rw-mark:focus-visible .kh-rw-tip,
+.kh-rw-mark[data-open] .kh-rw-tip {
   opacity: 1;
   visibility: visible;
 }

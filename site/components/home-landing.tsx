@@ -946,13 +946,17 @@ export function HomeLanding() {
           <HeroDemo onStatus={setDemoStatus} />
           <p className="kh-demo-meta">
             <span className="kh-demo-dot" data-state={demoStatus.state} aria-hidden="true" />
-            <span>
-              {demoStatus.state === 'live'
-                ? `All state stored in Postgres ${demoStatus.pg?.split('.')[0] ?? '19'} (us-west2)`
-                : demoStatus.state === 'connecting'
-                  ? 'Connecting to Postgres 19 (us-west2)…'
-                  : 'Demo backend offline'}
-            </span>
+            {demoStatus.state === 'live' ? (
+              <>
+                All state stored in Postgres {demoStatus.pg?.split('.')[0] ?? '19'} <span className="kh-nowrap">(us-west2)</span>
+              </>
+            ) : demoStatus.state === 'connecting' ? (
+              <>
+                Connecting to Postgres 19 <span className="kh-nowrap">(us-west2)…</span>
+              </>
+            ) : (
+              'Demo backend offline'
+            )}
           </p>
         </>
       ),

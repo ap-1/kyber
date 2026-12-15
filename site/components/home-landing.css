@@ -1086,7 +1086,9 @@
   position: relative;
   width: 100%;
   max-width: 896px;
-  min-width: 794px;
+  /* Nine tool columns of at least 4.5rem: the Kyber wordmark (60.75px at 13.5px tall) plus its
+     cell's padding fits inside its ring. At 794px the columns were 65px and the ring cut it off. */
+  min-width: calc(var(--cmp-feat) + 9 * 4.5rem);
   margin: 0 auto;
 }
 
@@ -1219,7 +1221,8 @@
 }
 
 .kh-cmp-mark.has-note:hover,
-.kh-cmp-mark.has-note:focus-visible {
+.kh-cmp-mark.has-note:focus-visible,
+.kh-cmp-mark.has-note[data-open] {
   background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
 }
 
@@ -1229,7 +1232,8 @@
 }
 
 .kh-cmp-mark.is-no.has-note:hover,
-.kh-cmp-mark.is-no.has-note:focus-visible {
+.kh-cmp-mark.is-no.has-note:focus-visible,
+.kh-cmp-mark.is-no.has-note[data-open] {
   background: color-mix(in oklab, var(--color-fd-error) 14%, transparent);
 }
 
@@ -1255,7 +1259,8 @@
 }
 
 .kh-cmp-mark.has-note:hover .kh-cmp-tip,
-.kh-cmp-mark.has-note:focus-visible .kh-cmp-tip {
+.kh-cmp-mark.has-note:focus-visible .kh-cmp-tip,
+.kh-cmp-mark.has-note[data-open] .kh-cmp-tip {
   display: block;
 }
 

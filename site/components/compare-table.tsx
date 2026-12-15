@@ -1,3 +1,4 @@
+import { useTapNote } from './tap-note';
 import { Wordmark } from './wordmark';
 
 type Cell = true | { ok: true; note: string } | { ok: false; note: string };
@@ -130,6 +131,8 @@ function CrossIcon() {
 }
 
 export function CompareTable() {
+  const [openNote, toggleNote] = useTapNote('.kh-cmp-mark.has-note');
+
   return (
     <div className="kh-cmp">
       <div className="kh-cmp-scroll">
@@ -178,6 +181,8 @@ export function CompareTable() {
                           <button
                             type="button"
                             className={`kh-cmp-mark ${ok ? 'is-ok' : 'is-no'} has-note`}
+                            data-open={openNote === `${row.label}:${tool.id}` || undefined}
+                            onClick={() => toggleNote(`${row.label}:${tool.id}`)}
                             aria-label={`${tool.name}, ${row.label}: ${ok ? 'Yes' : 'No'}. ${note}`}
                           >
                             {ok ? <CheckIcon /> : <CrossIcon />}
@@ -203,7 +208,10 @@ export function CompareTable() {
           </table>
         </div>
       </div>
-      <div className="kh-cmp-caption">Hover any × to see why.</div>
+      <div className="kh-cmp-caption">
+        <span className="kh-hover-only">Hover</span>
+        <span className="kh-touch-only">Tap</span> any × to see why.
+      </div>
     </div>
   );
 }

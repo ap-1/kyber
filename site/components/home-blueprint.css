@@ -556,23 +556,30 @@
   text-wrap: balance;
 }
 
+/* A block of centred text with the dot inline before it, so a line that wraps on a phone keeps the
+   dot beside its first word instead of at the far left of a full-width flex item. */
 .kh-demo-meta {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.45rem;
-  width: 100%;
   margin: 0.875rem 0 0;
   text-align: center;
+  text-wrap: balance;
   font: 400 0.75rem/1.25rem var(--font-code);
   color: var(--color-fd-muted-foreground);
 }
 
+.kh-nowrap {
+  white-space: nowrap;
+}
+
 .kh-demo-dot {
+  display: inline-block;
+  vertical-align: middle;
+  /* `middle` centres it on the x-height; the eye reads the capitals beside it, which measured 1.1px
+     higher in both themes. */
+  translate: 0 -1px;
+  margin-right: 0.45rem;
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  flex-shrink: 0;
   background: var(--color-fd-muted-foreground);
   opacity: 0.55;
 }

@@ -1,5 +1,6 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
 import './how-it-works-charts.css';
+import { useTapNote } from './tap-note';
 
 interface CurvePoint {
   x: number;
@@ -224,7 +225,7 @@ export function ArchitectureDiagram() {
       </figcaption>
       <div className="kh-svg-wrap">
         <svg
-          className="kh-svg"
+          className="kh-svg kh-svg-wide"
           viewBox="0 0 660 296"
           role="img"
           aria-label="Architecture diagram showing an app server connected over an ordinary Postgres connection via kyber.subscribe() and kyber.next() to a Postgres server containing native Postgres WAL and the nested kyber extension with shared memory and a per-database background worker"
@@ -332,6 +333,108 @@ export function ArchitectureDiagram() {
             decoded commits
           </text>
         </svg>
+        {/* The same diagram stacked top to bottom, for a figure too narrow to read the wide one. */}
+        <svg
+          className="kh-svg kh-svg-tall"
+          viewBox="0 0 300 522"
+          role="img"
+          aria-label="Architecture diagram showing an app server connected over an ordinary Postgres connection via kyber.subscribe() and kyber.next() to a Postgres server containing native Postgres WAL and the nested kyber extension with shared memory and a per-database background worker"
+        >
+          <defs>
+            <marker id="kh-arr-t" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" className="kh-svg-arrow" />
+            </marker>
+            <marker id="kh-arr-a-t" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" className="kh-svg-arrow-accent" />
+            </marker>
+          </defs>
+
+          <rect x="4" y="108" width="292" height="408" rx="11" className="kh-svg-server" />
+          <text x="16" y="127" className="kh-svg-server-label">
+            Postgres server
+          </text>
+
+          <rect x="12" y="136" width="276" height="288" rx="9" className="kh-svg-ext" />
+          <text x="24" y="154" className="kh-svg-group-label">
+            kyber extension
+          </text>
+
+          <rect x="60" y="6" width="180" height="72" rx="8" className="kh-svg-box" />
+          <text x="150" y="33" textAnchor="middle" className="kh-svg-title">
+            App server
+          </text>
+          <text x="150" y="50" textAnchor="middle" className="kh-svg-sub">
+            kybersql driver
+          </text>
+          <text x="150" y="65" textAnchor="middle" className="kh-svg-sub">
+            ordinary PG conn
+          </text>
+
+          <rect x="60" y="166" width="180" height="74" rx="8" className="kh-svg-box" />
+          <text x="150" y="195" textAnchor="middle" className="kh-svg-title">
+            PG backend + DSM
+          </text>
+          <text x="150" y="212" textAnchor="middle" className="kh-svg-sub">
+            requests &amp; row edits
+          </text>
+          <text x="150" y="227" textAnchor="middle" className="kh-svg-sub">
+            zero WAL written
+          </text>
+
+          <rect x="22" y="276" width="256" height="136" rx="8" className="kh-svg-box-accent" />
+          <text x="150" y="296" textAnchor="middle" className="kh-svg-title">
+            Per-DB background worker
+          </text>
+
+          <rect x="32" y="306" width="114" height="44" rx="6" className="kh-svg-box" />
+          <text x="89" y="324" textAnchor="middle" className="kh-svg-title">
+            Observer
+          </text>
+          <text x="89" y="339" textAnchor="middle" className="kh-svg-sub">
+            index ranges
+          </text>
+
+          <rect x="154" y="306" width="114" height="44" rx="6" className="kh-svg-box" />
+          <text x="211" y="324" textAnchor="middle" className="kh-svg-title">
+            Rerun &amp; delta
+          </text>
+          <text x="211" y="339" textAnchor="middle" className="kh-svg-sub">
+            probes &amp; diffs
+          </text>
+
+          <rect x="32" y="358" width="236" height="42" rx="6" className="kh-svg-box" />
+          <text x="150" y="376" textAnchor="middle" className="kh-svg-title">
+            WAL matcher
+          </text>
+          <text x="150" y="390" textAnchor="middle" className="kh-svg-sub">
+            hash + range tree + keys
+          </text>
+
+          <rect x="22" y="462" width="256" height="42" rx="8" className="kh-svg-box" />
+          <text x="150" y="481" textAnchor="middle" className="kh-svg-title">
+            Postgres WAL
+          </text>
+          <text x="150" y="495" textAnchor="middle" className="kh-svg-sub">
+            temporary logical replication slot
+          </text>
+
+          <line x1="132" y1="78" x2="132" y2="162" className="kh-svg-edge" markerEnd="url(#kh-arr-t)" />
+          <text x="124" y="97" textAnchor="end" className="kh-svg-edge-label">
+            subscribe()
+          </text>
+
+          <line x1="168" y1="166" x2="168" y2="82" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-a-t)" />
+          <text x="176" y="97" className="kh-svg-edge-label">
+            next() edits
+          </text>
+
+          <line x1="150" y1="244" x2="150" y2="272" className="kh-svg-edge-accent" markerStart="url(#kh-arr-a-t)" markerEnd="url(#kh-arr-a-t)" />
+
+          <line x1="150" y1="462" x2="150" y2="416" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-a-t)" />
+          <text x="160" y="446" className="kh-svg-edge-label">
+            decoded commits
+          </text>
+        </svg>
       </div>
     </figure>
   );
@@ -389,7 +492,7 @@ export function DeltaPathDiagram() {
       </figcaption>
       <div className="kh-svg-wrap">
         <svg
-          className="kh-svg"
+          className="kh-svg kh-svg-wide"
           viewBox="0 0 660 94"
           role="img"
           aria-label="Pipeline diagram: commit updates todos.id = 42, inject WHERE id = 42 into cached query, execute through Postgres executor with RLS and joins, merge row via Postgres sort operators"
@@ -435,6 +538,55 @@ export function DeltaPathDiagram() {
           <line x1="142" y1="47" x2="162" y2="47" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-d)" />
           <line x1="312" y1="47" x2="332" y2="47" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-d)" />
           <line x1="490" y1="47" x2="510" y2="47" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-d)" />
+        </svg>
+        {/* The same four steps stacked top to bottom, for a figure too narrow to read the wide one. */}
+        <svg
+          className="kh-svg kh-svg-tall"
+          viewBox="0 0 300 300"
+          role="img"
+          aria-label="Pipeline diagram: commit updates todos.id = 42, inject WHERE id = 42 into cached query, execute through Postgres executor with RLS and joins, merge row via Postgres sort operators"
+        >
+          <defs>
+            <marker id="kh-arr-d-t" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" className="kh-svg-arrow-accent" />
+            </marker>
+          </defs>
+
+          <rect x="50" y="6" width="200" height="54" rx="8" className="kh-svg-box" />
+          <text x="150" y="29" textAnchor="middle" className="kh-svg-title">
+            1. Commit
+          </text>
+          <text x="150" y="46" textAnchor="middle" className="kh-svg-sub">
+            todos.id = 42
+          </text>
+
+          <rect x="50" y="84" width="200" height="54" rx="8" className="kh-svg-box-accent" />
+          <text x="150" y="107" textAnchor="middle" className="kh-svg-title">
+            2. Keyed probe
+          </text>
+          <text x="150" y="124" textAnchor="middle" className="kh-svg-sub">
+            + WHERE id = 42
+          </text>
+
+          <rect x="50" y="162" width="200" height="54" rx="8" className="kh-svg-box-accent" />
+          <text x="150" y="185" textAnchor="middle" className="kh-svg-title">
+            3. Postgres executor
+          </text>
+          <text x="150" y="202" textAnchor="middle" className="kh-svg-sub">
+            RLS, joins, TOAST
+          </text>
+
+          <rect x="50" y="240" width="200" height="54" rx="8" className="kh-svg-box" />
+          <text x="150" y="263" textAnchor="middle" className="kh-svg-title">
+            4. Merge &amp; emit
+          </text>
+          <text x="150" y="280" textAnchor="middle" className="kh-svg-sub">
+            PG sort operators
+          </text>
+
+          <line x1="150" y1="60" x2="150" y2="80" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-d-t)" />
+          <line x1="150" y1="138" x2="150" y2="158" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-d-t)" />
+          <line x1="150" y1="216" x2="150" y2="236" className="kh-svg-edge-accent" markerEnd="url(#kh-arr-d-t)" />
         </svg>
       </div>
     </figure>
@@ -745,6 +897,7 @@ const RW_STATE_LABEL: Record<RwState, string> = {
 
 /** Editorial trade-off matrix for the Related work section using muted ✓ / ◐ / — marks. */
 export function RelatedWorkTable() {
+  const [openNote, toggleNote] = useTapNote('.kh-rw-mark');
   return (
     <figure className="kh-rw not-prose">
       <div className="kh-rw-scroll">
@@ -776,6 +929,8 @@ export function RelatedWorkTable() {
                       <button
                         type="button"
                         className={`kh-rw-mark is-${cell.s}`}
+                        data-open={(cell.note && openNote === `${row.plainName}:${col}`) || undefined}
+                        onClick={() => cell.note && toggleNote(`${row.plainName}:${col}`)}
                         aria-label={`${row.plainName}, ${col}: ${RW_STATE_LABEL[cell.s]}${cell.note ? `. ${cell.note}` : ''}`}
                       >
                         <RwGlyph state={cell.s} />
@@ -812,7 +967,10 @@ export function RelatedWorkTable() {
           </span>
           <span>Not supported or outside scope</span>
         </span>
-        <span className="kh-rw-leg-hint">Hover any mark</span>
+        <span className="kh-rw-leg-hint">
+          <span className="kh-hover-only">Hover</span>
+          <span className="kh-touch-only">Tap</span> any mark
+        </span>
       </figcaption>
     </figure>
   );
