@@ -373,15 +373,25 @@ describe("coalesced writes", { skip, concurrency: false }, () => {
   test("COPY and TRUNCATE write at once; a value stored out of line is copied in, and lands after its source is gone", async () => {
     await admin.query("create table co_doc (id int primary key, body text)");
     await admin.query("create table co_source (id int primary key, body text)");
+    // A trigger's error that passes keeps the write until the source is gone and the table truncated, which a window alone can outlast.
+    await admin.query("create table co_doc_held (on_ boolean)");
+    await admin.query(
+      "create function co_doc_held() returns trigger language plpgsql as $$ begin if exists (select 1 from co_doc_held) then raise exception 'held' using errcode = '40001'; end if; return new; end $$",
+    );
+    await admin.query("create trigger co_doc_held before insert on co_doc for each row execute function co_doc_held()");
     await admin.query("select kyber.loss_window('co_doc', '300 ms', coalesced => true)");
     server.psql("copy co_doc from stdin;\n1\tcopied\n\\.\n");
     assert.deepEqual(await rows(admin, "select id, body from co_doc"), [{ id: 1, body: "copied" }]);
     await admin.query("insert into co_source select 2, string_agg(md5(g::text), '') from generate_series(1, 20000) g");
+    await admin.query("insert into co_doc_held values (true)");
     const from = await coalesced();
     await admin.query("insert into co_doc select id, body from co_source");
     await admin.query("delete from co_source");
     await admin.query("vacuum co_source");
     await admin.query("truncate co_doc");
+    assert.deepEqual(await rows(admin, "select id from co_doc"), []);
+    assert.ok((await coalesced()).waiting > 0);
+    await admin.query("delete from co_doc_held");
     await landed(from, 1);
     assert.deepEqual(await rows(admin, "select id, length(body) as n, body = (select string_agg(md5(g::text), '') from generate_series(1, 20000) g) as same from co_doc"), [{ id: 2, n: 640000, same: true }]);
   });
