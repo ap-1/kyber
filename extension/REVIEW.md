@@ -183,8 +183,10 @@ A relcache or syscache callback fires for every message the process takes in, ot
 - **Taught by:**
   - The relcache callback counted messages taken in during a replay, which caused an extra rerun and an empty delivery at whatever transaction happened to be replaying (9aaf6e3).
   - On the commit ring, a frame of DDL reached the queries of every relation the callback saw named since the last pass. A VACUUM's message ran queries. A domain's new check names no relation, so it reached none (a131169b).
+  - The syscache callback told the queue's messages from decoding's replays of them by whether the count of messages taken in had moved since the last one it handled. Messages no callback hears move it too: another database's, a snapshot's, a cache nothing watches. A replay after one of them counted as new, and where the queue's own message had already been swept, a function's message ran its queries twice.
 - **Check:**
   - A new callback states which messages it is meant to see, and how it excludes the rest.
+  - A callback that tells the queue's messages from replays by the count has it marked seen wherever decoding may replay next with nothing in between that takes in messages (`kyber_invalidations_seen`): before each record, after `begin` and `stream_start`, and after `commit`, `stream_stop` and `stream_abort`.
   - On the ring, a frame of DDL reaches queries by the relations its own messages named (`KyberRingTxnHeader.ninval`).
 
 ### Invalidation counts and the snapshot they guard

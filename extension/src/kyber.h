@@ -243,6 +243,7 @@ extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
 extern bool kyber_term_fault(int code);
 extern void kyber_empty_caches_in_replay(void);
+extern void kyber_invalidations_seen(void);
 extern void kyber_types_changed(TransactionId xid);
 
 /*

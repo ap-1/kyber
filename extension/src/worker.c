@@ -4068,8 +4068,10 @@ count_relcache_invalidation(Datum arg, Oid relid)
  * which can be before the commit is visible. Only the queue's say anything here: a backend sends them
  * after its commit is visible and before it reports the commit, so a snapshot taken after one shows
  * the change, and a client that has seen the commit finds it here. A message from the queue moves
- * the counter; a replayed one does not, so it is ignored, unless a message of another cache moved it
- * since, which costs at most a sweep.
+ * the counter; a replayed one does not, so it is ignored. Messages no callback here hears move it too
+ * (another database's, a snapshot's, a cache nothing watches), so decoding marks the counter seen
+ * where only a replay can come next (kyber_invalidations_seen): taken for the queue's, a replay ran
+ * every query its message reaches again, after the sweep its own commit's message had already made.
  */
 static void
 catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
@@ -4131,6 +4133,18 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 			if (hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL)
 				catalog_changed = true;
 		}
+}
+
+/*
+ * Every message taken in from the queue by now was handled as it came, or needed nothing: called
+ * where decoding may replay messages next and nothing between can take in the queue (decode_to,
+ * decoder.c). A message from the queue still moves the counter past this before its callback runs.
+ */
+void
+kyber_invalidations_seen(void)
+{
+	if (my_db != NULL)
+		messages_seen = SharedInvalidMessageCounter;
 }
 
 /*
@@ -5587,6 +5601,8 @@ decode_to(XLogRecPtr end)
 		if (record != NULL)
 		{
 			Assert(!in_recovery || !IsTransactionState());
+			/* A record can replay a transaction's messages: one it forgets does so with no callback around it. */
+			kyber_invalidations_seen();
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
 		}
 		CHECK_FOR_INTERRUPTS();

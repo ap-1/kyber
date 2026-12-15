@@ -3333,6 +3333,8 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->unsettled = settle_snapshot(st, txn);
 	/* Asked here, where the catalog is still as it was before the transaction's own rows. One that reaches every query anyway is not asked. */
 	st->types_changed = st->unsettled ? NO_TYPE_CHANGE : changes_a_type(txn, InvalidXLogRecPtr, NULL);
+	/* What decoding's transaction start took in is handled: a replay of this transaction's messages may come before the next change. */
+	kyber_invalidations_seen();
 }
 
 /*
@@ -3988,8 +3990,12 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	}
 	note_commit(st, txn->xid, txn->end_lsn);
 	st->commits++;
+	/* Decoding replays the transaction's messages after this callback, and takes in none from the queue first. */
 	if (st->hits == NIL)
+	{
+		kyber_invalidations_seen();
 		return;
+	}
 	list_sort(st->hits, compare_subs);
 	OutputPluginPrepareWrite(ctx, true);
 	/* H <xid> <commit end, as %X/%X> <each id, d after one the delta path takes, comma-separated> */
@@ -4014,6 +4020,7 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	OutputPluginWrite(ctx, true);
 	st->hits = NIL;
 	MemoryContextReset(st->txn_cxt);
+	kyber_invalidations_seen();
 }
 
 static int
@@ -4094,6 +4101,8 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	set_xid(st, txn->xid);
 	st->nrels = t->nrels;
 	memcpy(st->rels, t->rels, sizeof(st->rels));
+	/* As at a transaction's begin. */
+	kyber_invalidations_seen();
 }
 
 static void
@@ -4124,6 +4133,8 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 		open_hits_compact(dlist_container(OpenHits, node, iter.cur));
 	st->streaming = false;
 	st->stream_txn = NULL;
+	/* As at a commit: decoding replays the block's messages next. */
+	kyber_invalidations_seen();
 }
 
 static void
@@ -4175,6 +4186,8 @@ kyber_stream_abort(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPt
 		if (t != NULL)
 			open_forget(st, t);
 	}
+	/* As at a commit: decoding replays the transaction's messages next. */
+	kyber_invalidations_seen();
 }
 
 /* A streamed transaction committed: only now does what it reached count. */
