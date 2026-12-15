@@ -473,13 +473,17 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     try {
       // A family waits for the plan cache's generic plan, leaves out a query whose last run took 10 ms, which a busy host can make one take, and
       // forms none for five seconds after a run meets a lock: writes come for 15 seconds, past all of these, where 40 have not brought one.
-      const until = Date.now() + 15_000;
-      for (let i = 0; (i < 40 || Date.now() < until) && (await server(standby)).families === before.families; i++) {
+      const started = Date.now();
+      const until = started + 15_000;
+      let writes = 0;
+      for (; (writes < 40 || Date.now() < until) && (await server(standby)).families === before.families; writes++) {
         await sql.query("update items set title = title where owner in (1, 2)");
         await Promise.all(lives.map((l) => l.sync()));
-        if (i >= 40) await new Promise((r) => setTimeout(r, 50));
+        if (writes >= 40) await new Promise((r) => setTimeout(r, 50));
       }
-      assert.ok((await server(standby)).families > before.families);
+      const after = await server(standby);
+      const counts = (["worker", "reruns", "families", "deltas", "probes", "conflicts", "parallel_runs"] as const).map((k) => `${k} ${before[k]} to ${after[k]}`).join(", ");
+      assert.ok(after.families > before.families, `a family within ${writes} writes and ${Date.now() - started} ms: ${counts}`);
       await sql.query("update items set title = 'each its own' where owner in (1, 2)");
       await Promise.all(lives.map((l) => l.sync()));
       for (const live of lives) assert.ok(live.data.every((r) => r.title === "each its own"));
