@@ -47,6 +47,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 
 ## Rules
 
+- Check the [whitepaper](site/content/docs/whitepaper.mdx), [site docs](site/content/sections/), [guides and design notes](docs/), and relevant READMEs on every change. Update affected passages in the same pull request, including examples, limits, comparisons, and work listed as planned that now ships. Re-run changed examples and measurements before reporting results.
 - Every change lands on `main`, through a pull request, and `release` is where a release is cut: `release.yml`, dispatched on `main`, moves `release` to the release's tagged commit, so it holds what was last published. No other branch takes work (`next` is retired), and nothing lands on `release` that `main` lacks. A change meant for after a release waits in its open pull request.
 - A change publishes nothing: no npm, PGXN or image release, and no package name or handle taken. The `packages.yml` workflow builds and checks every artifact and publishes none of them. `release.yml` publishes them, only when the maintainer dispatches it with `publish` and approves its `release` environment; run without `publish`, or by a push to `release-dry-run`, it is a dry run that publishes nothing.
 - Kyber depends on Reylo's interfaces and never the reverse: the driver runs any Standard Query, a Reylo `.sql` import among them, and imports nothing of Reylo's.
