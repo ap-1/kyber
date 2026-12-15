@@ -3,6 +3,9 @@ import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type EventData, type LogR
 
 export type { Status as DemoStatus } from './shared-canvas.ts';
 
+const CONNECTING_STATUS: Status = { state: 'connecting' };
+const EMPTY_LOG: LogRow[] = [];
+
 const Kw = ({ children }: { children: ReactNode }) => <span className="tk-kw">{children}</span>;
 const Fn = ({ children }: { children: ReactNode }) => <span className="tk-fn">{children}</span>;
 const Str = ({ children }: { children: ReactNode }) => <span className="tk-str">{children}</span>;
@@ -62,10 +65,33 @@ function PeerCursors({ board, isDark }: { board: SharedCanvas; isDark: boolean }
  * monochrome terminal showing the stdout produced by `node tail-prod.ts`.
  */
 export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) {
+  const bandRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<'terminal' | 'watch' | 'query'>('terminal');
   const [isDark, setIsDark] = useState(true);
+  const [active, setActive] = useState(false);
+
+  // Defer opening the live Postgres stream until the demo band is near the viewport so initial
+  // above-the-fold loads stay free of background SSE/WebSocket traffic.
+  useEffect(() => {
+    const el = bandRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setActive(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setActive(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '400px 0px' },
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
 
   const demoApi =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
@@ -75,9 +101,10 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
     api: demoApi,
     canvasRef,
     dark: isDark,
+    enabled: active,
   });
-  const status: Status = board?.status ?? { state: 'connecting' };
-  const events = board?.log ?? [];
+  const status: Status = board?.status ?? CONNECTING_STATUS;
+  const events = board?.log ?? EMPTY_LOG;
   const color = board?.color ?? 'purple';
   const width = board?.width ?? 8;
   const hasStrokes = board ? !board.empty : false;
@@ -132,7 +159,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const [activeHex] = swatchStops(color, isDark);
 
   return (
-    <div className="kd-band">
+    <div ref={bandRef} className="kd-band">
       <div className="kd-draw-grid">
         {/* Left pane: shared canvas with flush hairline toolbar (colors, sizes, viewers, pop-out) */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">

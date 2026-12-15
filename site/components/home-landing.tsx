@@ -12,7 +12,7 @@ import './home-blueprint.css';
  * Kyber's Blueprint Sentence Homepage (app/routes/home.tsx):
  * sticky announcement bar above the nav, continuous 1024px (16 × 64px exact) vertical rails with
  * 11px `+` drafting crosshairs, open glowing Kyber mark over a 64px drafting grid, single-row
- * multi-method install CTA paired with solid accent "Copy agent prompt", compact capability strip,
+ * multi-method install CTA paired with solid accent "Copy agent prompt",
  * eight top-to-bottom sentence-and-visual beats (`01`–`08`) with full light/dark `.ml-win` parity,
  * and a luminous purple closing CTA band. Zero scroll listeners; no tab turns by itself.
  */
@@ -488,10 +488,10 @@ function OverviewCards() {
             <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;
           </span>
           <span className="kh-ov-line">
-            <Kw>const</Kw> q = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`select * from todos`</Str>;
+            <Kw>const</Kw> q = sql.<Fn>watch</Fn><Str>`select * from todos`</Str>;
           </span>
           <span className="kh-ov-line">
-            <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> q) console.<Fn>log</Fn>(e.kind, e.row);
+            <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of await</Kw> q) <Fn>render</Fn>(e);
           </span>
         </pre>
         <div className="kh-ov-foot">
@@ -605,7 +605,7 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
         )}
 
         {activePop === 'query' && mode === 'reylo' && (
-          <div className="kh-hover kh-hover-float" role="tooltip">
+          <div className="kh-hover kh-hover-float kh-hover-query" role="tooltip">
             <pre className="kh-code">
               <Cm>-- list_todos.sql</Cm>{'\n'}
               <Kw>select</Kw> id, title, done <Kw>from</Kw> todos{'\n'}
@@ -1020,7 +1020,7 @@ export function HomeLanding() {
       heading: 'See how Kyber compares across Postgres live-query approaches.',
       note: (
         <>
-          Hover any cross to see why. Read <a href="/docs#alternatives">Alternatives</a> for when another tool fits better.
+          Read <a href="/docs#alternatives">Alternatives</a> for when another tool fits better.
         </>
       ),
       width: 'wide',

@@ -4,6 +4,7 @@ import { siteMeta } from 'docs-kit/site';
 import { AlertTriangle, Info } from 'lucide-react';
 import { use, useEffect, useState, type ReactNode } from 'react';
 import type { Route } from './+types/whitepaper';
+import newsreaderLatin from '../../assets/fonts/newsreader-latin.woff2?url';
 import { Brand } from '@/components/brand';
 import { sectionLinkUrl } from '@/components/heading';
 import { getMDXComponents } from '@/components/mdx';
@@ -11,6 +12,10 @@ import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
 import { pageOgImage } from '@/lib/og-url.server';
 import '@/components/whitepaper.css';
+
+export const links: Route.LinksFunction = () => [
+  { rel: 'preload', href: newsreaderLatin, as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' as const },
+];
 
 export async function loader() {
   const [data, image] = await Promise.all([

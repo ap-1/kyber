@@ -2,8 +2,8 @@
    Sister architectural blueprint layout to Reylo's homepage: sticky top announcement bar above
    the nav, continuous 1024px (16 × 64px exact) vertical rails with 11px `+` drafting crosshairs,
    glowing Mace Windu purple beat indices, an open glowing Kyber mark over a 64px drafting grid,
-   single-row multi-method install CTA paired with solid accent "Copy agent prompt", compact
-   capability strip, Beat 01 framed overview cards, top-to-bottom sentence-and-visual scroll,
+   single-row multi-method install CTA paired with solid accent "Copy agent prompt",
+   Beat 01 framed overview cards, top-to-bottom sentence-and-visual scroll,
    and a luminous purple closing CTA band. Whole-pixel line heights; zero scroll listeners. */
 
 @media (prefers-reduced-motion: no-preference) {
@@ -403,11 +403,12 @@
   cursor: pointer;
 }
 
-.kh-agent-primary svg {
+.kh-bp-page .kh-agent-primary svg {
   width: 1rem;
   height: 1rem;
   flex: none;
-  translate: 0 0.125px;
+  /* ink-align: overrides .ml-centered .ml-docs-primary svg (-0.75px), which sat -0.38px high. */
+  translate: 0 -0.375px;
 }
 
 .kh-agent-primary .ml-agent-label {
@@ -485,6 +486,11 @@
 
 .kh-seg-switch button:hover {
   color: var(--color-fd-headings);
+}
+
+.kh-seg-switch button:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
 }
 
 .kh-seg-switch button[data-state='active'] {
@@ -845,7 +851,7 @@
   gap: 0.875rem 1.5rem;
   padding-top: 1.25rem;
   border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 72%, transparent);
+  color: var(--color-fd-muted-foreground);
 }
 
 .kh-foot-legal {
@@ -985,6 +991,12 @@
   .kh-ov-title {
     font-size: 1.125rem;
     line-height: 1.5rem;
+  }
+
+  .kh-ov-code {
+    padding: 0.75rem 0.875rem;
+    font-size: 0.6875rem;
+    line-height: 1.25rem;
   }
 
   .kh-hero-actions,

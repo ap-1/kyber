@@ -1,5 +1,6 @@
 /* Shared stylesheet from docs-kit (synced from ~/Documents/docs-kit). Below it, only Kyber's
    restrained neutral palette, deep Mace Windu violet accent, and brand wordmark overline. */
+@import './fonts.css';
 @import 'docs-kit/style.css';
 
 :root {
@@ -287,6 +288,16 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 .kd-docs-single #nd-toc > .mb-6,
 .kd-docs-single #nd-toc [data-theme-toggle] {
   display: none !important;
+}
+
+/* White text on Kyber's deep violet accent button (WCAG AA 5.7:1 light / 4.9:1 dark). */
+#nd-page .dk-agent-copy {
+  color: #ffffff;
+}
+
+/* GitHub Light's #E36209 orange drops to 3.34:1 on #fafafa; deepen to WCAG AA 5.15:1 in light mode. */
+html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
+  --shiki-light: #b34700 !important;
 }
 
 .kd-docs-single #nd-toc {

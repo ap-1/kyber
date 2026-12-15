@@ -591,7 +591,6 @@ button.kh-rw-mark:focus-visible {
   margin-left: auto;
   font-family: var(--font-code);
   font-size: 0.69rem;
-  opacity: 0.78;
 }
 
 @media (max-width: 720px) {

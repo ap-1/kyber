@@ -1,8 +1,13 @@
 import { siteMeta, structuredData } from 'docs-kit/site';
 import type { Route } from './+types/home';
+import orbitron from '../../assets/fonts/orbitron.woff2?url';
 import { HomeLanding } from '@/components/home-landing';
 import site from '@/docs.config';
 import { pageOgImage } from '@/lib/og-url.server';
+
+export const links: Route.LinksFunction = () => [
+  { rel: 'preload', href: orbitron, as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' as const },
+];
 
 export async function loader() {
   return {

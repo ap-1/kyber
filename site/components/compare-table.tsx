@@ -187,6 +187,7 @@ export function CompareTable() {
                           </button>
                         ) : (
                           <span
+                            role="img"
                             className={`kh-cmp-mark ${ok ? 'is-ok' : 'is-no'}`}
                             aria-label={`${tool.name}, ${row.label}: ${ok ? 'Yes' : 'No'}`}
                           >
