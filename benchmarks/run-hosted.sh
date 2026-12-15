@@ -5,6 +5,9 @@
 #
 # Configure any subset of targets via environment variables:
 #   KYBER_HOSTED_PG        Postgres URL (with sslmode=require or verify-full)
+#   NEON_HOSTED_PG         Neon direct Postgres URL (with sslmode=require)
+#   NEON_REALTIME_URL      Neon Realtime endpoint URL
+#   NEON_REALTIME_SECRET   Neon Realtime branch secret
 #   CONVEX_BENCH_URL       Convex Cloud production deployment URL
 #   SUPABASE_HOSTED_PG     Supabase Postgres URL (session pooler or direct IPv6)
 #   SUPABASE_REALTIME_URL  Supabase Realtime WebSocket URL (wss://<ref>.supabase.co/realtime/v1)
@@ -35,6 +38,7 @@ if [ -n "${SYSTEMS:-}" ]; then
 else
   ACTIVE_SYSTEMS=()
   [ -n "${KYBER_HOSTED_PG:-}" ] && ACTIVE_SYSTEMS+=(kyber)
+  [ -n "${NEON_HOSTED_PG:-}" ] && [ -n "${NEON_REALTIME_URL:-}" ] && [ -n "${NEON_REALTIME_SECRET:-}" ] && ACTIVE_SYSTEMS+=(neon)
   [ -n "${CONVEX_BENCH_URL:-}" ] && ACTIVE_SYSTEMS+=(convex)
   [ -n "${SUPABASE_HOSTED_PG:-}" ] && [ -n "${SUPABASE_REALTIME_URL:-}" ] && [ -n "${SUPABASE_ANON_KEY:-}" ] && ACTIVE_SYSTEMS+=(changes)
   [ -n "${FIRESTORE_BENCH_PROJECT:-}" ] && ACTIVE_SYSTEMS+=(firestore)
@@ -122,6 +126,12 @@ if (systems.includes("kyber") && process.env.KYBER_HOSTED_PG) {
   const u = new URL(process.env.KYBER_HOSTED_PG);
   rtts.kyberPostgres = await probeTcp(u.hostname, Number(u.port || 5432));
 }
+if (systems.includes("neon") && process.env.NEON_HOSTED_PG && process.env.NEON_REALTIME_URL) {
+  const uPg = new URL(process.env.NEON_HOSTED_PG);
+  const uRt = new URL(process.env.NEON_REALTIME_URL);
+  rtts.neonPostgres = await probeTcp(uPg.hostname, Number(uPg.port || 5432));
+  rtts.neonRealtime = await probeTcp(uRt.hostname, Number(uRt.port || 443));
+}
 if (systems.includes("convex") && process.env.CONVEX_BENCH_URL) {
   const u = new URL(process.env.CONVEX_BENCH_URL);
   rtts.convexCloud = await probeTcp(u.hostname, Number(u.port || 443));
@@ -181,6 +191,15 @@ run_one() {
       else
         KYBER_BENCH_PG="$KYBER_HOSTED_PG" \
           node "$ROOT/kybersql/bench/rooms/run.mjs" kyber "$ROOMS" "$ROOMS_WRITES" > "$tmp"
+      fi
+      ;;
+    neon)
+      if [ "$workload" = "leaderboard" ]; then
+        KYBER_BENCH_PG="$NEON_HOSTED_PG" BENCH_NO_SERIAL=1 \
+          node "$ROOT/kybersql/bench/rooms/race.mjs" neon "$COUNT" "$SECONDS_PER_RATE" "$rates_csv" > "$tmp"
+      else
+        KYBER_BENCH_PG="$NEON_HOSTED_PG" \
+          node "$ROOT/kybersql/bench/rooms/run.mjs" neon "$ROOMS" "$ROOMS_WRITES" > "$tmp"
       fi
       ;;
     convex)

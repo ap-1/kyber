@@ -198,10 +198,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const seconds = Number(length);
   const rates = order.split(",").map(Number);
   const includeSerial = process.env.BENCH_NO_SERIAL !== "1";
-  if (!["kyber", "changes", "convex", "firestore"].includes(mode) ||
+  if (!["kyber", "neon", "changes", "convex", "firestore"].includes(mode) ||
       ![count, seconds, ...rates].every((x) => Number.isSafeInteger(x) && x > 0) ||
       seconds > 60 || count > 1000 || rates.length > 16 || rates.some((x) => x > 2000)) {
-    throw new Error("Usage: node race.mjs kyber|changes|convex|firestore [count] [seconds] [rates]");
+    throw new Error("Usage: node race.mjs kyber|neon|changes|convex|firestore [count] [seconds] [rates]");
+  }
+  if (mode === "neon" && (!process.env.NEON_REALTIME_SECRET || !process.env.NEON_REALTIME_URL)) {
+    throw new Error("Missing NEON_REALTIME_SECRET or NEON_REALTIME_URL");
   }
 
   const run = "race_" + randomUUID().replaceAll("-", "");
@@ -309,6 +312,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           const live = await reader.watch(query, [league], { key: (r) => r.id, onValue: check, onError: fail });
           service = live;
           check(live.data);
+        } else if (mode === "neon") {
+          const { createRealtime, rawSql } = await import("@neon/realtime/server");
+          service = createRealtime({
+            db: decodeURIComponent(new URL(url).pathname.slice(1)),
+            secret: process.env.NEON_REALTIME_SECRET,
+            url: process.env.NEON_REALTIME_URL,
+          });
+          const sub = await service.subscribe(rawSql(query, [league]));
+          const observe = ({ status, error, data }) => {
+            if (status === "error") fail(error);
+            if (status === "live" && data) check(data);
+          };
+          sub.onChange(observe);
+          observe(sub.getSnapshot());
         } else {
           // Postgres Changes sends changed rows; refetch the indexed top-10 query
           // (coalescing concurrent triggers to one in-flight refetch) so demotions

@@ -53,11 +53,11 @@ The writer sends one write, waits for its reply and the verified top 10, then pa
 
 | System | Median (ms) | p95 (ms) | Run medians (ms) | Write reply (ms) | Reply to board (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kyber | **1.30** | **1.67** | 1.31, 1.28, 1.27, 1.43, 1.24 | **0.99** | **0.32** |
-| Convex | 12.10 | 83.08 | 12.02, 12.31, 12.47, 12.15, 11.25 | 9.36 | 2.62 |
-| Supabase Postgres Changes | 491.84 | 493.00 | 491.86, 491.81, 491.83, 491.82, 491.85 | 1.35 | 490.49 |
+| Kyber | **1.31** | **2.34** | 1.35, 1.91, 1.24, 1.26, 1.30 | **0.99** | **0.30** |
+| Convex | 12.56 | 67.70 | 12.92, 12.49, 13.07, 12.33, 12.22 | 9.81 | 2.66 |
+| Supabase Postgres Changes | 491.83 | 495.96 | 491.82, 491.80, 491.84, 491.88, 491.82 | 1.40 | 490.45 |
 
-Each system ran 500 writes across five rotated rounds (100 per round). Four of Convex's five runs had p95s between 14.02 and 15.55 ms. Run 3 hit a write burst at 131.39 ms. Realtime's default 100 ms poller backs off 5× when idle, so isolated Postgres Changes writes sit near 492 ms.
+Each system ran 500 writes across five rotated rounds (100 per round). Four of Convex's five runs had p95s between 15.22 and 15.83 ms. Run 3 hit a write burst at 135.61 ms. Realtime's default 100 ms poller backs off 5× when idle, so isolated Postgres Changes writes sit near 492 ms.
 
 ### Writes on a schedule
 
@@ -65,28 +65,28 @@ The writer schedules writes for four seconds per rate across five rotated rounds
 
 | Scheduled/s | System | Writes sent | Correct boards/s | Median from send (ms) |
 | ---: | --- | ---: | ---: | ---: |
-| 60 | Kyber | 100% | 60.0 | 1.12 |
-| 60 | Convex | 100% | 60.0 | 11.27 |
-| 60 | Supabase Postgres Changes | 100% | 2.7 | 6.07 |
-| 120 | Kyber | 100% | 120.0 | 1.01 |
-| 120 | Convex | 100% | 111.5 | 156.01 |
-| 120 | Supabase Postgres Changes | 100% | 43.1 | 5.06 |
-| 240 | Kyber | 100% | 239.9 | 0.97 |
-| 240 | Convex | 53% | 111.5 | 564.34 |
-| 240 | Supabase Postgres Changes | 100% | 96.5 | 2.86 |
-| 480 | Kyber | 100% | 479.7 | 0.93 |
-| 480 | Convex | 26% | 107.6 | 588.41 |
-| 480 | Supabase Postgres Changes | 100% | 92.6 | 1.76 |
-| 960 | Kyber | 100% | 952.5 | 0.84 |
-| 960 | Convex | 12% | 101.8 | 624.42 |
-| 960 | Supabase Postgres Changes | 100% | 70.7 | 1.14 |
-| 1,920 | Kyber | 97% | 1,498.4 | 2.51 |
-| 1,920 | Convex | 6% | 100.9 | 638.73 |
-| 1,920 | Supabase Postgres Changes | 98% | 76.8 | 4.95 |
+| 60 | Kyber | 100% | 60.0 | 1.25 |
+| 60 | Convex | 100% | 60.0 | 11.64 |
+| 60 | Supabase Postgres Changes | 100% | 2.9 | 6.58 |
+| 120 | Kyber | 100% | 120.0 | 1.07 |
+| 120 | Convex | 100% | 107.4 | 259.02 |
+| 120 | Supabase Postgres Changes | 100% | 55.9 | 4.65 |
+| 240 | Kyber | 100% | 239.9 | 0.94 |
+| 240 | Convex | 50% | 105.8 | 596.58 |
+| 240 | Supabase Postgres Changes | 100% | 90.8 | 3.04 |
+| 480 | Kyber | 100% | 479.6 | 0.88 |
+| 480 | Convex | 25% | 103.7 | 613.49 |
+| 480 | Supabase Postgres Changes | 100% | 87.9 | 1.91 |
+| 960 | Kyber | 100% | 958.7 | 0.84 |
+| 960 | Convex | 12% | 100.2 | 638.83 |
+| 960 | Supabase Postgres Changes | 100% | 71.5 | 1.25 |
+| 1,920 | Kyber | 90% | 1,718.3 | 36.46 |
+| 1,920 | Convex | 6% | 99.6 | 640.44 |
+| 1,920 | Supabase Postgres Changes | 86% | 71.9 | 38.96 |
 
-- **Kyber:** Delivered every write through 480 a second and 99.2% at 960 a second. At 1,920 a second on `3296dc0f`, one query's default 10% worker share (`kyber.rerun_max_share`) folded some commits into newer boards.
-- **Convex:** The reader received every write its single WebSocket client sent. That client finished about 101 to 112 mutations a second, hitting the 64-in-flight cap from 240 a second onward. That cap is a single-client limit, not an engine ceiling.
-- **Supabase Postgres Changes:** Refetched on each poller wake, peaking at 96.5 boards a second. Its scheduled median covers only the latest write caught by each refetch, not skipped writes between polls.
+- **Kyber:** Delivered 99.9% of writes through 960 a second and 99.8% of sent writes at 1,920 a second (1,718.3 boards/s).
+- **Convex:** The reader received every write its single WebSocket client sent. That client finished about 100 to 107 mutations a second, hitting the 64-in-flight cap from 240 a second onward. That cap is a single-client limit, not an engine ceiling.
+- **Supabase Postgres Changes:** Refetched on each poller wake, peaking at 90.8 boards a second. Its scheduled median covers only the latest write caught by each refetch, not skipped writes between polls.
 
 ### New boards at 60 Hz
 
@@ -95,8 +95,8 @@ At 60 writes a second, one write is due every 1/60 second. Each number counts ho
 | System | Intervals with a new board/s | Each run |
 | --- | ---: | ---: |
 | Kyber | **60.0** | 60.0, 60.0, 60.0, 60.0, 60.0 |
-| Convex | 59.8 | 60.0, 59.5, 59.5, 59.8, 60.0 |
-| Supabase Postgres Changes | 2.5 | 2.8, 2.0, 3.0, 2.3, 2.5 |
+| Convex | 59.5 | 59.5, 59.8, 59.3, 59.3, 59.5 |
+| Supabase Postgres Changes | 2.5 | 2.8, 2.0, 2.3, 2.8, 2.8 |
 
 The count measures arrivals in JavaScript, not frames a browser drew.
 
@@ -137,9 +137,9 @@ After initial results and five warmups, the writer renames 100 authors per run a
 
 | System | Median (ms) | p95 (ms) | p99 (ms) | Run medians (ms) | Write reply (ms) | Reply to last room (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber | **1.59** | **1.86** | **2.45** | 1.48, 1.65, 1.54, 1.68, 1.61 | **0.96** | **0.63** |
-| Convex | 26.26 | 29.00 | 30.39 | 25.39, 26.52, 26.37, 26.49, 26.33 | 9.43 | 16.66 |
-| Supabase Postgres Changes | 491.71 | 494.17 | 501.84 | 491.71, 491.68, 491.71, 491.70, 491.73 | 1.39 | 490.32 |
+| Kyber | **1.69** | **2.20** | **3.02** | 1.78, 1.60, 1.65, 1.66, 1.74 | **1.00** | **0.69** |
+| Convex | 27.67 | 30.61 | 32.36 | 28.55, 27.27, 27.62, 27.77, 27.34 | 10.12 | 17.31 |
+| Supabase Postgres Changes | 491.72 | 494.22 | 499.97 | 491.76, 491.72, 491.68, 491.71, 491.70 | 1.54 | 490.11 |
 
 Both Kyber and Convex used separate persistent connections for writer and reader (Postgres TCP and Convex WebSocket `ConvexClient`). No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename. Initial load times are omitted because subscription setup concurrency differs across clients.
 
@@ -250,7 +250,7 @@ See [kybersql/bench/rooms](../kybersql/bench/rooms/README.md) for individual wor
 ### Self-hosted environment
 
 - **Machine:** Dedicated GCP `c3-standard-4` VM (`us-east4-a`), 4 Intel Xeon Platinum 8481C vCPUs, 15 GiB RAM, Ubuntu 24.04 (Linux 7.0.0-1021-gcp). Node 26.15.0 ran on the same Docker bridge network. Only one database service ran during each trial.
-- **Postgres (Kyber):** 18.7 with Kyber built from [`3296dc0f`](https://github.com/reylosql/kyber/commit/3296dc0fa9576e8c46b71102ae4020506df38318) preloaded; logical decoding, fsync, and synchronous commit were enabled. Writer used prepared `UPDATE` statements.
+- **Postgres (Kyber):** 18.7 with Kyber built from [`475191d3`](https://github.com/reylosql/kyber/commit/475191d3766996373b793ea74e2102f6bb97267c) preloaded; logical decoding, fsync, and synchronous commit were enabled. Writer used prepared `UPDATE` statements.
 - **Convex:** JS 1.51.2, self-hosted SQLite backend (`ghcr.io/convex/convex-backend@sha256:3f80ac31cae019a7bf7cd638bf4c2b046e3f0f1038fe673c1e7679c1a43577f7`). Separate `ConvexClient` WebSocket connections handled mutations and queries in both workloads.
 - **Supabase Postgres Changes:** Realtime `v2.143.4` (`public.ecr.aws/supabase/realtime@sha256:35e99d3f1cbba5aa5585e8ac3cf70ecc54909ee4aee0626effed93c60fb41439`) and JS 2.119.0 on plain Postgres 18.7 with `wal2json` (no Kyber loaded). Public channels, no RLS, tenant limits raised to 10,000 events/s and 10 MB/s, default 100 ms `poll_interval_ms`.
 
