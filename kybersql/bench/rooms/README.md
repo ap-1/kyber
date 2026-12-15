@@ -115,6 +115,41 @@ The runner prints one JSON object per trial:
 | `bytesPerChange` | Total bytes received divided by measured writes. This reflects each transport's compression, not billed egress. |
 | `neonEvents` | Rows from full replacements and counts of each kind of incremental edit for Neon Realtime. |
 
+## Live leaderboard
+
+The last of 100 players takes the lead. A separate client checks the IDs, scores and order of the top ten on every update:
+
+```sql
+select id, score from scores where league = $1 order by score desc, id limit 10
+```
+
+Use the [backend settings](#other-backends) above in an isolated environment. Run one mode at a time from `kybersql/bench/rooms`. Set `mode` to `kyber`, `changes`, `broadcast` or `convex`:
+
+```sh
+set -e
+node --test refresh.test.mjs workload.test.mjs
+mode=kyber
+for rates in 60,120,240,480,960,1920 1920,960,480,240,120,60 120,480,60,1920,960,240; do
+  node race.mjs "$mode" 30 4 "$rates"
+done > "$mode-race.jsonl"
+node speed-summary.mjs < "$mode-race.jsonl"
+```
+
+The [published runs](../../../site/public/leaderboard.jsonl.gz) used the following setup:
+
+| Component | Configuration |
+| --- | --- |
+| Host | One ARM64 Linux VM on an M1 Max, 4 vCPUs, 6 GiB. Node 26.13.0 and the services on one Docker network. |
+| Postgres | 18.7, logical decoding, fsync and synchronous commit on, Kyber preloaded at `9a30e9a0`, driver at `a8bd701e`. All Postgres modes use an index on league, descending score and ID. |
+| Supabase | [Self-hosted Realtime](https://github.com/supabase/realtime/tree/v2.143.4) with wal2json, public channels, no RLS, 100 ms poll setting and tenant limits of 10,000 events/s and 10,000,000 bytes/s. Restart Realtime before each trial and wait for readiness. |
+| Convex | SQLite, image `ghcr.io/convex/convex-backend@sha256:3f80ac31cae019a7bf7cd638bf4c2b046e3f0f1038fe673c1e7679c1a43577f7`. Deploy [race.js](convex/race.js), [scores.js](convex/scores.js) and [schema.js](convex/schema.js) together. |
+
+For the published order, run the first rate list on Kyber, Changes, Broadcast and Convex in turn. Run the second list on Convex, Broadcast, Kyber and Changes, then the third on Changes, Convex, Broadcast and Kyber. Keep all twelve JSON lines and pipe them together to `node speed-summary.mjs`.
+
+- **Ranking:** Only one player changes per write. Scores always rise to a new high, so the two Supabase clients can maintain the top ten from one row without a refetch. Changes reads the table through the publication. Broadcast uses an update trigger calling `realtime.send`. Kyber and Convex subscribe to indexed queries.
+- **Timing:** After eight warmups, each trial measures 30 isolated writes, four seconds of sequential writes and four seconds per offered rate, with the [counter rules](#single-row-latency-and-refresh-rate) below.
+- **Frames:** Each fixed 1/60-second interval with at least one new result counts once. Exclude arrivals after the scheduled test window. This measures data availability, not rendering. The deadline column counts individual writes instead.
+
 ## Single-row latency and refresh rate
 
 One client writes an increasing counter. Another watches that row:

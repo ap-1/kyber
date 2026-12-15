@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { measureTicks, summarize } from "./refresh.mjs";
+import { freshFrames, measureTicks, summarize } from "./refresh.mjs";
+
+test("a 60 Hz interval counts once, excluding skipped versions and drain time", () => {
+  const samples = [100, 101, 116, null, 117, 150, 1099, 1100, 1110].map((seen) => ({ seen }));
+  assert.equal(freshFrames(samples, 100, 1), 4);
+  assert.throws(() => freshFrames(samples, undefined, 1), /Missing paced trial start/);
+});
 
 test("only distinct delivered versions count, and the clock includes drain time", () => {
   const trial = summarize([

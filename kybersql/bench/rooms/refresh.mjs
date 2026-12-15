@@ -60,10 +60,10 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
   }
   for (let i = 0; i < 8; i++) await roundTrip([]);
   const trials = [];
-  function finish(kind, samples, duration, rate) {
+  function finish(kind, samples, duration, rate, start) {
     for (const s of samples) s.seen = observed.get(s.v) ?? null;
     const offered = rate ? rate * seconds : samples.length;
-    trials.push({ kind, rate, offered, duration, samples, ...summarize(samples, duration) });
+    trials.push({ kind, rate, offered, duration, start, samples, ...summarize(samples, duration) });
   }
   const isolated = [];
   for (let i = 0; i < count; i++) {
@@ -101,10 +101,21 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
       await Promise.all(pending);
       await waitFor(sent);
     }, timeout + seconds * 1000);
-    finish("paced", samples, Math.max(seconds * 1000, performance.now() - start), rate);
+    finish("paced", samples, Math.max(seconds * 1000, performance.now() - start), rate, start);
   }
   await timed(() => sleep(200));
   return { initialMs, repeated, trials };
+}
+
+// Sample at 60 Hz. Several results in one frame supply one new board.
+export function freshFrames(samples, start, seconds) {
+  if (!Number.isFinite(start)) throw new Error("Missing paced trial start");
+  const frames = new Set();
+  for (const { seen } of samples) {
+    if (seen === null || seen < start || seen >= start + seconds * 1000) continue;
+    frames.add(Math.floor((seen - start) * 60 / 1000));
+  }
+  return frames.size;
 }
 
 export function summarize(samples, duration) {

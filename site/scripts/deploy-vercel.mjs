@@ -42,7 +42,7 @@ const OUTPUT_CONFIG = {
       headers: { location: '/index.md' },
     },
     {
-      src: '^/whitepaper/?$',
+      src: '^/(whitepaper|benchmarks)/?$',
       has: [
         {
           type: 'header',
@@ -50,7 +50,7 @@ const OUTPUT_CONFIG = {
           value: '^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$',
         },
       ],
-      dest: '/whitepaper.md',
+      dest: '/$1.md',
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {
@@ -66,7 +66,7 @@ const OUTPUT_CONFIG = {
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {
-      src: '^/(docs|whitepaper)/?$',
+      src: '^/(docs|whitepaper|benchmarks)/?$',
       has: [{ type: 'query', key: 'section' }],
       dest: '/api/section?__page=$1',
     },
@@ -82,6 +82,7 @@ const DIR = import.meta.dirname;
 const INDEX = JSON.parse(readFileSync(path.join(DIR, 'sections.json'), 'utf8'));
 const PAGES = {
   '/docs': readFileSync(path.join(DIR, 'pages/docs.html'), 'utf8'),
+  '/benchmarks': readFileSync(path.join(DIR, 'pages/benchmarks.html'), 'utf8'),
   '/whitepaper': readFileSync(path.join(DIR, 'pages/whitepaper.html'), 'utf8'),
 };
 
@@ -154,6 +155,7 @@ try {
   await cp(CLIENT_DIR, staticDir, { recursive: true });
   await cp(path.join(BUILD_DIR, 'sections.json'), path.join(funcDir, 'sections.json'));
   await cp(path.join(CLIENT_DIR, 'docs/index.html'), path.join(pagesDir, 'docs.html'));
+  await cp(path.join(CLIENT_DIR, 'benchmarks/index.html'), path.join(pagesDir, 'benchmarks.html'));
   await cp(path.join(CLIENT_DIR, 'whitepaper/index.html'), path.join(pagesDir, 'whitepaper.html'));
 
   await writeFile(path.join(stageDir, '.vercel/project.json'), JSON.stringify(PROJECT_JSON) + '\n');

@@ -269,6 +269,16 @@ html #nd-page .prose td:first-child code {
   height: 0.8125rem;
 }
 
+@media (min-width: 30.01rem) {
+  [data-page='benchmarks'] .kd-docs-nav-links a[href='/docs'] {
+    margin-right: -1.25px;
+  }
+
+  [data-page='benchmarks'] .kd-docs-gh-link svg {
+    transform: translateY(-0.5px);
+  }
+}
+
 @media (max-width: 30rem) {
   .kd-docs-nav-inner {
     gap: 0.5rem;

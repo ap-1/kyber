@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Generates 1200x630 Pure Darjeeling section Open Graph PNGs for every visible heading on /docs and
+// Generates 1200x630 Pure Darjeeling section Open Graph PNGs for every visible heading on /docs, /benchmarks and
 // /whitepaper, writing `build/client/og/sections/<hash>.png` and `build/sections.json`.
 // Runs via Node 24+ (native TS/JSX stripping isn't used for JSX; we use React.createElement directly
 // so `node scripts/build-section-cards.mjs` runs with zero loader flags in `nub run build`).
@@ -261,6 +261,7 @@ function collectHeadings(html, pageLabel) {
 
 const PAGES = [
   { route: '/docs', label: 'Docs', file: path.join(CLIENT_DIR, 'docs/index.html') },
+  { route: '/benchmarks', label: 'Benchmarks', file: path.join(CLIENT_DIR, 'benchmarks/index.html') },
   { route: '/whitepaper', label: 'Whitepaper', file: path.join(CLIENT_DIR, 'whitepaper/index.html') },
 ];
 
@@ -284,6 +285,9 @@ async function main() {
   for (const page of PAGES) {
     const html = await readFile(page.file, 'utf8');
     const headings = collectHeadings(html, page.label);
+    if (!html.includes(`rel="canonical" href="${SITE_URL}${page.route}"`) || !headings.length) {
+      throw new Error(`Expected a canonical link to ${page.route} and section headings in ${page.file}`);
+    }
     const cards = Object.create(null);
 
     // Render in small batches so memory stays flat while staying fast (~2-3s total).

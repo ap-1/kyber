@@ -32,7 +32,7 @@
       }
     },
     {
-      "src": "^/whitepaper$",
+      "src": "^/(whitepaper|benchmarks)/?$",
       "has": [
         {
           "type": "header",
@@ -40,7 +40,7 @@
           "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
         }
       ],
-      "dest": "/whitepaper.md",
+      "dest": "/$1.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
@@ -49,7 +49,7 @@
   ],
   "headers": [
     {
-      "source": "/:page(|docs|whitepaper)",
+      "source": "/:page(|docs|whitepaper|benchmarks)",
       "headers": [{ "key": "Vary", "value": "Accept" }]
     },
     {

@@ -24,12 +24,13 @@ export async function loader() {
 
 export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
   if (!loaderData) return [];
+  const benchmarks = loaderData.slug === 'benchmarks';
   return siteMeta(
-    { ...site, ogAlt: 'Kyber: Documentation' },
+    { ...site, ogAlt: benchmarks ? 'Kyber: Benchmarks' : 'Kyber: Documentation' },
     {
-      title: `Docs — ${site.name}`,
+      title: `${benchmarks ? 'Benchmarks' : 'Docs'} — ${site.name}`,
       description: loaderData.description,
-      url: `${site.url}/docs`,
+      url: `${site.url}/${loaderData.slug || 'docs'}`,
       markdown: loaderData.markdown,
       image: loaderData.image,
       type: 'article',
@@ -91,13 +92,14 @@ function ThemeToggle() {
 
 export default function Docs({ loaderData }: Route.ComponentProps) {
   useSectionParam();
+  const benchmarks = loaderData.slug === 'benchmarks';
   return (
-    <div className="kd-docs-single">
+    <div className="kd-docs-single" data-page={loaderData.slug || 'docs'}>
       <header className="kd-docs-nav">
         <div className="kd-docs-nav-inner">
           <Brand />
           <nav className="kd-docs-nav-links" aria-label="Main">
-            <a href="/docs" aria-current="page">
+            <a href="/docs" aria-current={benchmarks ? undefined : 'page'}>
               Docs
             </a>
             <a href="/whitepaper">Whitepaper</a>
@@ -112,10 +114,10 @@ export default function Docs({ loaderData }: Route.ComponentProps) {
       <DocsPage
         data={loaderData}
         brand={<Brand />}
-        title="Documentation"
-        titleAside={<CopyAgentPrompt />}
+        title={benchmarks ? loaderData.title : 'Documentation'}
+        titleAside={benchmarks ? undefined : <CopyAgentPrompt />}
         components={getMDXComponents()}
-        fold={FOLD}
+        fold={benchmarks ? undefined : FOLD}
       />
     </div>
   );

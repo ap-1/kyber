@@ -6,10 +6,12 @@ export default {
   prerender: [
     '/',
     '/docs',
+    '/benchmarks',
     '/whitepaper',
     ...docsPrerender({ page: false, sitemap: 'routes/sitemap.ts', manifest: false }),
     '/opengraph-image.png',
     '/og/docs.png',
+    '/og/benchmarks.png',
     '/og/whitepaper.png',
   ],
 } satisfies Config;
