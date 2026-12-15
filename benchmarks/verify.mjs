@@ -250,15 +250,15 @@ function eq(actual, expected, ctx) {
 }
 
 function verifyPivotedAndDetails(sectionTables, groups, systems, rates, w, tag) {
-  assert.equal(sectionTables.length, 3, `${tag}: expected 3 tables (boards/s, latency, details), got ${sectionTables.length}`);
-  const [tBoards, tLat, tDetails] = sectionTables;
+  assert.equal(sectionTables.length, 3, `${tag}: expected 3 tables (delivered %, latency, details), got ${sectionTables.length}`);
+  const [tPct, tLat, tDetails] = sectionTables;
   for (const mode of systems) {
-    const rb = findRow(tBoards.rows, mode);
+    const rb = findRow(tPct.rows, mode);
     const rl = findRow(tLat.rows, mode);
     for (const rate of rates) {
       const col = `${fmtInt(rate)}/s`;
       const g = groups.get(`paced:${w}:${rate}:${mode}`);
-      eq(rb[col], fmtNum(g.send.length * 1000 / g.duration, 1), `${tag} boards/s ${mode} ${col}`);
+      eq(rb[col], `${fmtNum(100 * g.send.length / g.offered, 1)}%`, `${tag} delivered% ${mode} ${col}`);
       eq(rl[col], fmtNum(percentiles(g.send).p50, 2), `${tag} latency ${mode} ${col}`);
       const rd = findRow(tDetails.rows, mode, (r) => r["Scheduled/s"] === fmtInt(rate));
       eq(rd["Writes sent"], `${Math.round(100 * g.writes / g.offered)}%`, `${tag} details ${rate} ${mode} sent%`);
@@ -301,7 +301,6 @@ for (const mode of shSystems) {
   const row = findRow(tables.get("Self-hosted leaderboard > One write at a time")[0].rows, mode);
   eq(row["Median (ms)"], fmt(percentiles(g.send).p50), `SH iso ${mode} median`);
   eq(row["p95 (ms)"], fmt(percentiles(g.send).p95), `SH iso ${mode} p95`);
-  eq(row["Run medians (ms)"], g.runs.join(", "), `SH iso ${mode} runs`);
   eq(row["Write reply (ms)"], fmt(percentiles(g.write).p50), `SH iso ${mode} write`);
   eq(row["Reply to board (ms)"], fmt(percentiles(g.reply).p50), `SH iso ${mode} reply`);
 }
@@ -309,8 +308,8 @@ verifyPivotedAndDetails(tables.get("Self-hosted leaderboard > Writes on a schedu
 for (const mode of shSystems) {
   const g = shLb.groups.get(`paced:1:60:${mode}`);
   const row = findRow(tables.get("Self-hosted leaderboard > New boards at 60 Hz")[0].rows, mode);
-  eq(row["Intervals with a new board/s"], fmt(g.frames / g.seconds, 1), `SH 60Hz ${mode}`);
-  eq(row["Each run"], g.runs.join(", "), `SH 60Hz ${mode} runs`);
+  eq(row["60 Hz intervals hit"], `${fmt(100 * g.frames / (g.seconds * 60), 1)}%`, `SH 60Hz ${mode} pct`);
+  eq(row["New boards/s"], fmt(g.frames / g.seconds, 1), `SH 60Hz ${mode}`);
 }
 
 const shRm = summarizeRooms(readJsonlGz("rooms-self-hosted.jsonl.gz"), shSystems, "self-hosted rooms");
@@ -320,7 +319,6 @@ for (const mode of shSystems) {
   eq(row["Median (ms)"], fmt(percentiles(g.send).p50), `SH rooms ${mode} p50`);
   eq(row["p95 (ms)"], fmt(percentiles(g.send).p95), `SH rooms ${mode} p95`);
   eq(row["p99 (ms)"], fmt(percentiles(g.send).p99), `SH rooms ${mode} p99`);
-  eq(row["Run medians (ms)"], g.runs.join(", "), `SH rooms ${mode} runs`);
   eq(row["Write reply (ms)"], fmt(percentiles(g.write).p50), `SH rooms ${mode} write`);
   eq(row["Reply to last room (ms)"], fmt(percentiles(g.ack).p50), `SH rooms ${mode} ack`);
 }
@@ -341,7 +339,6 @@ for (const mode of hoSystems) {
   eq(row["TCP RTT (ms)"], fmt(rttMap[mode]), `HO iso ${mode} rtt`);
   eq(row["Median (ms)"], fmt(percentiles(g.send).p50), `HO iso ${mode} median`);
   eq(row["p95 (ms)"], fmt(percentiles(g.send).p95), `HO iso ${mode} p95`);
-  eq(row["Run medians (ms)"], g.runs.join(", "), `HO iso ${mode} runs`);
   eq(row["Write reply (ms)"], fmt(percentiles(g.write).p50), `HO iso ${mode} write`);
   eq(row["Reply to board (ms)"], fmt(percentiles(g.reply).p50), `HO iso ${mode} reply`);
 }
@@ -349,8 +346,8 @@ verifyPivotedAndDetails(tables.get("Hosted leaderboard > Writes on a schedule"),
 for (const mode of hoSystems) {
   const g = hoLb.groups.get(`paced:1:60:${mode}`);
   const row = findRow(tables.get("Hosted leaderboard > New boards at 60 Hz")[0].rows, mode);
-  eq(row["Intervals with a new board/s"], fmt(g.frames / g.seconds, 1), `HO 60Hz ${mode}`);
-  eq(row["Each run"], g.runs.join(", "), `HO 60Hz ${mode} runs`);
+  eq(row["60 Hz intervals hit"], `${fmt(100 * g.frames / (g.seconds * 60), 1)}%`, `HO 60Hz ${mode} pct`);
+  eq(row["New boards/s"], fmt(g.frames / g.seconds, 1), `HO 60Hz ${mode}`);
 }
 
 const hoRm = summarizeRooms(readJsonlGz("rooms-hosted.jsonl.gz"), hoSystems, "hosted rooms");
@@ -360,7 +357,6 @@ for (const mode of hoSystems) {
   eq(row["Median (ms)"], fmt(percentiles(g.send).p50), `HO rooms ${mode} p50`);
   eq(row["p95 (ms)"], fmt(percentiles(g.send).p95), `HO rooms ${mode} p95`);
   eq(row["p99 (ms)"], fmt(percentiles(g.send).p99), `HO rooms ${mode} p99`);
-  eq(row["Run medians (ms)"], g.runs.join(", "), `HO rooms ${mode} runs`);
   eq(row["Write reply (ms)"], fmt(percentiles(g.write).p50), `HO rooms ${mode} write`);
   eq(row["Reply to last room (ms)"], fmt(percentiles(g.ack).p50), `HO rooms ${mode} ack`);
 }
@@ -480,7 +476,6 @@ for (const [mode, re] of Object.entries(nfyMap)) {
     eq(rd["Writes/s"], fmtInt(percentiles(g.wps).p50), `notify det wps ${c} ${mode}`);
     eq(rd["Commit p50 (ms)"], fmt(percentiles(g.p50).p50), `notify det p50 ${c} ${mode}`);
     eq(rd["Commit p95 (ms)"], fmt(percentiles(g.p95).p50), `notify det p95 ${c} ${mode}`);
-    eq(rd["Run writes/s"], g.wps.map(fmtInt).join(", "), `notify det runs ${c} ${mode}`);
   }
 }
 

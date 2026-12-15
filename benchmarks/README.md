@@ -23,7 +23,7 @@ Every benchmark in this directory follows five rules:
 - **Full verification.** Every delivered result is checked in full (every row, value, and order) before stopping the clock. Cold startup is kept out of cross-system tables because subscription concurrency differs across clients.
 - **Rotated rounds and offline audit.** System order and rate order rotate together across every round. Every table cell can be verified offline with zero dependencies by running `node benchmarks/verify.mjs`.
 
-Self-hosted and hosted numbers never share a table.
+Self-hosted and hosted numbers never share a table. Self-hosted sweeps cover the three engines that run locally (`Kyber`, `Convex`, and `Supabase Postgres Changes`); hosted sweeps add `Neon Realtime` and `Cloud Firestore`, which are hosted-only.
 
 ## Self-hosted leaderboard
 
@@ -51,31 +51,31 @@ Each run's ID stands in for the league in Convex. Postgres uses the matching ind
 
 The writer sends one write, waits for its reply and the verified top 10, then pauses 20 ms. The clock runs from sending the write until the reader holds the exact new board:
 
-| System | Median (ms) | p95 (ms) | Run medians (ms) | Write reply (ms) | Reply to board (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Kyber | **1.83** | **2.89** | 1.56, 1.50, 2.39, 2.20, 2.46 | **1.34** | **0.40** |
-| Convex | 13.78 | 16.95 | 13.54, 13.08, 14.14, 14.81, 13.55 | 10.70 | 2.88 |
-| Supabase Postgres Changes | 491.85 | 496.31 | 491.81, 491.84, 491.84, 491.84, 491.97 | 2.11 | 490.10 |
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **1.83** | **2.89** | **1.34** | **0.40** |
+| Convex | 13.78 | 16.95 | 10.70 | 2.88 |
+| Supabase Postgres Changes | 491.85 | 496.31 | 2.11 | 490.10 |
 
 Each system ran 500 writes across five rotated rounds (100 per round). Restoring a fresh SQLite snapshot before each Convex trial keeps its p95 consistent across all five rounds. Realtime's default 100 ms `wal2json` poller backs off 5× when idle, placing isolated Postgres Changes writes near half a second.
 
 ### Writes on a schedule
 
-The writer schedules writes for four seconds per rate across five rotated rounds without waiting for the reader. Newer boards can supersede unseen ones, so the first table counts distinct verified boards received per second:
+The writer schedules writes for four seconds per rate across five rotated rounds without waiting for the reader. Newer boards can supersede unseen ones, so the first table shows the percentage of offered writes delivered as distinct verified boards:
 
 | System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber | **60.0** | **120.0** | **239.9** | **479.4** | **929.2** | **1,517.1** |
-| Convex | 60.0 | 100.8 | 101.3 | 98.3 | 96.3 | 95.2 |
-| Supabase Postgres Changes | 3.1 | 67.3 | 92.5 | 81.8 | 72.3 | 75.0 |
+| Kyber | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **96.8%** | **79.9%** |
+| Convex | 100.0% | 96.5% | 48.7% | 23.7% | 11.6% | 5.7% |
+| Supabase Postgres Changes | 5.3% | 57.3% | 38.5% | 17.1% | 7.5% | 4.0% |
 
 Median latency from sending the write to receiving the verified board (ms, delivered boards only):
 
 | System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber | **2.13** | **1.19** | **0.99** | **0.92** | **0.86** | **40.41** |
+| Kyber | **2.13** | **1.19** | **0.99** | **0.92** | **0.86** | 40.41 |
 | Convex | 12.28 | 420.57 | 620.15 | 638.55 | 665.40 | 675.36 |
-| Supabase Postgres Changes | 7.12 | 5.11 | 3.01 | 2.01 | 1.32 | 40.31 |
+| Supabase Postgres Changes | 7.12 | 5.11 | 3.01 | 2.01 | 1.32 | **40.31** |
 
 <details>
 <summary>Full self-hosted scheduled breakdown (writes sent, reply to board, and median gap)</summary>
@@ -109,13 +109,13 @@ Median latency from sending the write to receiving the verified board (ms, deliv
 
 ### New boards at 60 Hz
 
-At 60 writes a second, one write is due every 1/60 second. Each number counts how many of those 60 intervals brought a new board:
+At 60 writes a second, one write is due every 1/60 second. Each row shows the share of 60 Hz intervals that received a new board:
 
-| System | Intervals with a new board/s | Each run |
+| System | 60 Hz intervals hit | New boards/s |
 | --- | ---: | ---: |
-| Kyber | **60.0** | 60.0, 60.0, 60.0, 60.0, 60.0 |
-| Convex | 59.0 | 59.0, 59.8, 59.0, 58.5, 58.5 |
-| Supabase Postgres Changes | 2.8 | 3.0, 3.0, 3.0, 2.8, 2.3 |
+| Kyber | **100.0%** | **60.0** |
+| Convex | 98.3% | 59.0 |
+| Supabase Postgres Changes | 4.7% | 2.8 |
 
 The count measures arrivals in JavaScript, not frames a browser drew.
 
@@ -154,11 +154,11 @@ Supabase Postgres Changes streams updates on the `author` table and maintains an
 
 After initial results and five warmups, the writer renames 100 authors per run across five rotated rounds (500 total). It pauses 20 ms after all three affected rooms update:
 
-| System | Execution | Median (ms) | p95 (ms) | p99 (ms) | Run medians (ms) | Write reply (ms) | Reply to last room (ms) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber | Server SQL join (1,000 subs) | **2.06** | **3.13** | **3.74** | 1.76, 2.09, 1.93, 2.81, 2.07 | **1.21** | **0.77** |
-| Convex | Server reactive query (1,000 subs) | 28.65 | 31.99 | 34.67 | 28.35, 28.24, 28.37, 28.68, 29.48 | 10.89 | 17.61 |
-| Supabase Postgres Changes | Client-side join (1 author feed) | 491.82 | 495.08 | 501.04 | 491.89, 491.83, 491.72, 491.82, 491.92 | 1.52 | 490.36 |
+| System | Execution | Median (ms) | p95 (ms) | p99 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber | Server SQL join (1,000 subs) | **2.06** | **3.13** | **3.74** | **1.21** | **0.77** |
+| Convex | Server reactive query (1,000 subs) | 28.65 | 31.99 | 34.67 | 10.89 | 17.61 |
+| Supabase Postgres Changes | Client-side join (1 author feed) | 491.82 | 495.08 | 501.04 | 1.52 | 490.36 |
 
 No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename. Initial load times are omitted because subscription setup concurrency differs across clients.
 
@@ -175,27 +175,27 @@ Two architectural differences affect `Write reply` and total latency:
 
 Each system ran 500 isolated writes across five rotated rounds over TLS:
 
-| System | TCP RTT (ms) | Median (ms) | p95 (ms) | Run medians (ms) | Write reply (ms) | Reply to board (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber (cloud VM, TLS) | 0.79 | **1.90** | **3.11** | 2.62, 2.98, 1.73, 1.79, 1.81 | **1.62** | **0.24** |
-| Neon Realtime (4 CU, PG 18) | 3.24 | 8.47 | 9.96 | 9.47, 8.38, 8.13, 8.29, 8.54 | 3.48 | 4.89 |
-| Cloud Firestore (`us-east4`) | 1.17 | 33.44 | 69.18 | 39.13, 31.74, 32.36, 33.19, 34.21 | 19.89 | 12.04 |
-| Convex Cloud (Production S16) | 2.37 | 33.64 | 47.60 | 33.39, 32.30, 34.41, 34.30, 33.18 | 23.61 | 9.75 |
-| Hosted Supabase (Free tier) | 2.88 | 499.64 | 504.62 | 499.23, 499.40, 501.18, 499.10, 499.51 | 5.80 | 493.77 |
+| System | TCP RTT (ms) | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 0.79 | **1.90** | **3.11** | **1.62** | **0.24** |
+| Neon Realtime (4 CU, PG 18) | 3.24 | 8.47 | 9.96 | 3.48 | 4.89 |
+| Cloud Firestore (`us-east4`) | 1.17 | 33.44 | 69.18 | 19.89 | 12.04 |
+| Convex Cloud (Production S16) | 2.37 | 33.64 | 47.60 | 23.61 | 9.75 |
+| Hosted Supabase (Free tier) | 2.88 | 499.64 | 504.62 | 5.80 | 493.77 |
 
 Neon Realtime ran the exact same SQL query as Kyber over a direct non-pooler Postgres connection (`pooled=false`). Cloud Firestore queried a single-field descending index on `score` without a composite league filter. The `TCP RTT` column lists each realtime endpoint; Postgres write RTTs for Neon and Supabase appear in [Hosted environment](#hosted-environment).
 
 ### Writes on a schedule
 
-Distinct verified boards received per second across five rotated rounds (four seconds per rate):
+Percentage of offered writes delivered as distinct verified boards across five rotated rounds (four seconds per rate):
 
 | System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber (cloud VM, TLS) | **60.0** | **120.0** | **239.9** | **479.6** | **959.9** | **1,873.5** |
-| Neon Realtime (4 CU, PG 18) | 60.0 | 120.0 | 239.6 | 472.0 | 465.7 | 301.2 |
-| Cloud Firestore (`us-east4`) | 48.5 | 51.6 | 66.1 | 70.3 | 349.0 | 672.3 |
-| Convex Cloud (Production S16) | 58.6 | 59.1 | 46.7 | 54.0 | 55.3 | 58.5 |
-| Hosted Supabase (Free tier) | 33.2 | 72.1 | 85.7 | 56.8 | 16.0 | 17.0 |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **100.0%** | **97.9%** |
+| Neon Realtime (4 CU, PG 18) | 100.0% | 100.0% | 99.9% | 98.6% | 48.6% | 15.8% |
+| Cloud Firestore (`us-east4`) | 81.3% | 43.4% | 27.9% | 14.9% | 37.2% | 36.0% |
+| Convex Cloud (Production S16) | 99.7% | 63.5% | 28.6% | 14.6% | 7.5% | 3.8% |
+| Hosted Supabase (Free tier) | 56.7% | 60.2% | 35.8% | 11.9% | 1.7% | 0.9% |
 
 Median latency from sending the write to receiving the verified board (ms, delivered boards only):
 
@@ -253,15 +253,15 @@ Median latency from sending the write to receiving the verified board (ms, deliv
 
 ### New boards at 60 Hz
 
-At 60 writes a second, each count shows how many of the 60 intervals brought a new board:
+At 60 writes a second, each row shows the share of 60 Hz intervals that received a new board:
 
-| System | Intervals with a new board/s | Each run |
+| System | 60 Hz intervals hit | New boards/s |
 | --- | ---: | ---: |
-| Kyber (cloud VM, TLS) | **60.0** | 60.0, 60.0, 60.0, 60.0, 60.0 |
-| Neon Realtime (4 CU, PG 18) | 59.8 | 60.0, 60.0, 59.8, 60.0, 59.3 |
-| Convex Cloud (Production S16) | 53.9 | 54.3, 54.0, 54.3, 53.8, 53.3 |
-| Hosted Supabase (Free tier) | 30.1 | 10.3, 47.3, 18.5, 38.5, 36.3 |
-| Cloud Firestore (`us-east4`) | 29.9 | 32.0, 27.0, 32.8, 28.5, 29.3 |
+| Kyber (cloud VM, TLS) | **100.0%** | **60.0** |
+| Neon Realtime (4 CU, PG 18) | 99.7% | 59.8 |
+| Cloud Firestore (`us-east4`) | 49.8% | 29.9 |
+| Convex Cloud (Production S16) | 89.8% | 53.9 |
+| Hosted Supabase (Free tier) | 50.3% | 30.1 |
 
 The count measures arrivals in JavaScript, not frames a browser drew.
 
@@ -269,13 +269,13 @@ The count measures arrivals in JavaScript, not frames a browser drew.
 
 All five targets rotated together across five rounds (500 warm author renames each), pausing 20 ms after all three affected rooms updated:
 
-| System | Execution | Median (ms) | p95 (ms) | p99 (ms) | Run medians (ms) | Write reply (ms) | Reply to last room (ms) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Kyber (cloud VM, TLS) | Server SQL join (1,000 subs) | **2.17** | **3.24** | **3.65** | 2.92, 1.93, 2.95, 2.11, 2.94 | **1.49** | **0.61** |
-| Neon Realtime (4 CU, PG 18) | Server SQL join (1,000 subs) | 11.36 | 53.16 | 56.89 | 10.76, 11.78, 11.72, 11.64, 10.66 | 4.02 | 7.58 |
-| Cloud Firestore (`us-east4`) | Client-side join (1 author feed) | 30.13 | 42.78 | 85.22 | 27.13, 29.42, 29.58, 31.14, 30.59 | 19.37 | 9.07 |
-| Convex Cloud (Production S16) | Server reactive query (1,000 subs) | 87.08 | 112.43 | 135.52 | 83.32, 84.09, 80.09, 95.95, 88.54 | 25.62 | 60.09 |
-| Hosted Supabase (Free tier) | Client-side join (1 author feed) | 499.60 | 639.92 | 651.80 | 499.50, 499.29, 499.06, 499.84, 500.64 | 5.38 | 494.27 |
+| System | Execution | Median (ms) | p95 (ms) | p99 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | Server SQL join (1,000 subs) | **2.17** | **3.24** | **3.65** | **1.49** | **0.61** |
+| Neon Realtime (4 CU, PG 18) | Server SQL join (1,000 subs) | 11.36 | 53.16 | 56.89 | 4.02 | 7.58 |
+| Cloud Firestore (`us-east4`) | Client-side join (1 author feed) | 30.13 | 42.78 | 85.22 | 19.37 | 9.07 |
+| Convex Cloud (Production S16) | Server reactive query (1,000 subs) | 87.08 | 112.43 | 135.52 | 25.62 | 60.09 |
+| Hosted Supabase (Free tier) | Client-side join (1 author feed) | 499.60 | 639.92 | 651.80 | 5.38 | 494.27 |
 
 Cloud Firestore and Hosted Supabase lack server-side live joins. Both read fixed room membership once and update an in-memory join from one author feed. No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename.
 
@@ -285,14 +285,14 @@ One `ConvexClient` serializes mutations per session, and one Postgres connection
 
 ### Hosted (8 concurrent writers)
 
-Distinct verified boards received per second:
+Percentage of offered writes delivered as distinct verified boards:
 
 | System | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: |
-| Kyber (cloud VM, TLS) | **239.9** | **479.8** | **957.9** | **1,743.5** |
-| Neon Realtime (4 CU, PG 18) | 239.2 | 470.3 | 464.5 | 338.5 |
-| Cloud Firestore (`us-east4`) | 58.4 | 69.0 | 378.8 | 696.1 |
-| Convex Cloud (Production S16) | 83.7 | 73.9 | 77.8 | 74.9 |
+| Kyber (cloud VM, TLS) | **100.0%** | **99.9%** | **99.8%** | **90.8%** |
+| Neon Realtime (4 CU, PG 18) | 99.8% | 98.1% | 48.5% | 17.7% |
+| Cloud Firestore (`us-east4`) | 24.7% | 14.6% | 40.5% | 37.3% |
+| Convex Cloud (Production S16) | 35.7% | 16.2% | 8.5% | 4.1% |
 
 Median latency from send (ms, delivered boards only):
 
@@ -331,12 +331,12 @@ Eight writers clear Convex Cloud's single-client stall, multiplying completed mu
 
 ### Self-hosted (8 concurrent writers)
 
-Distinct verified boards received per second on one shared `c3-standard-4` VM:
+Percentage of offered writes delivered as distinct verified boards on one shared `c3-standard-4` VM:
 
 | System | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: |
-| Kyber | **239.8** | **479.7** | **952.2** | **936.9** |
-| Convex | 46.6 | 48.0 | 44.9 | 46.0 |
+| Kyber | **99.9%** | **99.9%** | **99.2%** | **48.8%** |
+| Convex | 21.1% | 10.9% | 5.1% | 2.6% |
 
 Median latency from send (ms, delivered boards only):
 
@@ -373,9 +373,9 @@ Live queries coalesce intermediate states rather than dropping data, so every sy
 | --- | ---: | ---: | ---: |
 | Kyber (cloud VM, TLS) | **960/s** | **1,920/s** | **> 1,920/s** |
 | Neon Realtime (4 CU, PG 18) | 240/s | 480/s | 480/s |
+| Cloud Firestore (`us-east4`) | < 60/s | < 60/s | 60/s |
 | Convex Cloud (Production S16) | 60/s | 60/s | 120/s |
 | Hosted Supabase (Free tier) | < 60/s | < 60/s | 120/s |
-| Cloud Firestore (`us-east4`) | < 60/s | < 60/s | 60/s |
 
 All four hosted competitors crossed each threshold with zero writer backpressure skips except Convex Cloud at 120 writes a second. Even with eight writers and zero skips at 240 writes a second, Convex Cloud delivered under half of offered transitions.
 
@@ -443,10 +443,10 @@ Network traffic is independent of RTT and write durability. On a 5,000-player ta
 | System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Kyber (cloud VM, TLS) | 219.9 | 222.9 | **226.9** | **219.8** | **3.09** |
-| Convex Cloud (Production S16) | **56.9** | **101.9** | 8,128.3 | 8,108.9 | 116.23 |
-| Hosted Supabase (Free tier) | 1,246.4 | 4,013.0 | 36,568.0 | 36,483.5 | 505.98 |
 | Neon Realtime (4 CU, PG 18) | 2,897.2 | 12,055.2 | 116,822.2 | 116,733.6 | 13.39 |
 | Cloud Firestore (`us-east4`) | 4,246.5 | 20,091.1 | 198,733.5 | 277.8 | 169.18 |
+| Convex Cloud (Production S16) | **56.9** | **101.9** | 8,128.3 | 8,108.9 | 116.23 |
+| Hosted Supabase (Free tier) | 1,246.4 | 4,013.0 | 36,568.0 | 36,483.5 | 505.98 |
 
 ### Self-hosted (plain TCP/WS)
 
@@ -499,22 +499,22 @@ Median commit latency (ms):
 | Bare `NOTIFY` trigger (no refetch) | 0.56 | 4.28 | 19.08 | 35.78 |
 
 <details>
-<summary>Full LISTEN/NOTIFY breakdown (p95 commit latency and per-run writes/s)</summary>
+<summary>Full LISTEN/NOTIFY breakdown (p95 commit latency)</summary>
 
-| Writers | Configuration | Writes/s | Commit p50 (ms) | Commit p95 (ms) | Run writes/s |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Plain Postgres (`wal_level = replica`) | 1,741 | 0.53 | 0.89 | 1,741, 1,641, 1,759 |
-| 1 | Kyber (1,000 live queries) | 1,505 | 0.62 | 0.94 | 1,308, 1,625, 1,505 |
-| 1 | Bare `NOTIFY` trigger (no refetch) | 1,611 | 0.56 | 0.97 | 1,632, 1,462, 1,611 |
-| 8 | Plain Postgres (`wal_level = replica`) | 6,346 | 1.10 | 2.31 | 7,571, 4,610, 6,346 |
-| 8 | Kyber (1,000 live queries) | 6,701 | 1.08 | 2.00 | 6,058, 7,220, 6,701 |
-| 8 | Bare `NOTIFY` trigger (no refetch) | 1,767 | 4.28 | 5.89 | 1,790, 1,691, 1,767 |
-| 32 | Plain Postgres (`wal_level = replica`) | 25,543 | 1.18 | 1.92 | 25,543, 23,695, 26,351 |
-| 32 | Kyber (1,000 live queries) | 18,039 | 1.53 | 3.13 | 18,039, 18,266, 17,985 |
-| 32 | Bare `NOTIFY` trigger (no refetch) | 1,654 | 19.08 | 23.11 | 1,848, 1,126, 1,654 |
-| 64 | Plain Postgres (`wal_level = replica`) | 34,396 | 1.68 | 3.04 | 32,765, 34,396, 35,980 |
-| 64 | Kyber (1,000 live queries) | 20,775 | 2.66 | 6.32 | 20,879, 20,775, 20,395 |
-| 64 | Bare `NOTIFY` trigger (no refetch) | 1,520 | 35.78 | 53.76 | 1,520, 1,419, 1,761 |
+| Writers | Configuration | Writes/s | Commit p50 (ms) | Commit p95 (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Plain Postgres (`wal_level = replica`) | 1,741 | 0.53 | 0.89 |
+| 1 | Kyber (1,000 live queries) | 1,505 | 0.62 | 0.94 |
+| 1 | Bare `NOTIFY` trigger (no refetch) | 1,611 | 0.56 | 0.97 |
+| 8 | Plain Postgres (`wal_level = replica`) | 6,346 | 1.10 | 2.31 |
+| 8 | Kyber (1,000 live queries) | 6,701 | 1.08 | 2.00 |
+| 8 | Bare `NOTIFY` trigger (no refetch) | 1,767 | 4.28 | 5.89 |
+| 32 | Plain Postgres (`wal_level = replica`) | 25,543 | 1.18 | 1.92 |
+| 32 | Kyber (1,000 live queries) | 18,039 | 1.53 | 3.13 |
+| 32 | Bare `NOTIFY` trigger (no refetch) | 1,654 | 19.08 | 23.11 |
+| 64 | Plain Postgres (`wal_level = replica`) | 34,396 | 1.68 | 3.04 |
+| 64 | Kyber (1,000 live queries) | 20,775 | 2.66 | 6.32 |
+| 64 | Bare `NOTIFY` trigger (no refetch) | 1,520 | 35.78 | 53.76 |
 
 </details>
 
