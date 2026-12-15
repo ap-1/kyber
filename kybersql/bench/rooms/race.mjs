@@ -81,23 +81,48 @@ export function createConcurrentVerifier() {
   const scores = new Int32Array(POOL * 2);
   for (const { id, score } of initialScores()) scores[id] = score;
   let settled = 0;
+  let trackedUpTo = 0;
+  const touched = new Map();
   const credited = new Set([0]);
   let reorderedCount = 0;
+
+  function syncTouched(sent) {
+    while (trackedUpTo < sent) {
+      const w = ++trackedUpTo;
+      const { id, score } = writeForVersion(w);
+      let list = touched.get(id);
+      if (!list) {
+        list = [];
+        touched.set(id, list);
+      }
+      list.push({ w, score });
+    }
+  }
 
   return {
     get reorderedCount() { return reorderedCount; },
     verify(rows, sent, ackedPrefix = sent) {
+      syncTouched(sent);
       const exact = verifyBoard(rows);
-      // Only treat an exact prefix match as settled when every write up to it
-      // has been acknowledged; otherwise an unapplied promote+demote pair looks
-      // identical to an already-demoted prefix.
-      if (exact !== null && exact >= settled && exact <= ackedPrefix && exact <= sent) {
+      // Only advance settled at quiet boundaries (initial state, single-write
+      // isolated step where only one write occurred since settled, or full drain
+      // where every write 1..sent has been acknowledged). Mid-burst snapshots stay
+      // verified against (settled, sent] so reader stream lag can never collide
+      // with a premature settled jump.
+      const canSettle = exact !== null && exact === sent && (
+        exact === 0 ||
+        exact === settled + 1 ||
+        ackedPrefix === sent
+      );
+      if (canSettle) {
         const prev = settled;
         for (let w = prev + 1; w <= exact; w++) {
           const { id, score } = writeForVersion(w);
           scores[id] = score;
         }
         settled = exact;
+        touched.clear();
+        trackedUpTo = settled;
         if (exact === 0) return { v: 0, settled: 0 };
         let pick = null;
         for (let w = exact; w > prev; w--) {
@@ -110,7 +135,7 @@ export function createConcurrentVerifier() {
         return { v: pick, settled: exact };
       }
 
-      // Check concurrent out-of-order writes in (settled, sent].
+      // Verify any in-flight board against (settled, sent].
       if (rows.length !== 10 || sent <= settled) return null;
       const inBoard = new Uint8Array(POOL * 2);
       for (let i = 0; i < 10; i++) {
@@ -124,18 +149,7 @@ export function createConcurrentVerifier() {
         }
       }
 
-      const touched = new Map();
-      for (let w = settled + 1; w <= sent; w++) {
-        const { id, score } = writeForVersion(w);
-        let list = touched.get(id);
-        if (!list) {
-          list = [];
-          touched.set(id, list);
-        }
-        list.push({ w, score });
-      }
-
-      // Every displayed row must match its settled score or a pending write in (settled, sent].
+      // Every displayed row must match its settled score or a write in (settled, sent].
       for (let i = 0; i < 10; i++) {
         const { id, score } = rows[i];
         if (score === scores[id]) continue;
@@ -157,14 +171,12 @@ export function createConcurrentVerifier() {
       }
 
       // Credit at most one newly-visible write for this verified intermediate board.
-      reorderedCount++;
+      if (exact === null) reorderedCount++;
       let pick = null;
       for (let w = sent; w > settled; w--) {
         if (credited.has(w)) continue;
         const { id, score } = writeForVersion(w);
         if (score === DEMOTED) {
-          // Only credit a demotion on an intermediate board if its matching promotion
-          // (w - 2) was already seen and the player has now left the board.
           if (!inBoard[id] && credited.has(w - 2)) {
             pick = w;
             break;
@@ -357,6 +369,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   let ackedPrefix = 0;
   const ackedSet = new Set();
   let lastRows = null;
+  let lastRowsAcked = 0;
   let emitFn = null;
   let result;
   try {
@@ -370,11 +383,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           while (ackedSet.has(ackedPrefix + 1)) {
             ackedSet.delete(++ackedPrefix);
           }
-          // If the latest delivered board already equals the now-acknowledged exact
-          // prefix (delivery beat acknowledgement), advance settled right away.
-          if (lastRows && emitFn) {
+          // When the final pending write of a burst acks and the latest delivered
+          // board already equals exact expectedBoard(sentCount), settle now.
+          if (lastRows && emitFn && ackedPrefix === sentCount) {
             const exact = verifyBoard(lastRows);
-            if (exact !== null && exact <= ackedPrefix) {
+            if (exact === sentCount && exact - 1 <= lastRowsAcked) {
               const checked = verifier.verify(lastRows, sentCount, ackedPrefix);
               if (checked && checked.settled !== null) emitFn(checked.v, checked.settled);
             }
@@ -392,6 +405,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
             return;
           }
           lastRows = rows;
+          lastRowsAcked = ackedPrefix;
           const checked = verifier.verify(rows, sentCount, ackedPrefix);
           if (checked === null) return fail(new Error("Invalid top ten: " + JSON.stringify(rows.slice(0, 3))));
           emit(checked.v, checked.settled);

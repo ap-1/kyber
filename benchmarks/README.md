@@ -145,19 +145,20 @@ Both Kyber and Convex used separate persistent connections for writer and reader
 
 ## Hosted leaderboard
 
-These runs repeat the 1,000-player leaderboard from one GCP client VM (`us-east4-a`) over TLS. Every target sits in Northern Virginia: a Kyber VM (`us-east4-b`), Convex Cloud Production, and Hosted Supabase (`us-east-1`).
+These runs repeat the 1,000-player leaderboard from one GCP client VM (`us-east4-a`) over TLS. All four targets run in Northern Virginia: Kyber (`us-east4-b`), Cloud Firestore (`us-east4`), Convex Cloud, and Hosted Supabase (`us-east-1`).
 
 ### One write at a time
 
-Each system ran 500 isolated writes across five rotated rounds over TLS:
+Each system ran 500 isolated writes across five rounds over TLS:
 
 | System | Median (ms) | p95 (ms) | Run medians (ms) | Write reply (ms) | Reply to board (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Kyber (cloud VM, TLS) | **2.29** | **3.25** | 2.89, 2.08, 2.92, 2.06, 1.97 | **1.72** | **0.30** |
+| Cloud Firestore (`us-east4`) | 31.59 | 68.07 | 33.91, 31.79, 39.05, 26.71, 31.07 | 17.84 | 12.87 |
 | Convex Cloud (Production S16) | 35.77 | 50.50 | 33.89, 35.40, 34.73, 40.36, 36.58 | 25.77 | 9.67 |
 | Hosted Supabase Postgres Changes | 499.67 | 505.22 | 499.60, 499.68, 500.10, 499.71, 499.19 | 5.23 | 494.30 |
 
-Baseline TCP round-trip times for every endpoint are listed in [Hosted environment](#hosted-environment). Cloud Firestore (`us-east4`) will join this table once its project quota covers the five-round sweep.
+Baseline TCP round-trip times appear in [Hosted environment](#hosted-environment). Kyber, Convex Cloud, and Hosted Supabase rotated together across five rounds. Cloud Firestore ran its five rounds right afterward on the same client VM once Blaze billing was active.
 
 ### Writes on a schedule
 
@@ -166,25 +167,32 @@ The writer scheduled writes for four seconds per rate across five rotated rounds
 | Scheduled/s | System | Writes sent | Correct boards/s | Median from send (ms) |
 | ---: | --- | ---: | ---: | ---: |
 | 60 | Kyber (cloud VM, TLS) | 100% | 60.0 | 2.08 |
+| 60 | Cloud Firestore (`us-east4`) | 100% | 48.9 | 38.06 |
 | 60 | Convex Cloud (Production S16) | 100% | 54.4 | 74.98 |
 | 60 | Hosted Supabase Postgres Changes | 100% | 30.2 | 11.59 |
 | 120 | Kyber (cloud VM, TLS) | 100% | 120.0 | 1.63 |
+| 120 | Cloud Firestore (`us-east4`) | 100% | 51.9 | 37.52 |
 | 120 | Convex Cloud (Production S16) | 59% | 55.4 | 1,049.79 |
 | 120 | Hosted Supabase Postgres Changes | 100% | 78.4 | 8.78 |
 | 240 | Kyber (cloud VM, TLS) | 100% | 239.9 | 1.49 |
+| 240 | Cloud Firestore (`us-east4`) | 100% | 66.3 | 33.11 |
 | 240 | Convex Cloud (Production S16) | 31% | 56.7 | 1,051.08 |
 | 240 | Hosted Supabase Postgres Changes | 100% | 91.1 | 7.61 |
 | 480 | Kyber (cloud VM, TLS) | 100% | 479.4 | 1.39 |
+| 480 | Cloud Firestore (`us-east4`) | 100% | 72.6 | 35.61 |
 | 480 | Convex Cloud (Production S16) | 15% | 56.9 | 1,067.10 |
 | 480 | Hosted Supabase Postgres Changes | 100% | 53.0 | 6.60 |
 | 960 | Kyber (cloud VM, TLS) | 100% | 957.5 | 1.31 |
+| 960 | Cloud Firestore (`us-east4`) | 90% | 342.0 | 64.52 |
 | 960 | Convex Cloud (Production S16) | 8% | 56.9 | 1,053.44 |
 | 960 | Hosted Supabase Postgres Changes | 94% | 15.3 | 70.71 |
 | 1,920 | Kyber (cloud VM, TLS) | 96% | 1,823.0 | 24.22 |
+| 1,920 | Cloud Firestore (`us-east4`) | 55% | 680.3 | 58.55 |
 | 1,920 | Convex Cloud (Production S16) | 4% | 58.8 | 1,057.68 |
 | 1,920 | Hosted Supabase Postgres Changes | 47% | 15.8 | 71.32 |
 
 - **Kyber (cloud VM, TLS):** Built from `475191d3` with listener read-ahead enabled and uncontested worker reruns. It delivered 99.9% of sent writes at 1,920 a second across zones over TLS.
+- **Cloud Firestore (`us-east4`):** Coalesced snapshots to 49 to 73 boards a second through 480 writes a second, then streamed up to 680.3 verified boards a second at 1,920 writes a second. Because parallel gRPC writes to different documents can commit out of send order, `race.mjs` chains writes per document and verifies reordered intermediate boards in full.
 - **Convex Cloud (Production S16):** Delivered nearly every write its single WebSocket client sent, plateauing at 54 to 59 mutations a second on the 64-in-flight client cap from 120 a second onward.
 - **Hosted Supabase Postgres Changes:** Peaked at 91.1 boards a second at 240 writes a second before falling to 15 to 16 a second at 960 to 1,920 writes a second under the Free tier's 100 events/s Realtime limit and pooler load.
 
@@ -196,21 +204,23 @@ At 60 writes a second, each count shows how many of the 60 intervals brought a n
 | --- | ---: | ---: |
 | Kyber (cloud VM, TLS) | **60.0** | 60.0, 60.0, 60.0, 60.0, 60.0 |
 | Convex Cloud (Production S16) | 50.0 | 50.0, 52.3, 53.3, 45.8, 49.0 |
+| Cloud Firestore (`us-east4`) | 30.9 | 33.8, 31.8, 29.3, 29.3, 30.5 |
 | Hosted Supabase Postgres Changes | 24.4 | 7.3, 34.0, 13.5, 26.8, 40.8 |
 
 The count measures arrivals in JavaScript, not frames a browser drew.
 
 ## Hosted 1,000-room join
 
-The same client VM ran 500 warm author renames across 1,000 watched rooms over five rotated rounds. Each round ran 100 renames, pausing 20 ms after all three affected rooms updated:
+The same client VM ran 500 warm author renames across 1,000 watched rooms over five rounds. Each round ran 100 renames, pausing 20 ms after all three affected rooms updated:
 
 | System | Median (ms) | p95 (ms) | p99 (ms) | Run medians (ms) | Write reply (ms) | Reply to last room (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Kyber (cloud VM, TLS) | **2.07** | **3.18** | **3.39** | 1.92, 2.85, 2.96, 1.92, 2.12 | **1.49** | **0.52** |
+| Cloud Firestore (`us-east4`) | 25.76 | 34.93 | 47.27 | 26.61, 23.25, 21.98, 27.64, 27.52 | 15.54 | 8.76 |
 | Convex Cloud (Production S16) | 87.32 | 119.95 | 204.02 | 83.44, 81.89, 91.24, 84.57, 99.53 | 24.36 | 62.03 |
 | Hosted Supabase Postgres Changes | 499.23 | 575.15 | 582.83 | 498.68, 499.25, 499.25, 499.83, 499.32 | 5.66 | 493.91 |
 
-No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename. Baseline TCP round-trip times before this run appear in [Hosted environment](#hosted-environment).
+Cloud Firestore has no server-side joins. Instead, [firestore.mjs](../kybersql/bench/rooms/firestore.mjs) reads fixed room membership once and updates an in-memory join from one `authors` listener. No system emitted extra snapshots, and 997 unaffected rooms stayed quiet on every rename.
 
 ## Reproduction
 
@@ -248,6 +258,7 @@ See [kybersql/bench/rooms](../kybersql/bench/rooms/README.md) for individual wor
 
 - **Client machine:** Dedicated GCP `c3-standard-4` VM (`us-east4-a`), 4 Intel Xeon Platinum 8481C vCPUs, 15 GiB RAM, Ubuntu 24.04 (Linux 7.0.0-1021-gcp), Node 26.15.0.
 - **Kyber (cloud VM, TLS):** Dedicated GCP `c3-standard-4` VM in a separate zone (`us-east4-b`), Postgres 18.7 with Kyber built from [`475191d3`](https://github.com/reylosql/kyber/commit/475191d3766996373b793ea74e2102f6bb97267c) preloaded (`kyber.read_ahead = on`, `fsync = on`, `synchronous_commit = on`). Connected across zones over verified TLS (`sslmode=verify-full`).
+- **Cloud Firestore:** Standard edition (Native mode) in GCP `us-east4 (Northern Virginia)` on the Firebase Blaze plan, `@google-cloud/firestore` 9.4.1 over gRPC/TLS. Separate `Firestore` client instances handled writes and listeners.
 - **Convex Cloud:** Production deployment in `US East (N. Virginia)`, deployment class S16, JS 1.51.2 over WSS. Separate `ConvexClient` WebSocket connections handled mutations and queries.
 - **Hosted Supabase:** Free-tier project in AWS `us-east-1`, Postgres 17.12, Realtime `2.190.13` (`100` events/s and `100 KB/s` tier limits), JS 2.119.0. Postgres traffic used the IPv4 Supavisor session pooler on port 5432 (`sslmode=require`). Auto-enabled RLS was disabled on temporary benchmark tables to match other backends, and an anchor table stayed in `supabase_realtime` during the run so the `wal2json` slot remained active.
 
@@ -256,6 +267,7 @@ Before each hosted run, 50 TCP probes measured baseline round-trip times ([env-h
 | Endpoint | Region | Leaderboard median / p95 (ms) | Rooms median / p95 (ms) |
 | --- | --- | ---: | ---: |
 | Kyber VM (Postgres TLS) | GCP `us-east4-b` | 0.97 / 1.22 | 0.79 / 0.91 |
+| Cloud Firestore (gRPC/TLS) | GCP `us-east4` | 0.97 / 1.32 | 0.97 / 1.32 |
 | Convex Cloud (WSS) | AWS `us-east-1` | 2.46 / 3.15 | 2.39 / 3.11 |
 | Supabase Realtime (WSS) | AWS `us-east-1` | 2.78 / 3.19 | 2.57 / 3.33 |
 | Supabase Postgres (session pooler) | AWS `us-east-1` | 4.59 / 7.50 | 4.30 / 7.47 |

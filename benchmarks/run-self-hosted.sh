@@ -79,7 +79,7 @@ PG_VER="$(docker run --rm "$PG_KYBER_IMG" postgres --version)"
 NODE_VER="$(docker run --rm "$CLIENT_IMG" node -v)"
 CONVEX_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$CONVEX_IMG" 2>/dev/null || echo "$CONVEX_IMG")"
 REALTIME_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$REALTIME_IMG" 2>/dev/null || echo "$REALTIME_IMG")"
-GIT_SHA="${GIT_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
+GIT_SHA="${KYBER_GIT_SHA:-${GIT_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}}"
 CPU_MODEL="$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')"
 CPU_COUNT="$(nproc)"
 MEM_TOTAL="$(free -h | awk '/Mem:/{print $2}')"
@@ -154,7 +154,7 @@ start_service() {
       -c fsync=on \
       -c synchronous_commit=on >/dev/null
     for i in $(seq 1 40); do
-      docker exec bench-pg-kyber pg_isready -U postgres >/dev/null 2>&1 && break
+      docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
       sleep 0.5
     done
     docker exec bench-pg-kyber psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS kyber;" >/dev/null
@@ -178,7 +178,7 @@ start_service() {
       -c fsync=on \
       -c synchronous_commit=on >/dev/null
     for i in $(seq 1 40); do
-      docker exec bench-pg-supa pg_isready -U postgres >/dev/null 2>&1 && break
+      docker exec bench-pg-supa pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
       sleep 0.5
     done
     docker exec -i bench-pg-supa psql -U postgres -v ON_ERROR_STOP=1 >/dev/null <<SQL

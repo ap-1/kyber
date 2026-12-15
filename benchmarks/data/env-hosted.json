@@ -43,6 +43,13 @@
         "maxBytesPerSecond": 100000,
         "maxConcurrentUsers": 200
       }
+    },
+    "firestore": {
+      "provider": "Google Cloud Firestore (Firebase Blaze)",
+      "edition": "Standard (Native mode)",
+      "location": "us-east4 (Northern Virginia)",
+      "clientVersion": "@google-cloud/firestore 9.4.1",
+      "notes": "Per-document write chaining and concurrent out-of-order board verification on scheduled leaderboard runs; single authors collection listener with in-memory join on 1,000-room workload"
     }
   },
   "leaderboardRun": {
@@ -118,6 +125,21 @@
         "minMs": 1.9,
         "p50Ms": 2.57,
         "p95Ms": 3.33
+      }
+    }
+  },
+  "firestoreRun": {
+    "measuredAt": "2026-12-15T17:55:27.783Z",
+    "systems": [
+      "firestore"
+    ],
+    "tcpRtt": {
+      "firestore": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 0.78,
+        "p50Ms": 0.97,
+        "p95Ms": 1.32
       }
     }
   }
