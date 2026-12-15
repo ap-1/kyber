@@ -343,15 +343,16 @@ export function layoutPhrase(text: string, scale = 46, centerY = 0, stepPx = 6):
 }
 
 const PHRASES: Array<{ text: string; color: string; width: number; scale: number; y: number }> = [
-  { text: 'draw here!', color: 'purple', width: 4, scale: 48, y: -12 },
-  { text: 'live in postgres', color: 'blue', width: 4, scale: 38, y: 18 },
-  { text: 'say hi!', color: 'orange', width: 4, scale: 50, y: -18 },
-  { text: 'try drawing!', color: 'green', width: 4, scale: 42, y: 14 },
+  { text: 'draw here!', color: 'purple', width: 4, scale: 42, y: -108 },
+  { text: 'live in postgres', color: 'blue', width: 4, scale: 36, y: -36 },
+  { text: 'say hi!', color: 'orange', width: 4, scale: 44, y: 36 },
+  { text: 'try drawing!', color: 'green', width: 4, scale: 38, y: 108 },
 ];
 
 const WS_URL = process.env.DEMO_WS ?? 'wss://draw.kybersql.com/api/demo/events';
 const CLIENT_ID = process.env.CLIENT_ID ?? 'kyber-bot';
-const PAUSE_MS = Number(process.env.PAUSE_MS ?? 4_500);
+// 4 non-overlapping bands × (~4.5s write + 11.5s pause) ≈ 64s cycle > 60s stroke lifetime, so phrases never collide.
+const PAUSE_MS = Number(process.env.PAUSE_MS ?? 11_500);
 const FRAME_MS = 32;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
