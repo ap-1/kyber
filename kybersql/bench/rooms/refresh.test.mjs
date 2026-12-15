@@ -208,4 +208,16 @@ test("speed-summary.mjs and wire-summary.mjs run offline with zero dependencies"
   });
   assert.match(wireOut, /220\.0/);
   assert.match(wireOut, /demote/);
+
+  const notifyFixture = JSON.stringify({
+    workload: "concurrent",
+    mode: "notify",
+    results: [{ concurrency: 32, ops: 1000, elapsedMs: 1000, writesPerSec: 1654, commitLatency: { p50: 19.08, p95: 23.11, p99: 25.13, max: 30.0 } }],
+  }) + "\n";
+  const notifyOut = execFileSync(process.execPath, [join(HERE, "notify-summary.mjs")], {
+    input: notifyFixture,
+    encoding: "utf8",
+  });
+  assert.match(notifyOut, /1,654/);
+  assert.match(notifyOut, /19\.08/);
 });

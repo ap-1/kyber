@@ -11,9 +11,9 @@ set -euo pipefail
 #   ./benchmarks/run-self-hosted.sh <output-dir> [rounds=5] [isolated=100] [paced_sec=4] [rooms=1000] [renames=100]
 #
 # Environment overrides:
-#   WORKLOADS  Space-separated subset of: leaderboard rooms wire multiwriter overhead
-#              (default: "leaderboard rooms wire multiwriter overhead")
-#   WIRE_ROUNDS=3  WIRE_WRITES=50  MULTI_ROUNDS=3  OVERHEAD_ROUNDS=3
+#   WORKLOADS  Space-separated subset of: leaderboard rooms wire multiwriter overhead notify
+#              (default: "leaderboard rooms wire multiwriter overhead notify")
+#   WIRE_ROUNDS=3  WIRE_WRITES=50  MULTI_ROUNDS=3  OVERHEAD_ROUNDS=3  NOTIFY_ROUNDS=3
 #
 # Modes tested per round (rotated order):
 #   Server-maintained live queries: kyber, convex
@@ -25,11 +25,12 @@ ISO_COUNT="${3:-100}"
 PACED_SEC="${4:-4}"
 ROOMS_N="${5:-1000}"
 RENAMES_N="${6:-100}"
-WORKLOADS="${WORKLOADS:-leaderboard rooms wire multiwriter overhead}"
+WORKLOADS="${WORKLOADS:-leaderboard rooms wire multiwriter overhead notify}"
 WIRE_ROUNDS="${WIRE_ROUNDS:-3}"
 WIRE_WRITES="${WIRE_WRITES:-50}"
 MULTI_ROUNDS="${MULTI_ROUNDS:-3}"
 OVERHEAD_ROUNDS="${OVERHEAD_ROUNDS:-3}"
+NOTIFY_ROUNDS="${NOTIFY_ROUNDS:-3}"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NET="kyber-bench-net"
@@ -96,9 +97,18 @@ RUN npm install --ignore-scripts --no-audit --no-fund
 COPY bench/rooms ./
 DOCKER
 
-echo "=== Pulling Convex and Supabase Realtime images ==="
-docker pull -q "$CONVEX_IMG" >/dev/null
-docker pull -q "$REALTIME_IMG" >/dev/null
+NEEDS_COMPETITORS=0
+for w in $WORKLOADS; do
+  case "$w" in
+    leaderboard|rooms|wire|multiwriter) NEEDS_COMPETITORS=1 ;;
+  esac
+done
+
+if [ "$NEEDS_COMPETITORS" = "1" ]; then
+  echo "=== Pulling Convex and Supabase Realtime images ==="
+  docker pull -q "$CONVEX_IMG" >/dev/null
+  docker pull -q "$REALTIME_IMG" >/dev/null
+fi
 
 # Verify Kyber Postgres settings once and record exact host/image environment
 stop_all
@@ -120,8 +130,10 @@ stop_all
 
 PG_VER="$(docker run --rm "$PG_KYBER_IMG" postgres --version)"
 NODE_VER="$(docker run --rm "$CLIENT_IMG" node -v)"
-CONVEX_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$CONVEX_IMG" 2>/dev/null || echo "$CONVEX_IMG")"
-REALTIME_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$REALTIME_IMG" 2>/dev/null || echo "$REALTIME_IMG")"
+CONVEX_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$CONVEX_IMG" 2>/dev/null || true)"
+CONVEX_DIGEST="${CONVEX_DIGEST:-$CONVEX_IMG}"
+REALTIME_DIGEST="$(docker image inspect --format='{{index .RepoDigests 0}}' "$REALTIME_IMG" 2>/dev/null || true)"
+REALTIME_DIGEST="${REALTIME_DIGEST:-$REALTIME_IMG}"
 GIT_SHA="${KYBER_GIT_SHA:-${GIT_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}}"
 CPU_MODEL="$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')"
 CPU_COUNT="$(nproc)"
@@ -153,26 +165,28 @@ cat > "$OUT_DIR/env.json" <<JSON
 JSON
 cat "$OUT_DIR/env.json"
 
-# Prepare Convex functions once, snapshot /convex/data into a clean tarball,
-# and restore a fresh copy before every single Convex trial so storage state
-# never accumulates across trials.
-echo "=== Initializing Convex functions and snapshotting clean data volume ==="
-stop_all
-docker volume rm bench-cx-data >/dev/null 2>&1 || true
-docker volume create bench-cx-data >/dev/null
-docker run -d --name bench-cx --network "$NET" -v bench-cx-data:/convex/data "$CONVEX_IMG" >/dev/null
-wait_for "convex init" 40 1 docker run --rm --network "$NET" "$CLIENT_IMG" \
-  node -e 'fetch("http://bench-cx:3210/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
-CX_ADMIN_KEY="$(docker exec bench-cx ./generate_admin_key.sh | tail -n 1 | tr -d '\r\n')"
-docker run --rm --network "$NET" \
-  -e CONVEX_SELF_HOSTED_URL=http://bench-cx:3210 \
-  -e CONVEX_SELF_HOSTED_ADMIN_KEY="$CX_ADMIN_KEY" \
-  "$CLIENT_IMG" \
-  ./node_modules/.bin/convex deploy --typecheck disable --codegen disable -y
-docker stop -t 15 bench-cx >/dev/null
-docker rm bench-cx >/dev/null
-docker run --rm -v bench-cx-data:/convex/data:ro "$PG_SUPA_IMG" tar -C /convex/data -cf - . > "$CX_SEED_TAR"
-docker volume rm bench-cx-data >/dev/null 2>&1 || true
+if [ "$NEEDS_COMPETITORS" = "1" ]; then
+  # Prepare Convex functions once, snapshot /convex/data into a clean tarball,
+  # and restore a fresh copy before every single Convex trial so storage state
+  # never accumulates across trials.
+  echo "=== Initializing Convex functions and snapshotting clean data volume ==="
+  stop_all
+  docker volume rm bench-cx-data >/dev/null 2>&1 || true
+  docker volume create bench-cx-data >/dev/null
+  docker run -d --name bench-cx --network "$NET" -v bench-cx-data:/convex/data "$CONVEX_IMG" >/dev/null
+  wait_for "convex init" 40 1 docker run --rm --network "$NET" "$CLIENT_IMG" \
+    node -e 'fetch("http://bench-cx:3210/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
+  CX_ADMIN_KEY="$(docker exec bench-cx ./generate_admin_key.sh | tail -n 1 | tr -d '\r\n')"
+  docker run --rm --network "$NET" \
+    -e CONVEX_SELF_HOSTED_URL=http://bench-cx:3210 \
+    -e CONVEX_SELF_HOSTED_ADMIN_KEY="$CX_ADMIN_KEY" \
+    "$CLIENT_IMG" \
+    ./node_modules/.bin/convex deploy --typecheck disable --codegen disable -y
+  docker stop -t 15 bench-cx >/dev/null
+  docker rm bench-cx >/dev/null
+  docker run --rm -v bench-cx-data:/convex/data:ro "$PG_SUPA_IMG" tar -C /convex/data -cf - . > "$CX_SEED_TAR"
+  docker volume rm bench-cx-data >/dev/null 2>&1 || true
+fi
 
 # Shared Realtime secrets (disposable local benchmark only)
 API_JWT_SECRET="$(openssl rand -hex 32)"
@@ -198,6 +212,7 @@ start_service() {
       "$PG_KYBER_IMG" \
       -c shared_preload_libraries=kyber \
       -c wal_level=logical \
+      -c max_connections=200 \
       -c max_replication_slots=16 \
       -c max_wal_senders=16 \
       -c fsync=on \
@@ -209,6 +224,7 @@ start_service() {
       -e POSTGRES_HOST_AUTH_METHOD=trust \
       "$PG_SUPA_IMG" \
       -c wal_level=replica \
+      -c max_connections=200 \
       -c fsync=on \
       -c synchronous_commit=on >/dev/null
     wait_for "plain replica postgres" 40 0.5 docker exec bench-pg-kyber pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
@@ -217,6 +233,7 @@ start_service() {
       -e POSTGRES_HOST_AUTH_METHOD=trust \
       "$PG_SUPA_IMG" \
       -c wal_level=logical \
+      -c max_connections=200 \
       -c max_replication_slots=16 \
       -c max_wal_senders=16 \
       -c fsync=on \
@@ -421,8 +438,36 @@ if [[ " $WORKLOADS " == *" overhead "* ]]; then
   done
 fi
 
+if [[ " $WORKLOADS " == *" notify "* ]]; then
+  : > "$OUT_DIR/notify.jsonl"
+  echo "=== Workload 6: Postgres LISTEN/NOTIFY vs. Kyber concurrent writes ($NOTIFY_ROUNDS rotated rounds) ==="
+  CW_ORDERS=(
+    "plain notify kyber"
+    "notify kyber plain"
+    "kyber plain notify"
+  )
+  CW_CONC_ORDERS=(
+    "1,8,32,64"
+    "64,32,8,1"
+    "8,64,1,32"
+  )
+  for r in $(seq 1 "$NOTIFY_ROUNDS"); do
+    idx=$(( (r - 1) % 3 ))
+    concs="${CW_CONC_ORDERS[$idx]}"
+    for mode in ${CW_ORDERS[$idx]}; do
+      echo "[notify concurrent r=$r mode=$mode concs=$concs] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+      if [ "$mode" = "kyber" ]; then start_service kyber; else start_service plain-replica; fi
+      out="$OUT_DIR/raw/notify-cw-r${r}-${mode}.json"
+      run_client kyber node notify-compare.mjs "$mode" "$concs" 4000 > "$out"
+      cat "$out" >> "$OUT_DIR/notify.jsonl"
+      stop_all
+    done
+  done
+fi
+
 echo "=== Summaries ==="
 if [ -s "$OUT_DIR/leaderboard.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node speed-summary.mjs < "$OUT_DIR/leaderboard.jsonl"; fi
 if [ -s "$OUT_DIR/rooms.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node summary.mjs < "$OUT_DIR/rooms.jsonl"; fi
 if [ -s "$OUT_DIR/wire.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node wire-summary.mjs < "$OUT_DIR/wire.jsonl"; fi
 if [ -s "$OUT_DIR/multiwriter.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node speed-summary.mjs < "$OUT_DIR/multiwriter.jsonl"; fi
+if [ -s "$OUT_DIR/notify.jsonl" ]; then docker run --rm -i "$CLIENT_IMG" node notify-summary.mjs < "$OUT_DIR/notify.jsonl"; fi

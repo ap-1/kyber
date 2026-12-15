@@ -84,6 +84,14 @@ Use `overhead.mjs` to compare ordinary Postgres write latency on an unwatched ta
 node overhead.mjs kyber-1000 200 1000 4
 ```
 
+## Postgres LISTEN/NOTIFY concurrency
+
+Use `notify-compare.mjs` to compare concurrent write throughput and commit latency on disjoint rows across stock Postgres (`wal_level = replica`), Kyber watching 1,000 live queries on the updated table, and a minimal `AFTER UPDATE` `pg_notify` trigger with zero refetch and one draining listener:
+
+```sh
+node notify-compare.mjs notify 1,8,32,64 4000 | node notify-summary.mjs
+```
+
 ## Single-row counter
 
 Use `speed.mjs` to increment a single counter row while another client watches it, including optional `notify`, `electric` (TanStack DB over Electric shapes), and `zero` (Rocicorp `zero-cache`) modes:

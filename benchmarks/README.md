@@ -474,6 +474,53 @@ To measure the tax of loading `kyber` on ordinary writes, [overhead.mjs](../kybe
 
 Preloading Kyber and holding 1,000 active live joins adds no measurable latency to unrelated writes and fires zero spurious deliveries.
 
+## Postgres LISTEN/NOTIFY concurrency
+
+Concurrent writers update disjoint rows across three rotated rounds on `c3-standard-4` (`fsync` and `synchronous_commit` enabled). Every setup runs in [notify-compare.mjs](../kybersql/bench/rooms/notify-compare.mjs) with zero application refetches:
+
+- **Plain Postgres:** Stock Postgres (`wal_level = replica`) with no triggers or extension, matching primary write capacity when Kyber runs on a read replica.
+- **Kyber:** Preloaded on the primary (`wal_level = logical`) while actively watching 1,000 live queries on the updated table, with zero triggers.
+- **Bare `NOTIFY` trigger:** Stock Postgres (`wal_level = replica`) with a minimal `AFTER UPDATE` `pg_notify` trigger sending only `NEW.id::text`, no refetch, and one listener draining every event.
+
+Median committed writes per second across three four-second rounds:
+
+| Configuration | 1 writer | 8 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 1,741 | 6,346 | 25,543 | 34,396 |
+| Kyber (1,000 live queries) | 1,505 | 6,701 | 18,039 | 20,775 |
+| Bare `NOTIFY` trigger (no refetch) | 1,611 | 1,767 | 1,654 | 1,520 |
+
+Median commit latency (ms):
+
+| Configuration | 1 writer | 8 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 0.53 | 1.10 | 1.18 | 1.68 |
+| Kyber (1,000 live queries) | 0.62 | 1.08 | 1.53 | 2.66 |
+| Bare `NOTIFY` trigger (no refetch) | 0.56 | 4.28 | 19.08 | 35.78 |
+
+<details>
+<summary>Full LISTEN/NOTIFY breakdown (p95 commit latency and per-run writes/s)</summary>
+
+| Writers | Configuration | Writes/s | Commit p50 (ms) | Commit p95 (ms) | Run writes/s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Plain Postgres (`wal_level = replica`) | 1,741 | 0.53 | 0.89 | 1,741, 1,641, 1,759 |
+| 1 | Kyber (1,000 live queries) | 1,505 | 0.62 | 0.94 | 1,308, 1,625, 1,505 |
+| 1 | Bare `NOTIFY` trigger (no refetch) | 1,611 | 0.56 | 0.97 | 1,632, 1,462, 1,611 |
+| 8 | Plain Postgres (`wal_level = replica`) | 6,346 | 1.10 | 2.31 | 7,571, 4,610, 6,346 |
+| 8 | Kyber (1,000 live queries) | 6,701 | 1.08 | 2.00 | 6,058, 7,220, 6,701 |
+| 8 | Bare `NOTIFY` trigger (no refetch) | 1,767 | 4.28 | 5.89 | 1,790, 1,691, 1,767 |
+| 32 | Plain Postgres (`wal_level = replica`) | 25,543 | 1.18 | 1.92 | 25,543, 23,695, 26,351 |
+| 32 | Kyber (1,000 live queries) | 18,039 | 1.53 | 3.13 | 18,039, 18,266, 17,985 |
+| 32 | Bare `NOTIFY` trigger (no refetch) | 1,654 | 19.08 | 23.11 | 1,848, 1,126, 1,654 |
+| 64 | Plain Postgres (`wal_level = replica`) | 34,396 | 1.68 | 3.04 | 32,765, 34,396, 35,980 |
+| 64 | Kyber (1,000 live queries) | 20,775 | 2.66 | 6.32 | 20,879, 20,775, 20,395 |
+| 64 | Bare `NOTIFY` trigger (no refetch) | 1,520 | 35.78 | 53.76 | 1,520, 1,419, 1,761 |
+
+</details>
+
+- **Commit serialization:** During commit, `PreCommit_Notify()` takes a cluster-wide exclusive lock so notifications stay in commit order. Holding that lock across WAL `fsync` defeats Postgres group commit.
+- **Off the commit path:** Kyber decodes committed WAL asynchronously, preserving group commit while 1,000 live queries deliver updates. Kyber also runs on Postgres 16+ read replicas, whereas Postgres refuses `LISTEN` during recovery.
+
 ## Reproduction
 
 Verify every table cell in this file offline against the committed raw archives with Node 24 or later and zero dependencies:
@@ -488,6 +535,7 @@ Inspect individual archives directly:
 gzip -dc benchmarks/data/leaderboard-self-hosted.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
 gzip -dc benchmarks/data/rooms-self-hosted.jsonl.gz | node kybersql/bench/rooms/summary.mjs
 gzip -dc benchmarks/data/wire-self-hosted.jsonl.gz | node kybersql/bench/rooms/wire-summary.mjs
+gzip -dc benchmarks/data/notify-self-hosted.jsonl.gz | node kybersql/bench/rooms/notify-summary.mjs
 gzip -dc benchmarks/data/leaderboard-hosted.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
 gzip -dc benchmarks/data/rooms-hosted.jsonl.gz | node kybersql/bench/rooms/summary.mjs
 gzip -dc benchmarks/data/wire-hosted.jsonl.gz | node kybersql/bench/rooms/wire-summary.mjs
@@ -538,7 +586,7 @@ Before each hosted sweep, 50 TCP probes measured baseline round-trip times ([env
 ### Trial design
 
 - **Setup:** Leaderboard runs verify the initial board and run eight warmups. Rooms runs verify all 1,000 rooms, run one unseen rename, and run five warmups. Wire runs run five warmups before reading socket byte counters. Both clients share one monotonic clock; timers exclude setup, optimistic updates, and rendering.
-- **Order:** Five rotated rounds per system for leaderboard and rooms (100 isolated writes, four seconds per rate, 100 warm renames). Wire bandwidth (25 writes per cell), eight-writer concurrency, unwatched-table overhead, and saturation ramps ran three rotated rounds each.
+- **Order:** Five rotated rounds per system for leaderboard and rooms (100 isolated writes, four seconds per rate, 100 warm renames). Wire bandwidth (25 writes per cell), eight-writer concurrency, unwatched-table overhead, `LISTEN`/`NOTIFY` concurrency, and saturation ramps ran three rotated rounds each.
 - **Skipped writes:** The writer skips a slot when `maxPending` writes await replies (`64` in head-to-head sweeps, `256` in saturation ramps) or it falls behind. Skipped writes count as offered, not sent.
 - **Calculations:** Percentiles are nearest-rank over pooled samples. Boards per second divide distinct verified boards received by elapsed time until every reply and the final board arrive (floor of four seconds).
 - **Not measured:** Multiple concurrent readers, initial cold sync, browser rendering, or cross-region replication.

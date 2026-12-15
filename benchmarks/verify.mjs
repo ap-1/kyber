@@ -155,6 +155,41 @@ function summarizeOverhead(rows, label) {
   return { rounds, byLabel };
 }
 
+function summarizeNotify(rows, label) {
+  const modes = ["plain", "notify", "kyber"];
+  const rounds = checkRotation(rows, modes, label);
+  const byKey = new Map();
+  for (const r of rows) {
+    assert.equal(r.workload, "concurrent", `${label}: unexpected workload ${r.workload}`);
+    assert.equal(r.fsync, "on", `${label}: expected fsync=on`);
+    assert.equal(r.synchronous_commit, "on", `${label}: expected synchronous_commit=on`);
+    if (r.mode === "kyber") {
+      assert.equal(r.wal_level, "logical", `${label}: expected wal_level=logical for kyber`);
+      assert.equal(r.hasKyber, true, `${label}: expected kyber extension installed`);
+    } else {
+      assert.equal(r.wal_level, "replica", `${label}: expected wal_level=replica for ${r.mode}`);
+      assert.equal(r.hasKyber, false, `${label}: expected stock Postgres without kyber for ${r.mode}`);
+    }
+    assert.deepEqual([...r.order].sort((a, b) => a - b), [1, 8, 32, 64], `${label}: missing concurrency level`);
+    for (const e of r.results) {
+      assert.ok(e.ops > 0 && e.writesPerSec > 0, `${label}: invalid ops`);
+      if (r.mode === "notify") {
+        assert.equal(e.notifications, e.ops, `${label}: expected 100% drained notifications`);
+      } else if (r.mode === "kyber") {
+        assert.equal(e.activeQueries, 1000, `${label}: expected 1,000 active live queries`);
+        assert.ok(e.deliveries > 0, `${label}: expected active Kyber deliveries`);
+      }
+      const key = `${e.concurrency}:${r.mode}`;
+      if (!byKey.has(key)) byKey.set(key, { wps: [], p50: [], p95: [] });
+      const g = byKey.get(key);
+      g.wps.push(e.writesPerSec);
+      g.p50.push(e.commitLatency.p50);
+      g.p95.push(e.commitLatency.p95);
+    }
+  }
+  return { rounds, byKey };
+}
+
 // Parse every Markdown table grouped under its heading path (preserving multiple tables per heading).
 function parseMarkdownTables(md) {
   const lines = md.split("\n");
@@ -421,7 +456,35 @@ for (const [k, re] of Object.entries(ovhMap)) {
   eq(row["Sustained p50 (ms)"], fmt(percentiles(g.susP50).p50), `overhead ${k} sus p50`);
 }
 
-// 7. Hosted RTT table
+// 7. Postgres LISTEN/NOTIFY concurrency
+const nfy = summarizeNotify(readJsonlGz("notify-self-hosted.jsonl.gz"), "self-hosted notify");
+const nfyTables = tables.get("Postgres LISTEN/NOTIFY concurrency");
+assert.equal(nfyTables.length, 3, `Expected 3 LISTEN/NOTIFY tables, got ${nfyTables.length}`);
+const [tNfyWps, tNfyLat, tNfyDet] = nfyTables;
+const nfyMap = {
+  plain: /^Plain Postgres/,
+  kyber: /^Kyber/,
+  notify: /^Bare `NOTIFY`/,
+};
+for (const [mode, re] of Object.entries(nfyMap)) {
+  const rw = tNfyWps.rows.find((r) => re.test(r.Configuration ?? ""));
+  const rl = tNfyLat.rows.find((r) => re.test(r.Configuration ?? ""));
+  assert.ok(rw && rl, `Missing LISTEN/NOTIFY pivoted row for ${mode}`);
+  for (const c of [1, 8, 32, 64]) {
+    const col = c === 1 ? "1 writer" : `${c} writers`;
+    const g = nfy.byKey.get(`${c}:${mode}`);
+    eq(rw[col], fmtInt(percentiles(g.wps).p50), `notify wps ${mode} ${col}`);
+    eq(rl[col], fmt(percentiles(g.p50).p50), `notify p50 ${mode} ${col}`);
+    const rd = tNfyDet.rows.find((r) => r.Writers === String(c) && re.test(r.Configuration ?? ""));
+    assert.ok(rd, `Missing LISTEN/NOTIFY detail row for ${c} ${mode}`);
+    eq(rd["Writes/s"], fmtInt(percentiles(g.wps).p50), `notify det wps ${c} ${mode}`);
+    eq(rd["Commit p50 (ms)"], fmt(percentiles(g.p50).p50), `notify det p50 ${c} ${mode}`);
+    eq(rd["Commit p95 (ms)"], fmt(percentiles(g.p95).p50), `notify det p95 ${c} ${mode}`);
+    eq(rd["Run writes/s"], g.wps.map(fmtInt).join(", "), `notify det runs ${c} ${mode}`);
+  }
+}
+
+// 8. Hosted RTT table
 const tRtt = tables.get("Reproduction > Hosted environment")[0].rows;
 const rttRows = [
   ["Kyber VM (Postgres TLS)", "kyberPostgres"],
@@ -441,4 +504,5 @@ for (const [label, key] of rttRows) {
   eq(row["8-writer sweep median / p95 (ms)"], rmw ? `${fmt(rmw.p50Ms)} / ${fmt(rmw.p95Ms)}` : "—", `RTT 8w ${key}`);
 }
 
-console.log(`PASS: verified ${cellsChecked} table cells across 24 tables and all raw archive invariants.`);
+const totalTables = [...tables.values()].reduce((sum, list) => sum + list.length, 0);
+console.log(`PASS: verified ${cellsChecked} table cells across ${totalTables} tables and all raw archive invariants.`);
