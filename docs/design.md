@@ -397,7 +397,7 @@ What differs from a primary:
 
 What it costs the primary and the standby's disk: with `hot_standby_feedback`, a slow rerun's snapshot holds vacuum back on the primary for as long as it runs, as any long query on the standby would. The worker's slot keeps the WAL it has not decoded on the standby's disk, so a worker far behind fills that disk rather than the primary's; `max_slot_wal_keep_size` on the standby bounds it, at the price of the slot, and clients subscribing again.
 
-What it costs the worker, on Postgres 18.7 on a c4a-standard-8 with the primary and its standby on the one VM (`kybersql/bench/standby.ts`). Each of 2,000 commits reached one of 10,000 live queries, or 50 of them at once, with the pass gap off. Before is main before the delta path ran on a standby, when every commit reran its queries there. Worker CPU per commit:
+What it costs the worker, on Postgres 18.7 on a c4a-standard-8 with the primary and its standby on the one VM (`kybersql/bench/standby.ts` with `STEPS=2000`, and `PRIMARY=1` for the primary). Each of 2,000 commits reached one of 10,000 live queries, or 50 of them at once, with `kyber.pass_gap_ms = 0`. Before is main before the delta path ran on a standby, when every commit reran its queries there. Worker CPU per commit:
 
 | Shape | Standby, before | Standby, now | Primary, now |
 | --- | --- | --- | --- |
