@@ -50,6 +50,14 @@
       "location": "us-east4 (Northern Virginia)",
       "clientVersion": "@google-cloud/firestore 9.4.1",
       "notes": "Per-document write chaining and concurrent out-of-order board verification on scheduled leaderboard runs; single authors collection listener with in-memory join on 1,000-room workload"
+    },
+    "neon": {
+      "provider": "Neon Realtime (hosted beta)",
+      "region": "aws-us-east-1",
+      "postgres": "18",
+      "compute": "4 CU (4 vCPU, 16 GiB RAM)",
+      "clientVersion": "@neon/realtime 0.2.3",
+      "connection": "Neon pooler endpoint (port 5432, sslmode=require) + Neon Realtime HTTPS/WSS endpoint"
     }
   },
   "leaderboardRun": {
@@ -140,6 +148,28 @@
         "minMs": 0.78,
         "p50Ms": 0.97,
         "p95Ms": 1.32
+      }
+    }
+  },
+  "neonRun": {
+    "measuredAt": "2026-12-15T18:28:00.890Z",
+    "systems": [
+      "neon"
+    ],
+    "tcpRtt": {
+      "neonPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.2,
+        "p50Ms": 4.78,
+        "p95Ms": 7.3
+      },
+      "neonRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 2.25,
+        "p50Ms": 3.09,
+        "p95Ms": 3.78
       }
     }
   }
