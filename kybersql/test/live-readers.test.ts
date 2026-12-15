@@ -3,7 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import { after, before, beforeEach, describe, test } from "node:test";
 import postgres, { type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { liveSkip } from "./helpers.ts";
+import { liveSkip, sameRows } from "./helpers.ts";
 import { Postgres } from "./reference/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -53,8 +53,8 @@ describe("independent live handles and readers", { skip }, () => {
     await db.query("delete from live_readers where id = 2");
     await a.sync();
     const fresh = await db.query<Row>(text);
-    assert.deepEqual(b.data, fresh);
-    assert.deepEqual(a.data, fresh);
+    sameRows(b.data, fresh, text);
+    sameRows(a.data, fresh, text);
     assert.deepEqual(removed, [2]);
     assert.equal(a.repairCount, 0);
   });

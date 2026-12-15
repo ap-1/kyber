@@ -10,7 +10,7 @@ import { after, before, describe, test } from "node:test";
 import { type LiveQuery, type LiveWait } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { freePort, liveSkip, Reader } from "./helpers.ts";
+import { freePort, liveSkip, Reader, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -571,7 +571,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       const { deltas } = await server();
       await others.query("update t set v = 3 where id = 2");
       await first.sync();
-      assert.deepEqual(first.data, await sql.query(text));
+      await sameAsRun(first.data, sql, text);
       assert.equal((await server()).deltas, deltas + 1, "the statement takes changes on the delta path");
       await first.close();
     } finally {
@@ -638,7 +638,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       await holding;
       await turn();
       assert.equal(turns, `PPPPB${"B".repeat(14)}P`, "the sixteenth change is probed, so that what a probe costs is measured again");
-      assert.deepEqual(live.data, await db.query(text));
+      await sameAsRun(live.data, db, text);
       await live.close();
     } finally {
       await admin.query("alter system reset synchronous_standby_names");

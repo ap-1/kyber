@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -178,7 +178,7 @@ describe("the clock where the executor does not look", { skip }, () => {
     assert.equal(date.data.length, 2);
     await date.close();
     const word = await sql.watch("select id from z where label = $1 order by id", ["now"]);
-    assert.deepEqual(word.data, await sql.query("select id from z where label = $1 order by id", ["now"]));
+    await sameAsRun(word.data, sql, "select id from z where label = $1 order by id", ["now"]);
     await word.close();
   });
 

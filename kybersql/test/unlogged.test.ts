@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres, type Transaction } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, ownServer, ownServerSkip, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -58,7 +58,7 @@ describe("tracked unlogged tables", { skip }, () => {
       for (const w of writes) {
         await write(w);
         await live.sync();
-        assert.deepEqual(live.data, await sql.query(text), `after ${typeof w === "function" ? w.toString() : JSON.stringify(w)}`);
+        await sameAsRun(live.data, sql, text, `after ${typeof w === "function" ? w.toString() : JSON.stringify(w)}`);
       }
     } finally {
       await live.close();
@@ -159,8 +159,8 @@ describe("tracked unlogged tables", { skip }, () => {
     await sql.query("delete from u3 where id = 401");
     await keyed.sync();
     await whole.sync();
-    assert.deepEqual(keyed.data, await sql.query("select id from u3 where room = 1 order by id"));
-    assert.deepEqual(whole.data, await sql.query("select who from u4 where room = 1 order by who"));
+    await sameAsRun(keyed.data, sql, "select id from u3 where room = 1 order by id");
+    await sameAsRun(whole.data, sql, "select who from u4 where room = 1 order by who");
     const c = await server();
     // What else the worker counted, so that a failure says what reached the queries.
     const moved = Object.entries(c as unknown as Record<string, unknown>).filter(([k, v]) => typeof v === "number" && v !== (b as unknown as Record<string, unknown>)[k] && !/ms$|memory|bytes/.test(k)).map(([k, v]) => `${k} ${(v as number) - ((b as unknown as Record<string, number>)[k] ?? 0)}`).join(", ");
@@ -203,7 +203,7 @@ describe("tracked unlogged tables", { skip }, () => {
       assert.equal(b.reruns + b.deltas, a.reruns + a.deltas, "no forged message reached the query");
       await sql.query("update u8 set v = 0 where id = 1");
       await live.sync();
-      assert.deepEqual(live.data, await sql.query("select v from u8 where id = 1"));
+      await sameAsRun(live.data, sql, "select v from u8 where id = 1");
     } finally {
       await live.close();
       await admin.query("drop role kyber_unlogged_none");

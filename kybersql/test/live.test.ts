@@ -4,7 +4,7 @@ import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
 import { LiveError, type LiveQuery, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { apply, dropWithWorker, liveSkip, onRing, Reader, replacer, restartWorker, sleep } from "./helpers.ts";
+import { apply, dropWithWorker, liveSkip, onRing, Reader, replacer, restartWorker, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -778,7 +778,7 @@ describe("one rerun per shared query", { skip }, () => {
       const b = await server();
       assert.ok(b.gap_waits > a.gap_waits, "the burst's passes waited for more");
       assert.ok(b.batches - a.batches < 40, `300 commits in ${b.batches - a.batches} batches`);
-      assert.deepEqual(live.data, await sql.query(text));
+      await sameAsRun(live.data, sql, text);
     } finally {
       await opened?.close();
       await sql.query("delete from messages where id >= 10100 and id < 10500");
@@ -836,7 +836,7 @@ describe("one rerun per shared query", { skip }, () => {
       }
       assert.equal(gap, 5, "four writers that do not wait");
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text));
+      await sameAsRun(live.data, sql, text);
       await live.close();
     } finally {
       await writers.end();

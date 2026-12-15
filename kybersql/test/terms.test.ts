@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -63,7 +63,7 @@ describe("a read set's terms in the worker's session", { skip }, () => {
         await sql.query(write);
         await live.sync();
         assert.deepEqual(live.data, [{ id: 9001 }], "the row is in the result under the query's time zone");
-        assert.deepEqual(live.data, await there.query(text, params));
+        await sameAsRun(live.data, there, text, params);
         if (await onRing(sql)) {
           // On the commit ring a write reaches the query by the index pages its scan locked, which read no setting, and its filter leaves the comparison out: nothing is read whole.
           await live.sync();
@@ -140,7 +140,7 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       await sql.query("insert into comp values (9001, row(1, 2, 3))");
       await sql.query("insert into comp values (9002, row(7, 7, null))");
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text));
+      await sameAsRun(live.data, sql, text);
       assert.deepEqual(live.data, [{ id: 7 }, { id: 9002 }]);
       await by.alive();
     } finally {

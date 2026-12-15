@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
+import { faultsTest, type OwnServer, ownServer, ownServerSkip, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -294,7 +294,7 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
       await db.query(`update t set v = '${level}-changed' where id = 5`);
       await until("the probation failure is logged", () => readFileSync(server.log).subarray(from).toString().includes("on probation is not what a run of it returns"));
       await live.sync();
-      assert.deepEqual(live.data, await db.query(text), `${level}: the run's result was delivered`);
+      await sameAsRun(live.data, db, text, `${level}: the run's result was delivered`);
       const log = readFileSync(server.log).subarray(from).toString();
       assert.match(log, /The delta path built 10 rows and the run returned 10: 0 keys only in what it built, 0 only in the run, 1 whose rows differ \(~[0-9a-f]{8}\)\. The batch's snapshot: xmin \d+, xmax \d+, \d+ in progress\./, `${level}: the warning counts the difference`);
       assert.equal(log.includes(`${level}-changed`), values, `${level}: the rows' values are in the log only at DEBUG1`);

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { liveSkip, sleep } from "./helpers.ts";
+import { liveSkip, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -61,7 +61,7 @@ test("a live query on a materialized view takes each refresh, plain or concurren
         await tx.query(refresh);
       });
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), refresh);
+      await sameAsRun(live.data, sql, text, refresh);
     }
 
     // A refresh that changes nothing runs the query again and delivers no event.
@@ -129,7 +129,7 @@ test("a materialized view joined to a table, and read through a view, takes a re
     ]) {
       await sql.query(w);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), w);
+      await sameAsRun(live.data, sql, text, w);
     }
     await live.close();
   } finally {

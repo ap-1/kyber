@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { standbyFor } from "./standby.ts";
 import { Postgres } from "./reference/index.ts";
-import { apply, dropWithWorker, liveSkip, probationBuilt, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, dropWithWorker, liveSkip, probationBuilt, randomFrom, Reader, replacer, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
@@ -519,7 +519,7 @@ describe("the live oracle, the delta path", { skip }, () => {
       stop = true;
       await Promise.all(writers);
       await Promise.all(lives.map((l) => l.sync()));
-      for (const [g, l] of lives.entries()) assert.deepEqual(l.data, await sql.query("select id, bal from transfers where grp = $1 order by id", [g]));
+      for (const [g, l] of lives.entries()) await sameAsRun(l.data, sql, "select id, bal from transfers where grp = $1 order by id", [g]);
       const state = JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { probes: number };
       t.diagnostic(`${states} states, ${state.probes} probes`);
       assert.deepEqual(torn.slice(0, 3), [], `${torn.length} of ${states} states were half of a commit`);

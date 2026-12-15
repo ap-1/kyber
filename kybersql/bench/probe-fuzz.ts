@@ -6,6 +6,7 @@
 // FUZZ_FANOUT=k makes each statement's owner its parameter, $1 modulo 6, and watches it under k parameters, two thirds of them one owner's: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family where it can.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
+import { ordered, unordered } from "../test/helpers.ts";
 import { Postgres } from "../test/reference/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -144,8 +145,8 @@ const seen = new Set<string>();
 for (let i = 0; i < 60; i++) {
   const st = pick(statements)();
   // A statement with no ORDER BY of its own is a multiset either way.
-  const bag = maybe(0.3) || !/ order by /.test(st.text);
-  if (bag) st.text = st.text.replace(/ order by .*$/, "");
+  const bag = maybe(0.3) || !ordered(st.text);
+  if (bag) st.text = unordered(st.text);
   const k = st.text + J(st.as ?? null);
   if (seen.has(k)) continue;
   seen.add(k);

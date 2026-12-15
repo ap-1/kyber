@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, restartWorker, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, restartWorker, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -375,7 +375,7 @@ test("queries whose first results are the same text, then a commit that changes 
     // A held result another query's edits had changed would fail its digest at its next edits, and be run again: no repair.
     const check = async (what: string) => {
       for (const [i, h] of handles.entries()) {
-        assert.deepEqual(h.data, await db.query(text, [100 + i]), `${what}: query ${100 + i}`);
+        await sameAsRun(h.data, db, text, [100 + i], `${what}: query ${100 + i}`);
         assert.equal(h.repairCount, 0, `${what}: query ${100 + i} needed no repair`);
       }
     };

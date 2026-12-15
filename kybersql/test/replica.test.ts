@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { faultsTest, probationBuilt, Reader, sleep } from "./helpers.ts";
+import { faultsTest, probationBuilt, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -314,7 +314,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await sql.query("insert into refreshed values ($1, 1)", [++id]);
       await sql.query(refresh);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), refresh);
+      await sameAsRun(live.data, sql, text, refresh);
     }
     assert.deepEqual(live.data, [{ owner: 0, n: 10 }, { owner: 1, n: 12 }, { owner: 2, n: 10 }]);
     await live.close();
@@ -371,7 +371,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       assert.ok(runs >= 6 * 20, JSON.stringify({ runs, turns, batches }));
       assert.ok(turns <= batches * 4, `the plain runs shared a turn: ${JSON.stringify({ runs, turns, batches })}`);
       assert.ok(turns > batches, `a run after one that opened a cursor took a turn of its own: ${JSON.stringify({ runs, turns, batches })}`);
-      for (const [i, live] of lives.entries()) assert.deepEqual(live.data, await sql.query(plain[i]!));
+      for (const [i, live] of lives.entries()) await sameAsRun(live.data, sql, plain[i]!);
     } finally {
       configure("reset kyber.delta_path", "reset kyber.rerun_max_share");
       await Promise.all([...lives, ...own].map((l) => l.close()));
@@ -414,7 +414,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       assert.equal(now.epoch, start.epoch, "the worker went on");
       await sql.query(`update parallel_big set v = 1 where id = 1`);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text));
+      await sameAsRun(live.data, sql, text);
       await until("a run in parallel after the conflict", async () => (await server(standby)).parallel_runs > now.parallel_runs);
       assert.equal(live.repairCount, 0);
       await live.close();
@@ -457,7 +457,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.ok(after.deltas - before.deltas >= 24, `the probes applied changes: ${JSON.stringify({ deltas: after.deltas - before.deltas, probes: after.probes - before.probes, reruns: after.reruns - before.reruns })}`);
     assert.equal(after.delta_mismatches, 0);
     for (const [j, live] of lives.entries()) {
-      assert.deepEqual(live.data, await as[j]!.query(text), `a fresh run's, as ${"abc"[j]}`);
+      await sameAsRun(live.data, as[j]!, text, `a fresh run's, as ${"abc"[j]}`);
       assert.deepEqual(live.data.filter((r) => r.seen !== "ok"), [], "nothing another identity left");
       assert.equal(live.repairCount, 0);
     }
@@ -503,7 +503,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(after.probation_failures, 0);
     assert.equal(after.delta_mismatches, 0);
     assert.equal(live.repairCount, 0);
-    assert.deepEqual(live.data, await sql.query(text, [3]));
+    await sameAsRun(live.data, sql, text, [3]);
     await live.close();
     await sql.end();
   });
@@ -529,7 +529,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       assert.equal(after.probation_failures, before.probation_failures);
       assert.equal(after.delta_mismatches, before.delta_mismatches);
       for (const [i, live] of lives.entries()) {
-        assert.deepEqual(live.data, await sql.query(text, [params[i]]), `query ${params[i]} is a run's`);
+        await sameAsRun(live.data, sql, text, [params[i]], `query ${params[i]} is a run's`);
         assert.equal(live.repairCount, 0);
       }
     } finally {
@@ -557,7 +557,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       for (let i = 0; i < 4; i++) {
         await sql.query("update edges set title = $1 where id = 41", [String(i)]);
         await live.sync();
-        assert.deepEqual(live.data, await sql.query(text));
+        await sameAsRun(live.data, sql, text);
       }
       const after = await server(standby);
       assert.equal(after.probes > before.probes, probed, `${text}: probed`);
@@ -584,7 +584,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       const write = [`insert into tallies values (${2000 + i}, 3, ${5000 + i})`, `update tallies set n = n + 1 where id = ${2000 + i - 1}`, `update tallies set owner = 4 where id = ${2000 + i - 2}`, `delete from tallies where id = ${2000 + i - 3}`][i % 4]!;
       await sql.query(write);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text, [8]), write);
+      await sameAsRun(live.data, sql, text, [8], write);
     }
     const after = await server(standby);
     assert.ok(after.deltas > before.deltas, "changes applied without a run");
@@ -617,7 +617,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       const write = [`insert into sl_notes values (${100 + i}, ${i % 10}, ${25 + (i % 20)})`, `update sl_notes set v = v + 7 where id = ${100 + i - 1}`, `update sl_notes set g = ${(i * 3) % 10} where id = ${100 + i - 2}`, `delete from sl_notes where id = ${100 + i - 3}`, `update sl_notes set v = 61 - v where id = ${1 + (i % 40)}`][i % 5]!;
       await sql.query(write);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), write);
+      await sameAsRun(live.data, sql, text, write);
     }
     const after = await server(standby);
     assert.ok(after.deltas > before.deltas, "changes applied without a run");
@@ -839,7 +839,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
           } else {
             await sync();
             for (const [i, l] of lives.entries()) {
-              assert.deepEqual(l.data, await sql.query(text, [owners[i]!]));
+              await sameAsRun(l.data, sql, text, [owners[i]!]);
               assert.equal(l.repairCount, 0);
             }
           }
@@ -896,7 +896,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       assert.ok(ended - decoding < 1000, `a termination took ${Math.round(ended - decoding)} ms to end the worker`);
       reset();
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text, [0]));
+      await sameAsRun(live.data, sql, text, [0]);
     } finally {
       reset();
       await worker.end();

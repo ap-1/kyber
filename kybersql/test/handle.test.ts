@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, later, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, later, liveSkip, onRing, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -503,11 +503,11 @@ describe("a live query's handle", { skip }, () => {
     await db.query(`insert into doms values (1, '{5,6}', 7, '{"x": 1}', '{up}')`);
     const text = "select id, a, b, j, m from doms order by id";
     const live = await db.watch(text, [], { key: (r) => r.id });
-    assert.deepEqual(live.data, await db.query(text));
+    await sameAsRun(live.data, db, text);
     assert.deepEqual(live.data, [{ id: 1, a: [5, 6], b: 7n, j: { x: 1 }, m: ["up"] }]);
     await db.query(`insert into doms values (2, '{8}', 9, '[]', '{}')`);
     await live.sync();
-    assert.deepEqual(live.data, await db.query(text));
+    await sameAsRun(live.data, db, text);
     await live.close();
   });
 
@@ -532,19 +532,19 @@ describe("a live query's handle", { skip }, () => {
     const delivers = async (c: Postgres, values: string[]) => {
       await c.query("insert into t values (1, 1, $1)", [values[0]]);
       const live = await c.watch<{ id: number; s: string }>(text, [], { key: (r) => r.id });
-      assert.deepEqual(live.data, await c.query(text));
+      await sameAsRun(live.data, c, text);
       assert.equal(live.data[0]!.s, values[0]);
       for (let i = 0; i < 3; i++) {
         await c.query("insert into t values ($1, 1, $2)", [10 + i, values[(i + 1) % values.length]]);
         await c.query("update t set s = $1 where id = 1", [values[i % values.length]]);
         await live.sync();
-        assert.deepEqual(live.data, await c.query(text));
+        await sameAsRun(live.data, c, text);
       }
       // A rerun, off the delta path.
       const count = await c.watch<{ n: string; m: string }>("select count(*)::text as n, max(s) as m from t where owner = 1");
       await c.query("update t set s = $1 where id = 10", [`${values[0]}!`]);
       await count.sync();
-      assert.deepEqual(count.data, await c.query("select count(*)::text as n, max(s) as m from t where owner = 1"));
+      await sameAsRun(count.data, c, "select count(*)::text as n, max(s) as m from t where owner = 1");
       assert.equal(live.status, "live");
       assert.equal(live.repairCount, 0);
       assert.equal(count.repairCount, 0);
@@ -760,7 +760,7 @@ describe("a live query's handle", { skip }, () => {
     const toFront = await reader.next();
     assert.deepEqual(toFront.events.map((e) => [e.kind, (e as { oldIndex: number }).oldIndex, (e as { newIndex: number }).newIndex, (e as { row: { id: number } }).row.id]), [["changed", 498, 0, 500]]);
     await live.sync();
-    assert.deepEqual(live.data, await db.query("select id, pos from moved order by pos, id"));
+    await sameAsRun(live.data, db, "select id, pos from moved order by pos, id");
     await live.close();
   });
 });

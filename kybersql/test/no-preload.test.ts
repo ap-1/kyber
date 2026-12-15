@@ -7,7 +7,7 @@ import { appendFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, freePort, liveSkip, raceWorkerStart, Reader, sleep } from "./helpers.ts";
+import { faultsTest, freePort, liveSkip, raceWorkerStart, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -332,7 +332,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     for (const w of ["insert into u values (1, 1)", "insert into u values (2, 2)", "update u set room = 1 where id = 2", "delete from u where id = 1", "truncate u"]) {
       await sql.query(w);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), `after ${w}`);
+      await sameAsRun(live.data, sql, text, `after ${w}`);
     }
     assert.equal((await server(sql)).tracked, undefined, "no rows wait in shared memory without the preload");
     await live.close();

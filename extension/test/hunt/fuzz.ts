@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { LiveError, type LiveQuery } from "../../../kybersql/src/index.ts";
 import { Postgres } from "../../../kybersql/test/reference/index.ts";
-import { apply, Reader, replacer, sleep } from "../../../kybersql/test/helpers.ts";
+import { apply, ordered, Reader, replacer, sleep } from "../../../kybersql/test/helpers.ts";
 import { scanServer } from "./report.ts";
 
 const { values: args } = parseArgs({
@@ -448,7 +448,7 @@ const runSeed = async (seed: number): Promise<number> => {
     try {
       const live = await client.as({ ...(role ? { role } : {}), settings: asSettings }).watch<Record<string, unknown>>(text, params as never);
       stats.watched++;
-      lives.push({ text, settings, live, reader: new Reader(live), state: live.initialData as Record<string, unknown>[], fresh, look: / order by [^)]*$/i.test(text) ? canon : canonBag });
+      lives.push({ text, settings, live, reader: new Reader(live), state: live.initialData as Record<string, unknown>[], fresh, look: ordered(text) ? canon : canonBag });
     } catch (e) {
       if (e instanceof LiveError) {
         stats.refused++;

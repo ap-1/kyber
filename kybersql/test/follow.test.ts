@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults, type LiveQuery } from "../src/live.ts";
-import { apply, liveSkip, randomFrom, Reader } from "./helpers.ts";
+import { apply, liveSkip, randomFrom, Reader, sameRows } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -109,8 +109,8 @@ describe("events from the worker's edits", { skip }, () => {
           const removed = new Set(batch.events.flatMap((e) => (e.kind === "removed" ? [e.row.id] : [])));
           for (const e of batch.events) if (e.kind === "added") assert.ok(!removed.has(e.row.id), `${h.name}, round ${round}: row ${e.row.id} removed and added in one batch, where it is changed`);
         }
-        assert.deepEqual(h.live.data, fresh, `${h.name}, round ${round}: its data is a fresh run's`);
-        assert.deepEqual(h.mirror, fresh, `${h.name}, round ${round}: its events rebuild it`);
+        sameRows(h.live.data, fresh, h.text, `${h.name}, round ${round}: its data is a fresh run's`);
+        assert.deepEqual(h.mirror, h.live.data, `${h.name}, round ${round}: its events rebuild it`);
       }
     }
     assert.ok(dropped >= 20, `${dropped} deliveries were dropped`);

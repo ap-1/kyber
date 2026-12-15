@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
+import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -306,7 +306,7 @@ faultsTest("a commit a batch's snapshot does not show, which writes what a run i
       await db.query("update caught set v = 99 where id = 5");
       await live.sync({ timeout: 30_000 });
       await probed.sync({ timeout: 30_000 });
-      assert.deepEqual(live.data, await db.query(text), "the commit after the run's snapshot reached the query");
+      await sameAsRun(live.data, db, text, "the commit after the run's snapshot reached the query");
       assert.deepEqual(live.data.find((r) => r.id === 5), { id: 5, v: 99 });
       assert.deepEqual(probed.data, [{ id: 1, v }, { id: 2, v: 0 }]);
 
@@ -336,7 +336,7 @@ faultsTest("a commit a batch's snapshot does not show, which writes what a run i
       await others.sync({ timeout: 30_000 });
       await probed.sync({ timeout: 30_000 });
       await sleep(500);
-      assert.deepEqual(live.data, await db.query(text));
+      await sameAsRun(live.data, db, text);
       assert.equal(others.data.length, o - 3000);
       assert.equal((await reruns()) - ran, 1, "the marker's move ran the query once, and the other table's commit not at all");
 
@@ -356,7 +356,7 @@ faultsTest("a commit a batch's snapshot does not show, which writes what a run i
       await live.sync({ timeout: 30_000 });
       await probed.sync({ timeout: 30_000 });
       await sleep(500);
-      assert.deepEqual(live.data, await db.query(text));
+      await sameAsRun(live.data, db, text);
       assert.equal((await reruns()) - ran2, 1, "the marker's move ran the query once, and another database's DDL not at all");
       await others.close();
       await live.close();
@@ -424,7 +424,7 @@ const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => a
         assert.ok(at > before, `the worker never stopped (${pause})`);
         await db.query(missing ? "insert into org values ($1, 'renamed')" : "update org set name = 'renamed' where id = $1", [org]);
         await live.sync({ timeout: 30_000 });
-        assert.deepEqual(live.data, await scan.query(text, [owner]), `owner ${owner}: the org written after the probe's snapshot reached the query`);
+        await sameAsRun(live.data, scan, text, [owner], `owner ${owner}: the org written after the probe's snapshot reached the query`);
         assert.deepEqual(live.data.find((r) => r.id === owner), { id: owner, name: "renamed" });
         await live.close();
       }

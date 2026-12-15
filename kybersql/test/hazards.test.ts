@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, restartWorker, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, restartWorker, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -267,17 +267,17 @@ describe("the delta path's hazards", { skip }, () => {
       await live.sync();
       const b = await server();
       assert.ok(b.reruns > a.reruns, "the query ran while the transaction was open");
-      assert.deepEqual(live.data, await sql.query(text), "the run shows none of it");
+      await sameAsRun(live.data, sql, text, "the run shows none of it");
       commit();
       await open;
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), "after it commits");
+      await sameAsRun(live.data, sql, text, "after it commits");
       const c = await server();
       assert.equal(c.reruns, b.reruns, "its commit took the path, not a run");
       for (const write of ["update st1 set v = 'again' where id = 5003", "update st1 set owner = 3 where id = 23", "delete from st1 where id = 13"]) {
         await sql.query(write);
         await live.sync();
-        assert.deepEqual(live.data, await sql.query(text), `after ${write}`);
+        await sameAsRun(live.data, sql, text, `after ${write}`);
       }
       assert.ok((await server()).deltas > b.deltas, "the path took them");
       assert.equal(live.repairCount, 0);
@@ -315,11 +315,11 @@ describe("the delta path's hazards", { skip }, () => {
       assert.ok(Number(to) - Number(from) > 1024, `${Number(to) - Number(from)} transactions`);
       assert.equal((await sql.query(running)).length, 1, "the run is still under way");
       await live.sync({ timeout: 20_000 });
-      assert.deepEqual(live.data, await sql.query(text));
+      await sameAsRun(live.data, sql, text);
       assert.deepEqual(live.data, [{ id: 1, v: 0, n: 0 }, { id: 2, v: 9, n: 0 }]);
       await sql.query("update lw1 set v = 1 where id = 1");
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), "and what follows");
+      await sameAsRun(live.data, sql, text, "and what follows");
       assert.equal(live.repairCount, 0);
     } finally {
       await burn.end();
@@ -493,7 +493,7 @@ describe("the delta path's hazards", { skip }, () => {
     const check = async (write: string) => {
       await sql.query(write);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), `after ${write}`);
+      await sameAsRun(live.data, sql, text, `after ${write}`);
     };
     await live.sync();
     let a = await server();
@@ -525,7 +525,7 @@ describe("the delta path's hazards", { skip }, () => {
     const write = async () => {
       await sql.query(`update wnv set v = ${v++} where id = 1`);
       await live.sync();
-      assert.deepEqual(live.data, await sql.query(text));
+      await sameAsRun(live.data, sql, text);
     };
     await live.sync();
     let a = await server();

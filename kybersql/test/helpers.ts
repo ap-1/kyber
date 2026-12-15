@@ -1,8 +1,10 @@
+import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { test, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 
@@ -245,6 +247,83 @@ export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Where a statement's own ORDER BY starts, outside every parenthesis, or -1. One a window's OVER, an
+ * aggregate's arguments, a subquery or a CTE holds orders only what is inside it. Strings, quoted
+ * names, dollar-quoted bodies and comments are skipped.
+ */
+function orderAt(text: string): number {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    const word = i === 0 || !/[\w$]/.test(text[i - 1]!);
+    if (c === "'") {
+      // E'…' takes backslash escapes; every string takes '' for a quote.
+      const backslashes = i > 0 && /[eE]/.test(text[i - 1]!) && (i < 2 || !/[\w$]/.test(text[i - 2]!));
+      for (i++; i < text.length; i++) {
+        if (backslashes && text[i] === "\\") i++;
+        else if (text[i] === "'" && text[i + 1] === "'") i++;
+        else if (text[i] === "'") break;
+      }
+    } else if (c === '"') {
+      for (i++; i < text.length && !(text[i] === '"' && text[i + 1] !== '"'); i++) if (text[i] === '"') i++;
+    } else if (c === "-" && text[i + 1] === "-") {
+      while (i < text.length && text[i] !== "\n") i++;
+    } else if (c === "/" && text[i + 1] === "*") {
+      // Postgres nests block comments.
+      let nested = 0;
+      do {
+        if (text.startsWith("/*", i)) (nested++, (i += 2));
+        else if (text.startsWith("*/", i)) (nested--, (i += 2));
+        else i++;
+      } while (nested > 0 && i < text.length);
+      i--;
+    } else if (c === "$" && word) {
+      const tag = /^\$(?:[A-Za-z_][\w]*)?\$/.exec(text.slice(i))?.[0];
+      if (tag) {
+        const end = text.indexOf(tag, i + tag.length);
+        i = end < 0 ? text.length : end + tag.length - 1;
+      }
+    } else if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (depth === 0 && word && /^order\s+by\b/i.test(text.slice(i, i + 32))) return i;
+  }
+  return -1;
+}
+
+/** Whether a statement orders its result. Without an ORDER BY of its own, its result is a multiset. */
+export const ordered = (text: string): boolean => orderAt(text) >= 0;
+
+/** A statement less its own ORDER BY and the LIMIT or OFFSET after it: the same rows, as a multiset. */
+export function unordered(text: string): string {
+  const at = orderAt(text);
+  return at < 0 ? text : text.slice(0, at).trimEnd();
+}
+
+/**
+ * Holds rows a live query delivered to a fresh run of its statement: in order where the statement
+ * orders its result, and otherwise as a multiset, which is all SQL says of a result it does not
+ * order. A run in parallel, or on another plan, returns the same rows in another order.
+ */
+export function sameRows(actual: unknown, fresh: unknown, text: string, message?: string): void {
+  const equal = (a: unknown, b: unknown) => (message === undefined ? assert.deepEqual(a, b) : assert.deepEqual(a, b, message));
+  if (ordered(text) || !Array.isArray(actual) || !Array.isArray(fresh)) return equal(actual, fresh);
+  const key = (row: unknown) => inspect(row, { depth: Infinity, sorted: true, breakLength: Infinity, maxArrayLength: Infinity, maxStringLength: Infinity });
+  const bag = (rows: readonly unknown[]) => rows.map((row) => [key(row), row] as const).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, row]) => row);
+  equal(bag(actual), bag(fresh));
+}
+
+/** `sameRows` against the statement run now, with its parameters where it takes them. */
+export async function sameAsRun(
+  actual: unknown,
+  sql: { query(text: string, params?: readonly unknown[]): Promise<unknown> },
+  text: string,
+  ...rest: [message?: string] | [params: readonly unknown[], message?: string]
+): Promise<void> {
+  const [params, message] = Array.isArray(rest[0]) ? [rest[0], rest[1]] : [undefined, rest[0] as string | undefined];
+  sameRows(actual, await sql.query(text, params), text, message);
+}
 
 /**
  * A promise a test awaits later, after awaiting something else: handled from now, since it can

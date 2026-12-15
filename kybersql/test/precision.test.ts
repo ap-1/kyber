@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, Reader, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -98,7 +98,7 @@ describe("kyber's precision", { skip }, () => {
     if (await onRing(sql)) {
       // On the commit ring, what the loop's probes read of the inner index it holds as WatchLocks on the index's leaf pages, not the keys it looked up: a tag that lands on one of those pages reaches the query, and a run or a probe answers it, as the cost of each says.
       await live.sync();
-      assert.deepEqual(live.data, await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).query(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`));
+      await sameAsRun(live.data, sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }), `select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`);
       reader.drain();
     } else {
       await reader.none(400);
@@ -155,7 +155,7 @@ describe("kyber's precision", { skip }, () => {
     assert.equal(await settled(live), runs, "the ANALYZE ran the query again");
     await sql.query(`insert into px_full values (200000 + (random() * 100000)::int, 9, 'after')`);
     await reader.next();
-    assert.deepEqual(live.data, await sql.query(`select id from px_full where k = 9 order by id`));
+    await sameAsRun(live.data, sql, `select id from px_full where k = 9 order by id`);
     await sql.query(`delete from px_full where id >= 100000`);
     await live.close();
   });
@@ -194,7 +194,7 @@ describe("kyber's precision", { skip }, () => {
       await sql.query(`insert into px_nokey values (3, 'in')`);
       await live.sync();
       assert.equal(await reached(), before + 1, "and a row written into it reaches it");
-      assert.deepEqual(live.data, await sql.query(`select count(*)::int4 as n from px_nokey where k = 3`));
+      await sameAsRun(live.data, sql, `select count(*)::int4 as n from px_nokey where k = 3`);
     } else {
       await live.sync();
       assert.equal(await reached(), before + 1, "an update to any row reaches it: nothing says which row it was");
@@ -290,8 +290,8 @@ describe("kyber's precision", { skip }, () => {
     assert.ok((await reached(`insert into px_arr values (9003, array['t3'], 'u7@x')`)) >= 1, "a row with the value");
     // Stored compressed, a row's array is not unpacked to be weighed: it reaches the query, and the query says whether it holds the tag.
     assert.ok((await reached(`insert into px_arr values (9004, array_fill('t7'::text, array[3000]) || array['zz'], 'u4@x')`)) >= 1, "a row whose array, stored compressed, has the tag");
-    assert.deepEqual(tagged.data, await sql.query(`select id from px_arr where tags @> array['t7'] order by id`));
-    assert.deepEqual(mailed.data, await sql.query(`select id from px_arr where mail = 'u7@x' order by id`));
+    await sameAsRun(tagged.data, sql, `select id from px_arr where tags @> array['t7'] order by id`);
+    await sameAsRun(mailed.data, sql, `select id from px_arr where mail = 'u7@x' order by id`);
     assert.ok(tagged.data.some((r) => r.id === 9002) && tagged.data.some((r) => r.id === 9004) && mailed.data.some((r) => r.id === 9003));
     await tagged.close();
     await mailed.close();
@@ -324,8 +324,8 @@ describe("kyber's precision", { skip }, () => {
     await a.sync();
     await b.sync();
     assert.equal((await cost()) - before, 0, "a write to px_set_b outside b's range");
-    assert.deepEqual(a.data, await sql.query(`select id from px_set_a where room = 1 order by id`));
-    assert.deepEqual(b.data, await sql.query(`select id from px_set_b where room = 1 order by id`));
+    await sameAsRun(a.data, sql, `select id from px_set_a where room = 1 order by id`);
+    await sameAsRun(b.data, sql, `select id from px_set_b where room = 1 order by id`);
     await a.close();
     await b.close();
   });
@@ -351,7 +351,7 @@ describe("kyber's precision", { skip }, () => {
     });
     await joined.sync();
     assert.equal(joined.data.find((r) => r.id === 51)?.v, "new", "the write to a row the run read, before anything watched its table");
-    assert.deepEqual(joined.data, await sql.query(text));
+    await sameAsRun(joined.data, sql, text);
     await joined.close();
     await other.close();
   });
@@ -373,7 +373,7 @@ describe("kyber's precision", { skip }, () => {
     await top.sync();
     await sql.query(`insert into px_lvl values (3001, 'high', 'n')`);
     assert.deepEqual((await r.next()).value.map((x) => x.id), [3001, 2000, 1999]);
-    assert.deepEqual(top.data, await sql.query(text));
+    await sameAsRun(top.data, sql, text);
     await top.close();
   });
 

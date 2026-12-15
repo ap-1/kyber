@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, Reader, sameAsRun, sameRows, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -202,13 +202,13 @@ describe("catalog changes under a live query", { skip }, () => {
         }
         const before = await fresh(c);
         assert.ok(Array.isArray(before), `the statement must run before the change: ${JSON.stringify(before)}`);
-        assert.deepEqual(live.data, before);
+        sameRows(live.data, before, c.text);
         await sql.transaction((tx) => run(tx, c.change));
         const after = await fresh(c);
         assert.notDeepEqual(after, before, "the change must change a fresh run, or this case proves nothing");
         if (Array.isArray(after)) {
           await live.sync();
-          assert.deepEqual(live.data, after);
+          sameRows(live.data, after, c.text);
         } else await assert.rejects(live.sync(), (e) => e instanceof LiveError);
       } finally {
         await live.close();
@@ -326,14 +326,14 @@ describe("catalog changes under a live query", { skip }, () => {
     await sql.query("drop index q3_owner");
     await sql.query("update q3 set n = n + 1 where id = 51");
     await live.sync();
-    assert.deepEqual(live.data, await sql.query(text));
+    await sameAsRun(live.data, sql, text);
     // A unique index can be what the delta path's proofs stand on, and the replica identity is how rows are found.
     for (const s of ["create unique index q3_u on q3 (owner, id)", "drop index q3_u", "alter table q3 set (user_catalog_table = true)", "alter table q3 reset (user_catalog_table)", "alter table q3 replica identity full"]) {
       before = (await server()).reruns;
       await sql.query(s);
       assert.ok((await rerunsSince(before)) >= 1, `${s} reaches the query`);
     }
-    assert.deepEqual(live.data, await sql.query(text));
+    await sameAsRun(live.data, sql, text);
     // A kept group's fold reads its group by an index too: dropped, the fold's statement is planned again before it runs.
     await run(sql, "create table q3g (id int primary key, g int not null, v int not null); alter table q3g replica identity full; insert into q3g select i, i % 20, i from generate_series(1, 2000) i; create index q3g_g on q3g (g); analyze q3g");
     const grouped = "select g, sum(v) as s from q3g group by g order by g";
@@ -345,7 +345,7 @@ describe("catalog changes under a live query", { skip }, () => {
     // A group the fold has not read yet.
     await sql.query("update q3g set v = v + 1 where id = 2");
     await sums.sync();
-    assert.deepEqual(sums.data, await sql.query(grouped), "a fold after its index was dropped");
+    await sameAsRun(sums.data, sql, grouped, "a fold after its index was dropped");
     await sums.close();
     // A view's option is not storage: it says how the view's rows are kept from a function that could leak them, or whose rights it reads with.
     await sql.query("create view q3_v as select id from q3 where owner = 2");
@@ -390,7 +390,7 @@ describe("catalog changes under a live query", { skip }, () => {
       assert.equal(await reran("create function q4_noop() returns int language sql as 'select 1'", [...lives, keyed]), 3, "a function made: the query keyed by its own type, the one that calls upper(varchar) now, and the one whose function can call any");
       await sql.query("revoke execute on function md5(text) from public");
       await assert.rejects(hashed.sync(), (e) => e instanceof LiveError && /permission denied for function md5/.test(e.message));
-      assert.deepEqual(own.data, await sql.query(list("q4", "where owner = 1")));
+      await sameAsRun(own.data, sql, list("q4", "where owner = 1"));
     } finally {
       await sql.query("grant execute on function md5(text) to public");
       await sql.query("drop function if exists upper(varchar)");

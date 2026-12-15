@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, restartWorker } from "./helpers.ts";
+import { dropWithWorker, liveSkip, restartWorker, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -280,7 +280,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query(`update arr_f set t = 'gone' where id = (select min(id) from arr_f where t = '${x}')`);
         await sql.query(`delete from arr_f where id = (select min(id) from arr_f where t = '${y}')`);
         await lives[i]!.sync();
-        assert.deepEqual(lives[i]!.data, await sql.as({ settings }).query(text, [x, y]), `query ${i}`);
+        await sameAsRun(lives[i]!.data, sql.as({ settings }), text, [x, y], `query ${i}`);
       }
       await asFamily(lives, "update arr_f set t = t where t in ('t1', 't3', 't5', 't7')");
       await Promise.all(lives.map((l) => l.close()));
