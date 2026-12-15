@@ -581,13 +581,13 @@ describe("the Postgres client", { skip }, () => {
       await c.query("drop table if exists t_signal_behind");
       await c.query("create table t_signal_behind (id int)");
       try {
-        const slow = c.query("select pg_sleep(0.3)::text as s");
+        const slow = c.query("select pg_sleep(1)::text as s");
         const controller = new AbortController();
         const behind = c.query("insert into t_signal_behind values (1)", [], { signal: controller.signal });
         setTimeout(() => controller.abort(new Error("before its turn")), 50);
-        const started = performance.now();
-        await assert.rejects(behind, /before its turn/);
-        assert.ok(performance.now() - started < 200, "it rejects while it waits, not at its turn");
+        // It rejects while it waits, not at its turn: before the statement ahead of it ends, which a clock would judge by the runner's speed.
+        const first = await Promise.race([behind.then(() => "it ran", (e: Error) => e.message), slow.then(() => "the statement ahead ended")]);
+        assert.equal(first, "before its turn");
         await slow;
         assert.deepEqual(await c.query("select id from t_signal_behind"), []);
       } finally {

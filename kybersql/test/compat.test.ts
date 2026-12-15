@@ -280,13 +280,14 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       const as = one.as(ada);
       /** A batch as postgres.js makes one, a query that can be cancelled, which its types leave out. */
       type Batch = Promise<unknown> & { cancel(): Promise<void>; execute(): unknown };
-      const b = as.batch([as`insert into compat_todos values (100, 'ada', 'Cancelled')`, as`select pg_sleep(2)`]) as unknown as Batch;
+      // Ten seconds, so that no stall of a loaded runner's passes for the end of the statement.
+      const b = as.batch([as`insert into compat_todos values (100, 'ada', 'Cancelled')`, as`select pg_sleep(10)`]) as unknown as Batch;
       setTimeout(() => void b.cancel(), 200);
       const t0 = performance.now();
       await assert.rejects(b, { code: "57014" });
-      assert.ok(performance.now() - t0 < 1500, "rejected at once");
+      assert.ok(performance.now() - t0 < 5000, "rejected long before the statement's end");
       // Stopped on the server, where it would otherwise sleep on and then commit its insert.
-      const running = await sql`select count(*)::int as n from pg_stat_activity where query like ${"%pg_sleep(2)%"} and pid <> pg_backend_pid()`;
+      const running = await sql`select count(*)::int as n from pg_stat_activity where query like ${"%pg_sleep(10)%"} and pid <> pg_backend_pid()`;
       assert.equal(running[0]!.n, 0);
       const first = as`insert into compat_todos values (101, 'ada', 'Never')`;
       const early = as.batch([first, as`select 1`]) as unknown as Batch;
@@ -363,11 +364,12 @@ describe("the postgres.js-compatible sql", { skip }, () => {
 
     test("end() holds to its timeout while a statement as an identity runs, and refuses what comes after it", async () => {
       const c = postgres(db, { max: 2, onnotice: () => {} });
-      const running = c.as(ada)`select pg_sleep(3)`.catch((e) => e);
+      // Ten seconds, so that no stall of a loaded runner's passes for the end of the statement.
+      const running = c.as(ada)`select pg_sleep(10)`.catch((e) => e);
       await sleep(200);
       const t0 = performance.now();
       await c.end({ timeout: 0 });
-      assert.ok(performance.now() - t0 < 1500, `ended in ${Math.round(performance.now() - t0)} ms`);
+      assert.ok(performance.now() - t0 < 5000, `ended in ${Math.round(performance.now() - t0)} ms, long before the statement's end`);
       assert.match((await running).code, /^CONNECTION_/);
       await assert.rejects(c.as(ada)`select 1`, { code: "CONNECTION_ENDED" });
     });

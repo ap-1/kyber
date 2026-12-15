@@ -632,10 +632,11 @@ describe("the client against a server", { skip }, () => {
   test("a quick statement does not wait behind a slow one on a busy pool", async () => {
     const c = new Postgres(url!, { max: 2 });
     try {
-      await Promise.all([c.query("select pg_sleep(0.3)"), c.query("select 1")]); // both connections open, the slow statement's cost learned
-      const slow = c.query("select pg_sleep(0.3)");
-      const { ms } = await timed(c.query("select 1"));
-      assert.ok(ms < 200, `the quick statement took ${ms} ms`);
+      await Promise.all([c.query("select pg_sleep(1)"), c.query("select 1")]); // both connections open, the slow statement's cost learned
+      const slow = c.query("select pg_sleep(1)");
+      // Done while the slow one runs: an order, not a time, which a loaded runner's stall would stretch.
+      const first = await Promise.race([c.query("select 1").then(() => "the quick statement"), slow.then(() => "the slow statement")]);
+      assert.equal(first, "the quick statement");
       await slow;
     } finally {
       await c.end();
