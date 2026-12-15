@@ -55,6 +55,8 @@ int			kyber_rerun_delay_warn_after = 5000;
 /* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
 int			kyber_rerun_max_share = 10;
 bool		kyber_deliver_together = true;
+/* Read by clients alone: the library answers a read sent ahead either way. */
+static bool kyber_read_ahead = true;
 
 /* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
 bool		kyber_delta_path = true;
@@ -176,6 +178,10 @@ _PG_init(void)
 							 "Whether a live query subscribed under it waits for the other live queries one commit reached on its client, so that the client sees the commit in all of them at once.",
 							 "Read as kyber.subscribe runs, from its session or from its settings. Off, the query delivers each commit as soon as its result is ready, and no other query waits for it.",
 							 &kyber_deliver_together, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.read_ahead",
+							 "Whether a client may send reads of its live queries' results ahead of the last read's reply, on one connection, so that one always waits while results come faster than a round trip.",
+							 "Read by the client, from its session: kybersql reads ahead only where this is on. This library answers a read sent ahead either way.",
+							 &kyber_read_ahead, true, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.delta_path",
 							 "Whether the worker applies a change to a result it holds, where a query's plan allows, instead of running the query.",
 							 "Read by the worker: per database with ALTER DATABASE, then a new worker; or in the configuration file, then a reload.",

@@ -103,6 +103,7 @@ struct KyberChannel
 	bool		tell;			/* its subscriptions were dropped and its client does not know yet */
 	uint64		told;			/* the lease it was last told of having lost; 0 for never */
 	bool		waiting;		/* the worker holds a first result for room here: an acknowledgement wakes it */
+	Size		held;			/* what the first result the worker last held for room here needs, until a first result is queued here */
 	int64		published;		/* through this seq, every publication is complete */
 	uint64		nudges;			/* counts the asks that its reader return, to read again as its client now wants (kyber_channel_nudge) */
 	TimestampTz seen;
@@ -472,6 +473,7 @@ lose_lease(KyberChannel *c)
 	c->lease = pg_atomic_fetch_add_u64(&delivery->next_lease, 1);
 	c->tell = true;
 	c->waiting = false;
+	c->held = 0;
 }
 
 /*
@@ -827,6 +829,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			/* Every lease before this one is lost, which each position says (kyber_channel_told), whichever call made the channel. */
 			c->told = c->lease;
 			c->waiting = false;
+			c->held = 0;
 			c->published = 0;
 			c->nudges = 0;
 			c->head = c->tail = InvalidDsaPointer;
@@ -900,6 +903,23 @@ kyber_channel_nudges(KyberChannel *c)
 	n = c->nudges;
 	LWLockRelease(&c->lock);
 	return n;
+}
+
+/*
+ * Whether only its client's acknowledgements make room in the channel: the first result the worker
+ * holds for room there does not fit beside the bodies it holds, every one already read, or those are
+ * more than half its budget. A read sent ahead does not wait on such a channel, since the
+ * acknowledgements are in the reads behind it. The room is kyber_channel_room's.
+ */
+bool
+kyber_channel_crowded(KyberChannel *c)
+{
+	bool		crowded;
+
+	LWLockAcquire(&c->lock, LW_SHARED);
+	crowded = c->bytes > channel_budget() / 2 || (c->held > 0 && c->bytes > 0 && c->bytes + c->held >= channel_budget());
+	LWLockRelease(&c->lock);
+	return crowded;
 }
 
 typedef struct BodyCopy
@@ -1056,6 +1076,7 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need, Size reser
 	ChannelKey	key;
 	KyberChannel *c;
 	KyberRoom	room = KYBER_ROOM_GONE;
+	bool		held = false;
 
 	make_key(&key, channel, owner);
 	LWLockAcquire(&table->channels_lock, LW_SHARED);
@@ -1071,9 +1092,14 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need, Size reser
 			{
 				room = KYBER_ROOM_NONE;
 				c->waiting = true;
+				held = c->held != need;
+				c->held = need;
 			}
 		}
 		LWLockRelease(&c->lock);
+		/* A read sent ahead and waiting here returns, for the acknowledgements behind it (kyber_channel_crowded). */
+		if (held)
+			ConditionVariableBroadcast(&c->cv);
 	}
 	LWLockRelease(&table->channels_lock);
 	while (room == KYBER_ROOM && pg_atomic_read_u64(&delivery->bytes) + need + reserve > area_limit())
@@ -1133,8 +1159,14 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	{
 		if (first)
 		{
+			bool		held = c->held != size;
+
 			c->waiting = true;
+			c->held = size;
 			LWLockRelease(&c->lock);
+			/* A read sent ahead and waiting here returns, for the acknowledgements behind it (kyber_channel_crowded). */
+			if (held)
+				ConditionVariableBroadcast(&c->cv);
 			return KYBER_NO_ROOM;
 		}
 		evict = true;
@@ -1212,6 +1244,8 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 		c->head = p;
 	c->tail = p;
 	c->bytes += size;
+	if (first)
+		c->held = 0;
 	LWLockRelease(&c->lock);
 	if (!queued[c - table->channels])
 	{
@@ -1341,6 +1375,7 @@ kyber_channels_reset(Oid dboid)
 		free_queue(c);
 		c->tell = false;
 		c->waiting = false;
+		c->held = 0;
 		c->published = 0;
 		LWLockRelease(&c->lock);
 		ConditionVariableBroadcast(&c->cv);

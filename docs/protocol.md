@@ -116,11 +116,33 @@ One connection per client calls `kyber.next` in a loop, with `wait_ms` at 5000, 
 | `sub` | What `body` is |
 | --- | --- |
 | A subscription's id | Its result, its edits, an error or a warning |
-| `0` | A notice for the channel: `expired`, `epoch`, `waiting` or `failed` |
+| `0` | A notice for the channel: `expired`, `epoch`, `waiting` or `failed`, or to a read sent ahead, `ahead` |
 | `-1` | Where the worker got to, after the bodies before it ([Catching up](#catching-up)) |
 | `-2` | Aliases: bodies the worker sent once for several subscriptions |
 
 The client passes the highest `seq` it has applied as `after`. A read can return bodies an earlier read already returned, so a client applies each `seq` once. A body may name a subscription whose `kyber.subscribe` reply the client has not read yet: it waits for the subscribe calls in flight before dropping it.
+
+### Reading ahead
+
+One read at a time brings at most one reply a round trip. Results that come faster wait for the next read to arrive, up to a round trip. A client can send its next reads before the last one's reply comes, on the same connection, with `wait_ms` negated:
+
+```sql
+select * from kyber.next(42, 6, 5000, 850540149151332);
+select * from kyber.next(42, 6, -5000, 850540149151332);
+```
+
+Postgres runs a connection's statements in turn, so when one read returns, the next already waits. A read sent ahead depends on the read before it on that connection:
+
+| The read before it | What the read sent ahead does |
+| --- | --- |
+| Returned bodies of the same channel and lease, from the same worker, in a transaction that committed | Takes up after the last body that read returned, and after the proof it returned, then waits up to `-wait_ms` as any read does. Its `after` still acknowledges |
+| Returned none, returned a notice, raised, failed with its statement or savepoint, or was of another channel | Returns at once, one row on sub `0`: `{"ahead":false}`. It reads nothing, and the client reads again as usual |
+
+A read sent ahead with nothing to return doesn't wait on a crowded channel. A channel is crowded while the worker holds a first result back for room there, or while bodies already read take more than half its budget. Only the acknowledgements in the reads behind it make room there. So it returns no rows at once, and each read behind it returns `{"ahead":false}`.
+
+A client reads ahead only where `kyber.read_ahead` is `on` in `pg_settings` on that connection, after a read there has loaded the library. A library before this one doesn't define it, and `pg_settings` leaves out a value a connection set for a setting no library defines. Behind a pooler that hands one client connection's statements to several server connections, a read sent ahead after a reply that brought bodies can still get `{"ahead":false}`. A client then reads one at a time on that connection.
+
+kybersql takes the round trip as the shortest of that query and its reads, and counts the rate of publications over the last four round trips, or 100 ms where those are shorter. While more than one arrives a round trip at that rate, it keeps one read in flight per publication plus one, up to 16, and each read it sends ahead waits at most a second. Otherwise it reads one at a time, as it does on a local connection and after a reply that brings nothing.
 
 ### Publications
 

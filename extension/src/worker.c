@@ -1610,6 +1610,50 @@ release_xmin_for_wait(FunctionCallInfo fcinfo)
 	MyProc->xmin = InvalidTransactionId;
 }
 
+/*
+ * What this connection's last kyber.next returned, for a read sent ahead of that one's reply: the
+ * channel, worker and lease it read, the last seq it returned, whether it returned any body, and
+ * the newest proof its client has with it. Cleared when a call begins, and set once the
+ * transaction of a call that returned its rows commits: a call that raised, or returned a notice
+ * instead, leaves nothing for the next to follow, and nor does one whose statement or transaction
+ * failed after it returned, as a cancel can make it while the rows go out, since its client may
+ * not have them.
+ */
+typedef struct ReadBefore
+{
+	int64		channel;
+	int64		epoch;
+	uint64		lease;
+	int64		last;
+	bool		bodies;
+	uint64		serial;
+} ReadBefore;
+
+static ReadBefore read_before;
+/* The last call's, until its transaction ends. */
+static ReadBefore read_returned;
+static bool read_pending = false;
+static bool read_callbacks = false;
+
+static void
+read_before_xact(XactEvent event, void *arg)
+{
+	if (!read_pending)
+		return;
+	if (event == XACT_EVENT_COMMIT)
+		read_before = read_returned;
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+		read_pending = false;
+}
+
+/* A savepoint rolled back may have taken the call's statement: it counts for nothing. */
+static void
+read_before_subxact(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
+{
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		read_pending = false;
+}
+
 PG_FUNCTION_INFO_V1(kyber_next);
 Datum
 kyber_next(PG_FUNCTION_ARGS)
@@ -1665,7 +1709,27 @@ kyber_next(PG_FUNCTION_ARGS)
 	dsa_pointer sub_floors = InvalidDsaPointer;
 	int32		nsub_floors = 0;
 	bool		sub_floors_all = false;
+	/*
+	 * A negative wait_ms is a read sent ahead: its client sent it on this connection before the reply
+	 * to the read before it came, so its `after` predates that reply. It reads on from the last body
+	 * that read returned, never returning one twice, and waits only behind a read that returned
+	 * bodies. Behind any other it returns at once, saying so, and its client reads again as usual.
+	 */
+	bool		ahead;
+	ReadBefore	before = read_before;
+	bool		placed = false;
+	int64		from;
+	uint64		read_lease = 0;
 
+	/* Until this call returns its rows and its transaction commits, a read sent after it follows nothing. */
+	memset(&read_before, 0, sizeof(read_before));
+	read_pending = false;
+	if (!read_callbacks)
+	{
+		RegisterXactCallback(read_before_xact, NULL);
+		RegisterSubXactCallback(read_before_subxact, NULL);
+		read_callbacks = true;
+	}
 	require_shared();
 	refuse_in_worker();
 	if (nudge)
@@ -1676,7 +1740,15 @@ kyber_next(PG_FUNCTION_ARGS)
 	after = PG_GETARG_INT64(1);
 	wait_ms = PG_GETARG_INT32(2);
 	epoch = PG_GETARG_INT64(3);
+	/* A wait for a position is the caller's own, never sent ahead. */
+	ahead = wait_ms < 0 && XLogRecPtrIsInvalid(until);
+	if (ahead)
+		wait_ms = wait_ms == PG_INT32_MIN ? PG_INT32_MAX : -wait_ms;
+	from = after;
 	last = after;
+	/* Nor a proof: one sent ahead knows the proof the read before it returned. */
+	if (ahead && listening && before.bodies && before.channel == channel && before.epoch == epoch)
+		known = Max(known, before.serial);
 	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) || !(rsinfo->allowedModes & SFRM_Materialize))
 		elog(ERROR, "kyber: kyber.next must be called in FROM");
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
@@ -1809,6 +1881,27 @@ kyber_next(PG_FUNCTION_ARGS)
 			tuplestore_putvalues(store, tupdesc, values, nulls);
 			return (Datum) 0;
 		}
+		if (!placed)
+		{
+			placed = true;
+			read_lease = lease;
+			/*
+			 * Sent ahead behind a read of the same channel, worker and lease that returned bodies, a
+			 * read takes up where that one left off. Behind any other it does not wait: the client
+			 * reads again from what it has applied, as it would have.
+			 */
+			if (ahead && before.bodies && before.channel == channel && before.epoch == epoch && before.lease == lease)
+				from = last = Max(after, before.last);
+			else if (ahead)
+			{
+				Datum		values[3] = {Int64GetDatum(0), Int64GetDatum(0), CStringGetTextDatum("{\"ahead\":false}")};
+				bool		nulls[3] = {false, false, false};
+
+				ConditionVariableCancelSleep();
+				tuplestore_putvalues(store, tupdesc, values, nulls);
+				return (Datum) 0;
+			}
+		}
 		/*
 		 * The worker has gotten past the position for every query but those it put off (their share, a lock): a subscription named has caught up unless it is among them, which its own floor says, and a channel unless one of its own is, which its floor says. The floors and the position are of one generation, read as the worker left them, not while it wrote the next. A subscription not among them, while the worker keeps every one put off, was not put off.
 		 */
@@ -1908,8 +2001,11 @@ kyber_next(PG_FUNCTION_ARGS)
 		 */
 		expired = GetCurrentTimestamp() >= deadline;
 		if (XLogRecPtrIsInvalid(until) || caught_up || expired)
-			count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
+			count = kyber_channel_read(c, channel, role, from, 1000, store, tupdesc, &last, &more);
 		if (count > 0 || expired || caught_up || (fresh && wake_for_proof))
+			break;
+		/* Sent ahead, it would hold up the reads behind it, whose acknowledgements alone make room in a crowded channel. */
+		if (ahead && kyber_channel_crowded(c))
 			break;
 		/* Its client asked it back, to read woken for proofs, or its channel is another's now. */
 		if (listening && !wake_for_proof && (c != first_channel || kyber_channel_nudges(c) != nudges))
@@ -1984,6 +2080,14 @@ kyber_next(PG_FUNCTION_ARGS)
 		values[2] = CStringGetTextDatum(body);
 		tuplestore_putvalues(store, tupdesc, values, nulls);
 	}
+	/* Its rows go back now: once its transaction commits, a read sent ahead behind this one follows it. */
+	read_returned.channel = channel;
+	read_returned.epoch = epoch;
+	read_returned.lease = read_lease;
+	read_returned.last = last;
+	read_returned.bodies = count > 0;
+	read_returned.serial = fresh && !more ? proof.serial : known;
+	read_pending = true;
 	return (Datum) 0;
 }
 

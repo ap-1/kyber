@@ -457,6 +457,7 @@ extern uint64 kyber_channel_told(int64 channel, Oid owner);
 extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
 extern void kyber_channel_nudge(KyberChannel *c);
 extern uint64 kyber_channel_nudges(KyberChannel *c);
+extern bool kyber_channel_crowded(KyberChannel *c);
 extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);
 extern uint64 kyber_channel_lease(int64 channel, Oid owner);
 extern bool kyber_channel_holds(int64 channel, Oid owner, uint64 lease, Size need);
