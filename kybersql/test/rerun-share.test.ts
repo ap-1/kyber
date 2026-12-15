@@ -48,9 +48,11 @@ describe("kyber.rerun_max_share", { skip }, () => {
    * connection reads how long that delivery's run put the query off for. The second's run waits for that, so its delivery
    * comes that long after the first's, plus its own run: what it comes later than that is how far the worker's wait overran
    * what was charged, plus the difference between the two deliveries' own journeys to the client, which the median cancels.
-   * The worker's own figures, so that the only time the client measures is the overrun.
+   * The worker's own figures, so that the only time the client measures is the overrun. Up to `count` pairs, until `enough`
+   * second writes have landed inside the wait: a runner whose writes come back slowly lands few, 30 of 250 once on an
+   * assertion build, where 200 of 250 land on a quick one.
    */
-  const pairs = async (count: number, row: number) => {
+  const pairs = async (count: number, row: number, enough = Infinity) => {
     let latest = -1;
     let want = Infinity;
     let wake: (() => void) | undefined;
@@ -75,7 +77,7 @@ describe("kyber.rerun_max_share", { skip }, () => {
       const excess: number[] = [];
       const waits: number[] = [];
       let missed = 0;
-      for (let i = 0; i < count; i++) {
+      for (let i = 0; i < count && waits.length < enough; i++) {
         const s0 = await server();
         const first = await write();
         const [s1, second] = await Promise.all([read(), write()]);
@@ -107,7 +109,7 @@ describe("kyber.rerun_max_share", { skip }, () => {
     // held came 0.5 to 1 ms after the wait was over (1.05 ms at the median). The timer ends it on time, but for its own
     // lateness and the worker's waiting for a core.
     await settings({ "kyber.rerun_max_share": "5" });
-    const { excess, waits, missed } = await pairs(250, 2);
+    const { excess, waits, missed } = await pairs(1500, 2, 100);
     const what = `${excess.length} waits of ${pct(waits, 0.5).toFixed(3)} ms at the median overran by ${pct(excess, 0.5).toFixed(3)} ms at the median and ${pct(excess, 0.9).toFixed(3)} ms at the 90th percentile; ${missed} second writes missed the wait`;
     t.diagnostic(what);
     assert.ok(excess.length >= 40, `enough second writes landed inside the wait: ${what}`);
