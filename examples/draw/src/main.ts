@@ -1,4 +1,4 @@
-import { COLORS, SharedCanvas, WIDTHS, swatchStops } from './canvas.ts';
+import { COLORS, MAX_WIDTH, MIN_WIDTH, SharedCanvas, WIDTHS, swatchStops } from './canvas.ts';
 
 const app = document.querySelector<HTMLElement>('.app')!;
 const colors = document.querySelector<HTMLElement>('#colors')!;
@@ -26,11 +26,40 @@ const swatches = COLORS.map((c) => {
   b.style.setProperty('--c', c.light[0]);
   return colors.appendChild(b);
 });
+// The preset dots, and Custom, which shows a slider for any width. Only this page's own clicks change them.
+let custom = false;
 const sizes = WIDTHS.map((w) => {
-  const b = button('size', `${w}px`, () => board.pickWidth(w));
+  const b = button('size', `${w}px`, () => {
+    custom = false;
+    board.pickWidth(w);
+    render();
+  });
   b.appendChild(document.createElement('i')).style.cssText = `width:${Math.max(4, w)}px;height:${Math.max(4, w)}px`;
   return widths.appendChild(b);
 });
+const range = Object.assign(document.createElement('input'), {
+  type: 'range',
+  id: 'width-range',
+  min: String(MIN_WIDTH),
+  max: String(MAX_WIDTH),
+  step: '1',
+  value: String(board.width),
+  hidden: true,
+});
+range.setAttribute('aria-label', 'Width');
+const readout = Object.assign(document.createElement('output'), { value: range.value, hidden: true });
+readout.setAttribute('for', range.id);
+const customSize = button('size custom', 'Custom', () => {
+  custom = true;
+  board.pickWidth(Number(range.value));
+  render();
+});
+customSize.setAttribute('aria-controls', range.id);
+customSize.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 7 11.5 4.5a3.5 3.5 0 0 1 0 7L1.5 9a1 1 0 0 1 0-2Z" /></svg>';
+// The readout follows the thumb; the pen takes the width once it is let go, so a drag sends one `width_changed`.
+range.addEventListener('input', () => (readout.value = range.value));
+range.addEventListener('change', () => board.pickWidth(Number(range.value)));
+widths.append(customSize, range, readout);
 
 const peers = new Map<string, HTMLSpanElement>();
 function render() {
@@ -41,7 +70,10 @@ function render() {
   viewerCount.textContent = count === undefined ? '' : count.toLocaleString();
   viewers.title = count === 1 ? '1 viewer' : `${count ?? 0} viewers`;
   swatches.forEach((b, i) => b.setAttribute('aria-pressed', String(COLORS[i]!.name === board.color)));
-  sizes.forEach((b, i) => b.setAttribute('aria-pressed', String(WIDTHS[i] === board.width)));
+  sizes.forEach((b, i) => b.setAttribute('aria-pressed', String(!custom && WIDTHS[i] === board.width)));
+  customSize.setAttribute('aria-pressed', String(custom));
+  customSize.setAttribute('aria-expanded', String(custom));
+  range.hidden = readout.hidden = !custom;
   widths.style.setProperty('--pen', swatchStops(board.color, false)[0]);
   renderPeers();
 }

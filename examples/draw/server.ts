@@ -32,7 +32,7 @@ import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { postgres } from 'kybersql';
 import { WebSocketServer } from 'ws';
-import { COLOR_NAMES, EXTENT, LIFETIME_MS, WIDTHS, type DrawEventType, type EventData } from './src/world.ts';
+import { COLOR_NAMES, EXTENT, LIFETIME_MS, isWidth, type DrawEventType, type EventData } from './src/world.ts';
 
 /** A point of a stroke or a cursor's path: where, and when the visitor's page sampled it, on that page's clock. */
 type Point = [x: number, y: number, t?: number];
@@ -142,7 +142,6 @@ const MAX_STREAMS_PER_IP = Number(process.env.STREAMS_PER_IP ?? 20);
 const MAX_SOCKET_BACKLOG = 64 * 1024;
 const MAX_REPLAY = 20_000;
 const COLORS = new Set<string>(COLOR_NAMES);
-const PEN_WIDTHS = new Set<number>(WIDTHS);
 
 const sql = postgres(DATABASE_URL, { max: 8, onnotice: () => {} });
 const streams = new Map<http.ServerResponse, string>();
@@ -223,15 +222,15 @@ function point(data: Record<string, unknown>): { x: number; y: number } | undefi
 /** An event in the shape its type takes, every value checked, or undefined. */
 function clean(type: string, data: Record<string, unknown>): EventData | undefined {
   if (type === 'color_changed') return COLORS.has(data.color as string) ? { color: data.color as string } : undefined;
-  if (type === 'width_changed') return PEN_WIDTHS.has(data.width as number) ? { width: data.width as number } : undefined;
+  if (type === 'width_changed') return isWidth(data.width) ? { width: data.width } : undefined;
   const p = point(data);
   if (!p) return undefined;
   // When the page sampled it, to a tenth of a millisecond, so other pages play it back as the hand moved.
   const at = typeof data.t === 'number' && Number.isFinite(data.t) ? { ...p, t: Math.round(data.t * 10) / 10 } : p;
   if (type === 'cursor_moved' || type === 'drag_moved' || type === 'drag_ended') return at;
   if (type !== 'clicked' && type !== 'drag_started') return undefined;
-  if (!COLORS.has(data.color as string) || !PEN_WIDTHS.has(data.width as number)) return undefined;
-  return { ...at, color: data.color as string, width: data.width as number };
+  if (!COLORS.has(data.color as string) || !isWidth(data.width)) return undefined;
+  return { ...at, color: data.color as string, width: data.width };
 }
 
 /** Logs what a visitor did to `events`, without the time their page sampled it. */

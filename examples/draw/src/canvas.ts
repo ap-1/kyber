@@ -5,7 +5,7 @@
  * centre, so a wide window shows more of the drawing than a phone. A stroke fades out over the last 15 s of its 60.
  * Other visitors' pens play back a little behind, on the clock their own pages sampled them by.
  */
-import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, type ColorName, type DrawEventType, type EventData } from './world.ts';
+import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, isWidth, type ColorName, type DrawEventType, type EventData } from './world.ts';
 
 export * from './world.ts';
 
@@ -483,7 +483,7 @@ class Scene {
     const x = Number(d.x);
     const y = Number(d.y);
     if ((COLOR_NAMES as readonly string[]).includes(d.color as string)) pen.color = d.color as ColorName;
-    if (typeof d.width === 'number') pen.width = d.width;
+    if (isWidth(d.width)) pen.width = d.width;
     if (type === 'clicked' || type === 'drag_started') {
       const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y, t }], born, ended: type === 'clicked' };
       this.strokes.push(stroke);
@@ -779,7 +779,7 @@ export class SharedCanvas {
   }
 
   pickWidth(next: number) {
-    if (this.width === next) return;
+    if (!isWidth(next) || this.width === next) return;
     this.width = next;
     this.#emit('width_changed', { width: next });
   }
