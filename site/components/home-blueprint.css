@@ -573,9 +573,9 @@
 }
 
 .kh-demo-dot[data-state='live'] {
-  background: var(--ml-accent);
+  background: var(--dk-accent);
   opacity: 1;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ml-accent) 20%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dk-accent) 22%, transparent);
 }
 
 .kh-demo-dot[data-state='offline'] {

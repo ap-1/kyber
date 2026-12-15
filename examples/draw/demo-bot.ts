@@ -351,7 +351,7 @@ const PHRASES: Array<{ text: string; color: string; width: number; scale: number
 
 const WS_URL = process.env.DEMO_WS ?? 'wss://draw.kybersql.com/api/demo/events';
 const CLIENT_ID = process.env.CLIENT_ID ?? 'kyber-bot';
-const PAUSE_MS = Number(process.env.PAUSE_MS ?? 16_000);
+const PAUSE_MS = Number(process.env.PAUSE_MS ?? 4_500);
 const FRAME_MS = 32;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
