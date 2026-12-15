@@ -11796,6 +11796,49 @@ name_late(void)
 /* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
 static TimestampTz next_due = 0;
 
+/* The timer that ends the worker's wait at next_due (wait_latch); MAX_TIMEOUTS before it is registered. */
+static TimeoutId due_timeout = MAX_TIMEOUTS;
+
+/* The timer's handler, in its signal handler: the latch it is for is set before any handler runs (handle_sig_alarm). */
+static void
+due_wake(void)
+{
+}
+
+/*
+ * The worker's wait for its latch, `ms` at most, and until `due` too (0 for none), the soonest a query its share put off
+ * may run. WaitLatch counts whole milliseconds: a query put off by 135 µs, after a run of 15 µs at 10 percent, waited at
+ * least 1 ms in them, rounded up, seven times what its share asks, and a commit that landed meanwhile was shown that late.
+ * A timer ends the wait at `due` instead, to the microsecond setitimer takes: its signal sets the latch. The wait in whole
+ * milliseconds stays as a backstop. Sleeping out what is left under a millisecond (pg_usleep) would hold off every commit
+ * that sets the latch meanwhile, every other query's run and every signal with it, and nothing but its time could end it:
+ * with the timer the wait is ended as soon by a commit, a request, a reload, a shutdown or the postmaster's death. The timer
+ * is disarmed after the wait, but from Postgres 14 a disarmed timer's signal still comes, at `due`, and is ignored: after a
+ * wait a commit ended, it comes in the middle of whatever the worker does then. It sets the latch, which sends the next
+ * wait round once more, at about the time the query put off is due anyway, and it ends a pg_usleep early, as any of the
+ * signals a backend takes does: the worker's sleeps that must last their whole time loop until it has passed
+ * (fault_pause, the probe's pause).
+ */
+static void
+wait_latch(long ms, TimestampTz due)
+{
+	bool		timed = false;
+
+	if (due != 0 && due_timeout != MAX_TIMEOUTS)
+	{
+		if (due <= GetCurrentTimestamp())
+			ms = 0;
+		else
+		{
+			enable_timeout_at(due_timeout, due);
+			timed = true;
+		}
+	}
+	(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, ms, PG_WAIT_EXTENSION);
+	if (timed)
+		disable_timeout(due_timeout, false);
+}
+
 /* Whether a dirty query's time has not come. */
 static bool
 rerun_deferred(LiveQuery *q, TimestampTz now)
@@ -15892,11 +15935,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		{
 			static int	pauses = 0;
 			char		activity[64];
+			TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_probe_pause);
+			long		left;
 
 			snprintf(activity, sizeof(activity), "kyber.probe_pause %d", ++pauses);
 			pgstat_report_activity(STATE_RUNNING, activity);
 			pgstat_report_wait_start(WAIT_EVENT_PG_SLEEP);
-			pg_usleep(kyber_probe_pause * 1000L);
+			/* For its whole time, as fault_pause's: pg_usleep returns early at any signal, the timer of a wait a commit ended among them (wait_latch). */
+			while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
+				pg_usleep(left * 1000L);
 			pgstat_report_wait_end();
 		}
 		/* A query this probe was to work out left the path earlier in the batch, as a run that keeps no seed leaves it, and the probe gives way. */
@@ -19338,6 +19385,7 @@ kyber_worker_main(Datum arg)
 	forget_login_settings();
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
 	check_look_timeout = RegisterTimeout(USER_TIMEOUT, check_look);
+	due_timeout = RegisterTimeout(USER_TIMEOUT, due_wake);
 	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
 	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
 #if PG_VERSION_NUM >= 170000
@@ -19619,7 +19667,7 @@ kyber_worker_main(Datum arg)
 				ConditionVariableCancelSleep();
 				continue;
 			}
-			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+			wait_latch(wait, next_due);
 			ResetLatch(MyLatch);
 			ConditionVariableCancelSleep();
 			continue;
@@ -19667,7 +19715,7 @@ kyber_worker_main(Datum arg)
 			}
 			else
 				finishing_ms = 1;
-			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+			wait_latch(wait, next_due);
 		}
 		ResetLatch(MyLatch);
 #if PG_VERSION_NUM >= 160000
