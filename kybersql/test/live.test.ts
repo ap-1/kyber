@@ -699,7 +699,7 @@ describe("one rerun per shared query", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number; pass_gap_ms: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number; pass_gap_ms: number; gap_waits: number };
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
@@ -757,29 +757,31 @@ describe("one rerun per shared query", { skip }, () => {
     // A gap no batch could miss: what it gathers is plain, and so is a commit it holds.
     await admin.query("alter database kyber_test_shared set kyber.pass_gap_ms = 200");
     await restart();
+    // Closed whatever happens: a live query left open would start the worker again the moment a later test ends it.
+    let opened: { close(): Promise<unknown> } | undefined;
     try {
       const text = "select id, body from messages where room = 2 order by id";
-      const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+      const live = (opened = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id }));
       await live.sync();
       const txid = async (id: number, body: string) => ((await sql.query<{ x: string }>("insert into messages values ($1, 2, $2) returning pg_current_xact_id()::text as x", [id, body])) as [{ x: string }])[0].x;
-      let slowest = 0;
+      // Counted, not timed: how long a commit takes to be reflected is the runner's as much as the worker's (kybersql/bench/pass-gap.ts measures it).
+      const alone = await server();
       for (let i = 0; i < 4; i++) {
         await sleep(500);
-        const started = Date.now();
         await live.awaitTxId(await txid(10100 + i, "alone"));
-        slowest = Math.max(slowest, Date.now() - started);
       }
-      assert.ok(slowest < 150, `a commit every half second waits for no gap: the slowest took ${slowest} ms`);
       const a = await server();
       assert.equal(a.pass_gap_ms, 200);
+      assert.equal(a.gap_waits, alone.gap_waits, "a commit every half second waits for no gap");
       for (let i = 0; i < 300; i++) await txid(10200 + i, "burst");
       await live.sync();
       const b = await server();
+      assert.ok(b.gap_waits > a.gap_waits, "the burst's passes waited for more");
       assert.ok(b.batches - a.batches < 40, `300 commits in ${b.batches - a.batches} batches`);
       assert.deepEqual(live.data, await sql.query(text));
-      await live.close();
-      await sql.query("delete from messages where id >= 10100 and id < 10500");
     } finally {
+      await opened?.close();
+      await sql.query("delete from messages where id >= 10100 and id < 10500");
       await admin.query("alter database kyber_test_shared reset kyber.pass_gap_ms");
       await restart();
     }
@@ -788,18 +790,20 @@ describe("one rerun per shared query", { skip }, () => {
   test("by default a worker with little to do waits for no gap", async () => {
     const text = "select id, body from messages where room = 2 order by id";
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
-    await live.sync();
-    let slowest = 0;
-    for (let i = 0; i < 20; i++) {
-      const started = Date.now();
-      const [{ x }] = (await sql.query<{ x: string }>("insert into messages values ($1, 2, 'quiet') returning pg_current_xact_id()::text as x", [10600 + i])) as [{ x: string }];
-      await live.awaitTxId(x);
-      slowest = Math.max(slowest, Date.now() - started);
+    try {
+      await live.sync();
+      const before = await server();
+      for (let i = 0; i < 20; i++) {
+        const [{ x }] = (await sql.query<{ x: string }>("insert into messages values ($1, 2, 'quiet') returning pg_current_xact_id()::text as x", [10600 + i])) as [{ x: string }];
+        await live.awaitTxId(x);
+      }
+      const after = await server();
+      assert.equal(after.pass_gap_ms, 0);
+      assert.equal(after.gap_waits, before.gap_waits, "no pass waited");
+    } finally {
+      await live.close();
+      await sql.query("delete from messages where id >= 10600 and id < 10620");
     }
-    assert.equal((await server()).pass_gap_ms, 0);
-    assert.ok(slowest < 150, `the slowest commit took ${slowest} ms`);
-    await live.close();
-    await sql.query("delete from messages where id >= 10600 and id < 10620");
   });
 
   test("by default a gap waits only where it gathers: a writer that waits for each result gets none, however busy it keeps the worker, and writers that do not wait get one", { timeout: 60_000 }, async () => {
@@ -865,6 +869,8 @@ describe("one rerun per shared query", { skip }, () => {
     const workers = () => admin.query<{ pid: number }>("select pid from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
     for (const deadline = Date.now() + 10_000; (await workers()).length > 0 && Date.now() < deadline; await sleep(50));
+    // A live query an earlier test left open would start another at once, and the subscription below would need none.
+    assert.deepEqual(await workers(), [], "the worker ended, and nothing started another");
     // Connected first: a backend reads pg_db_role_setting as it starts, as the worker does, and this holds it.
     const subscriber = new Postgres(db, { max: 1 });
     const holder = new Postgres(url!, { max: 1 });
@@ -882,12 +888,14 @@ describe("one rerun per shared query", { skip }, () => {
     try {
       await isLocked;
       const subscribing = subscriber.query<{ id: string }>("select id::text from kyber.subscribe(7700000099, 'select 1 as x')");
-      subscribing.catch(() => {});
+      // A refusal ends the waits below and is the failure they report, rather than a worker that never came.
+      let refused: Error | undefined;
+      subscribing.catch((e: Error) => (refused = e));
       // What waits on the lock as a worker starts. Before Postgres 18 a backend is not in pg_stat_activity until it has finished starting, so it is the one with no row there; from 18 its row says what it is, with no database yet, which a running worker has.
       const startingWorker = async (other?: number) =>
         (await admin.query<{ pid: number }>("select l.pid from pg_locks l left join pg_stat_activity a using (pid) where l.relation = 'pg_db_role_setting'::regclass and not l.granted and (a.pid is null or (a.backend_type = 'kyber worker' and a.datname is null))")).map((w) => w.pid).find((pid) => pid !== other);
       const appears = async (other?: number) => {
-        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(25)) {
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline && !refused; await sleep(25)) {
           const pid = await startingWorker(other);
           if (pid !== undefined) return pid;
         }
@@ -895,9 +903,12 @@ describe("one rerun per shared query", { skip }, () => {
       };
       // The worker it starts waits on the lock before it says it runs; this ends it there, as a recovery conflict or the end of the backend that started it would.
       const first = await appears();
+      assert.ifError(refused);
       assert.ok(first !== undefined, "a worker waited on the lock");
       assert.equal((await admin.query<{ ok: boolean }>("select pg_terminate_backend($1) as ok", [first]))[0]!.ok, true);
-      assert.ok((await appears(first)) !== undefined, "another worker started");
+      const second = await appears(first);
+      assert.ifError(refused);
+      assert.ok(second !== undefined, "another worker started");
       release();
       await holding;
       const [row] = await subscribing;
