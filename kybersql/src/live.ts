@@ -263,6 +263,11 @@ export class LiveError extends Error {
   override name = "LiveError";
 }
 
+function catchUpTimeout(timeout: number, cause?: unknown): LiveError {
+  const message = `The live query did not catch up within ${timeout} ms`;
+  return cause === undefined ? new LiveError(message) : new LiveError(`${message}: ${(cause as Error).message}`, { cause });
+}
+
 /** Freeze as before, but only share plain trees we froze ourselves. Freezing a Date does not
  * freeze its time, and a view's bytes stay writable. Other decoders may have private state too. */
 function freezeForSharing(value: unknown): boolean {
@@ -980,7 +985,7 @@ export class LiveManager {
     const deadline = Date.now() + timeout;
     // A separate watch route can lag the writer. Only on the same server may next take its own target.
     const target = this.#elsewhere ? await this.#persist(sub, () => this.#position(), deadline, timeout) : undefined;
-    await this.#persist(sub, () => this.#reach(sub, target, deadline, timeout), deadline, timeout);
+    await this.#persist(sub, (cause) => this.#reach(sub, target, deadline, timeout, cause), deadline, timeout);
   }
 
   /**
@@ -988,25 +993,27 @@ export class LiveManager {
    * (`retriable`: a connection lost, a server restarting or in recovery) and the subscription lives,
    * until `deadline`. Then the wait ends with the reason: as a timeout where it has one to name.
    */
-  async #persist<R>(sub: Subscription<any>, step: () => Promise<R>, deadline: number, timeout?: number): Promise<R> {
+  async #persist<R>(sub: Subscription<any>, step: (cause: unknown) => Promise<R>, deadline: number, timeout?: number): Promise<R> {
+    let cause: unknown;
     for (;;) {
       try {
-        return await step();
+        return await step(cause);
       } catch (e) {
         if (sub.error !== undefined) throw sub.error;
         if (sub.closed) throw new LiveError("The live query closed before it caught up");
         if (!retriable(e)) throw e;
         const left = deadline - Date.now();
         if (left > 0) await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
-        // The delay itself can spend the last millisecond. Preserve the refusal rather than
-        // entering #reach once more with an expired deadline and no cause.
-        if (Date.now() >= deadline) throw timeout === undefined ? e : new LiveError(`The live query did not catch up within ${timeout} ms: ${(e as Error).message}`, { cause: e });
+        if (Date.now() >= deadline) throw timeout === undefined ? e : catchUpTimeout(timeout, e);
+        // The deadline can still pass on the way into the next attempt.
+        cause = e;
+        faults.retry?.(e, timeout);
       }
     }
   }
 
   /** Resolves once a subscription's result has caught up with `target`, by `deadline`. */
-  async #reach(sub: Subscription<any>, target: bigint | undefined, deadline: number, timeout: number, nudge = false): Promise<void> {
+  async #reach(sub: Subscription<any>, target: bigint | undefined, deadline: number, timeout: number, cause?: unknown, nudge = false): Promise<void> {
     const server = await this.#start();
     let reached = false;
     for (;;) {
@@ -1015,11 +1022,9 @@ export class LiveManager {
       const left = deadline - Date.now();
       const current = sub.started && !sub.resync;
       if (current && reached) return;
-      if (left <= 0) {
-        // Not current, it waited on the listener, whose refusals (a server starting up, a lost connection) are the reason.
-        const why = current ? undefined : server.failed;
-        throw new LiveError(`The live query did not catch up within ${timeout} ms${why ? `: ${(why as Error).message}` : ""}`, why ? { cause: why } : undefined);
-      }
+      if (left <= 0) throw catchUpTimeout(timeout, cause ?? (current ? undefined : server.failed));
+      // Once this attempt gets a turn, an earlier refusal no longer explains a timeout.
+      cause = undefined;
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
       if (current) {
         reached = await server.wait(target, Math.min(left, 5000), sub, nudge);
@@ -1082,7 +1087,7 @@ export class LiveManager {
         if (this.#elsewhere) {
           // Another route: the status and the position from the writer, then the wait where live queries are read.
           const [status, goal] = (await this.#persist(sub, () => this.#query("select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid]), deadline, timeout)).rows[0]! as [string | null, string | null];
-          if (status === "committed") return this.#persist(sub, () => this.#reach(sub, parseLsn(goal!), deadline, timeout, true), deadline, timeout);
+          if (status === "committed") return this.#persist(sub, (cause) => this.#reach(sub, parseLsn(goal!), deadline, timeout, cause, true), deadline, timeout);
           this.#settle(txid, status);
         } else {
           const current = sub.started && !sub.resync;
@@ -1097,7 +1102,7 @@ export class LiveManager {
               return this.sync(sub, Math.max(1, deadline - Date.now()));
             }
             this.#settle(txid, answer.status);
-          } else if (Date.now() >= deadline) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
+          } else if (Date.now() >= deadline) throw catchUpTimeout(timeout, server?.failed);
         }
         if (Date.now() >= deadline) throw new LiveError(`Transaction ${txid} did not commit within ${timeout} ms`);
         await this.#progress(5);
@@ -1702,6 +1707,8 @@ interface Held {
  * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
  */
 export const faults: {
+  /** After a wait admits a retry, before it starts the next attempt. */
+  retry?: ((cause: unknown, timeout?: number) => void) | undefined;
   status?: ((txid: string) => void) | undefined;
   progress?: ((newest: bigint, mask: bigint) => void) | undefined;
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;

@@ -124,7 +124,7 @@ describe("a live query's handle", { skip }, () => {
     await db.query("drop table sl");
   });
 
-  test("sync() and awaitTxId() wait out a server that refuses connections, as one in crash recovery does, within their timeout", { timeout: 60_000 }, async () => {
+  test("sync() and awaitTxId() wait out a server that refuses connections, as one in crash recovery does, within their timeout", { timeout: 60_000 }, async (t) => {
     // A proxy in front of the server: while it refuses, it has cut every connection it carried, and answers each new one as a server still in crash recovery does.
     const server = new URL(url!);
     const sockets = new Set<Socket>();
@@ -174,6 +174,26 @@ describe("a live query's handle", { skip }, () => {
       for (const s of sockets) s.destroy();
       await db.query("insert into sw values (2)");
       await assert.rejects(live.sync({ timeout: 1000 }), /did not catch up within 1000 ms.*not yet accepting connections/);
+      // The deadline passes after a refusal's retry was admitted but before it can ask again.
+      let refusal: unknown;
+      const now = Date.now;
+      const clock = t.mock.method(Date, "now", now);
+      try {
+        faults.retry = (cause, timeout) => {
+          if (timeout !== 10_000 || (cause as { code?: string }).code !== "57P03") return;
+          refusal = cause;
+          clock.mock.mockImplementation(() => now() + timeout);
+        };
+        await assert.rejects(live.sync({ timeout: 10_000 }), (e: Error) => {
+          assert.ok(refusal);
+          assert.equal(e.cause, refusal);
+          assert.match(e.message, /did not catch up within 10000 ms.*not yet accepting connections/);
+          return true;
+        });
+      } finally {
+        faults.retry = undefined;
+        clock.mock.restore();
+      }
       refusing = false;
       await live.sync();
       assert.deepEqual(live.data, [{ id: 1 }, { id: 2 }]);
