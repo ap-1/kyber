@@ -3,6 +3,7 @@ import { Brand } from './brand';
 import { CompareTable } from './compare-table';
 import { HeroDemo, type DemoStatus } from './hero-demo';
 import { ArchitectureDiagram } from './how-it-works-charts';
+import { BenchmarkLedger } from './home-benchmarks';
 import { Wordmark, wordmark } from './wordmark';
 import site from '@/docs.config';
 import { KYBER_AGENT_PROMPT } from '@/lib/agent-prompt';
@@ -14,7 +15,7 @@ import './home-blueprint.css';
  * sticky announcement bar above the nav, continuous 1024px (16 × 64px exact) vertical rails with
  * 11px `+` drafting crosshairs, open glowing Kyber mark over a 64px drafting grid, single-row
  * multi-method install CTA paired with solid accent "Copy agent prompt",
- * eight top-to-bottom sentence-and-visual beats (`01`–`08`) with full light/dark `.ml-win` parity,
+ * nine top-to-bottom sentence-and-visual beats (`01`–`09`) with full light/dark `.ml-win` parity,
  * and a luminous purple closing CTA band. Zero scroll listeners; no tab turns by itself.
  */
 
@@ -960,6 +961,12 @@ export function HomeLanding() {
           </p>
         </>
       ),
+    },
+    {
+      id: 'benchmarks',
+      heading: 'Live SQL queries that keep up with your writes.',
+      width: 'wide',
+      visual: <BenchmarkLedger />,
     },
     {
       id: 'clients',
