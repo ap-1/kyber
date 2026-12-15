@@ -427,9 +427,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
               if (checked && checked.settled !== null) emitFn(checked.v, checked.settled);
             }
           };
-          if (target % 3 !== 0 || lastRowsAcked >= target - 2) settleNow();
+          // A phase-0 board (target % 3 === 0) looks identical to (target-1)
+          // before (target-2) commits, so never settle synchronously from a
+          // pre-drain lastRows that may precede an in-flight refetch of (target-1).
+          if (target % 3 !== 0) settleNow();
           else {
-            drainTimer = setTimeout(settleNow, 250);
+            drainTimer = setTimeout(settleNow, 700);
             drainTimer.unref();
           }
         }

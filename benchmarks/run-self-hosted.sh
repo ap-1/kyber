@@ -397,7 +397,7 @@ fi
 if [[ " $WORKLOADS " == *" multiwriter "* ]]; then
   : > "$OUT_DIR/multiwriter.jsonl"
   echo "=== Workload 4: Multi-writer concurrency (8 writers, $MULTI_ROUNDS rotated rounds) ==="
-  MULTI_ORDERS=("kyber convex" "convex kyber" "kyber convex")
+  MULTI_ORDERS=("kyber convex changes" "convex changes kyber" "changes kyber convex")
   MULTI_RATES=("240,480,960,1920" "1920,960,480,240" "480,1920,240,960")
   for r in $(seq 1 "$MULTI_ROUNDS"); do
     idx=$(( (r - 1) % 3 ))

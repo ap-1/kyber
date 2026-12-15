@@ -29,7 +29,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     g.write.push(...samples.map((s) => s.ack - s.sent));
     g.reply.push(...seen.map((s) => s.seen - s.ack));
     if (kind === "paced" && seen.length > 1) {
-      for (let i = 1; i < seen.length; i++) g.gaps.push(seen[i].seen - seen[i - 1].seen);
+      const byArrival = [...seen].sort((a, b) => a.seen - b.seen);
+      for (let i = 1; i < byArrival.length; i++) g.gaps.push(byArrival[i].seen - byArrival[i - 1].seen);
     }
     if (typeof skippedBackpressure === "number" || typeof skippedLate === "number") {
       g.hasSkipBreakdown = true;

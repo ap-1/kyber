@@ -77,7 +77,8 @@ function summarizeLeaderboard(rows, expectedSystems, label, { expectedIso = 100,
         g.frames += frames;
         g.seconds += sec;
         g.runs.push((frames / sec).toFixed(1));
-        for (let i = 1; i < seen.length; i++) g.gaps.push(seen[i].seen - seen[i - 1].seen);
+        const byArrival = [...seen].sort((a, b) => a.seen - b.seen);
+        for (let i = 1; i < byArrival.length; i++) g.gaps.push(byArrival[i].seen - byArrival[i - 1].seen);
       }
       g.offered += t.offered;
       g.writes += t.samples.length;
@@ -262,9 +263,9 @@ function verifyPivotedAndDetails(sectionTables, groups, systems, rates, w, tag) 
       eq(rl[col], fmtNum(percentiles(g.send).p50, 2), `${tag} latency ${mode} ${col}`);
       const rd = findRow(tDetails.rows, mode, (r) => r["Scheduled/s"] === fmtInt(rate));
       eq(rd["Writes sent"], `${Math.round(100 * g.writes / g.offered)}%`, `${tag} details ${rate} ${mode} sent%`);
-      eq(rd["Correct boards/s"], fmtNum(g.send.length * 1000 / g.duration, 1), `${tag} details ${rate} ${mode} rate`);
+      eq(rd["Updates/s"], fmtNum(g.send.length * 1000 / g.duration, 1), `${tag} details ${rate} ${mode} rate`);
       eq(rd["Median from send (ms)"], fmtNum(percentiles(g.send).p50, 2), `${tag} details ${rate} ${mode} p50`);
-      eq(rd["Reply to board (ms)"], fmtNum(percentiles(g.reply).p50, 2), `${tag} details ${rate} ${mode} reply`);
+      eq(rd["Reply to result (ms)"], fmtNum(percentiles(g.reply).p50, 2), `${tag} details ${rate} ${mode} reply`);
       eq(rd["Median gap (ms)"], fmtNum(percentiles(g.gaps).p50, 2), `${tag} details ${rate} ${mode} gap`);
     }
   }
@@ -307,9 +308,9 @@ for (const mode of shSystems) {
 verifyPivotedAndDetails(tables.get("Self-hosted leaderboard > Writes on a schedule"), shLb.groups, shSystems, shRates, 1, "SH scheduled");
 for (const mode of shSystems) {
   const g = shLb.groups.get(`paced:1:60:${mode}`);
-  const row = findRow(tables.get("Self-hosted leaderboard > New boards at 60 Hz")[0].rows, mode);
+  const row = findRow(tables.get("Self-hosted leaderboard > 60 Hz delivery")[0].rows, mode);
   eq(row["60 Hz intervals hit"], `${fmt(100 * g.frames / (g.seconds * 60), 1)}%`, `SH 60Hz ${mode} pct`);
-  eq(row["New boards/s"], fmt(g.frames / g.seconds, 1), `SH 60Hz ${mode}`);
+  eq(row["Updates/s"], fmt(g.frames / g.seconds, 1), `SH 60Hz ${mode}`);
 }
 
 const shRm = summarizeRooms(readJsonlGz("rooms-self-hosted.jsonl.gz"), shSystems, "self-hosted rooms");
@@ -345,9 +346,9 @@ for (const mode of hoSystems) {
 verifyPivotedAndDetails(tables.get("Hosted leaderboard > Writes on a schedule"), hoLb.groups, hoSystems, shRates, 1, "HO scheduled");
 for (const mode of hoSystems) {
   const g = hoLb.groups.get(`paced:1:60:${mode}`);
-  const row = findRow(tables.get("Hosted leaderboard > New boards at 60 Hz")[0].rows, mode);
+  const row = findRow(tables.get("Hosted leaderboard > 60 Hz delivery")[0].rows, mode);
   eq(row["60 Hz intervals hit"], `${fmt(100 * g.frames / (g.seconds * 60), 1)}%`, `HO 60Hz ${mode} pct`);
-  eq(row["New boards/s"], fmt(g.frames / g.seconds, 1), `HO 60Hz ${mode}`);
+  eq(row["Updates/s"], fmt(g.frames / g.seconds, 1), `HO 60Hz ${mode}`);
 }
 
 const hoRm = summarizeRooms(readJsonlGz("rooms-hosted.jsonl.gz"), hoSystems, "hosted rooms");
@@ -363,11 +364,11 @@ for (const mode of hoSystems) {
 
 // 3. Multi-writer concurrency (8 writers)
 const mwRates = [240, 480, 960, 1920];
-const hoMwSystems = ["kyber", "neon", "firestore", "convex"];
+const hoMwSystems = ["kyber", "neon", "firestore", "convex", "changes"];
 const hoMw = summarizeLeaderboard(readJsonlGz("multiwriter-hosted.jsonl.gz"), hoMwSystems, "hosted multiwriter", { expectedIso: 20 });
 verifyPivotedAndDetails(tables.get("Multi-writer concurrency > Hosted (8 concurrent writers)"), hoMw.groups, hoMwSystems, mwRates, 8, "HO 8w");
 
-const shMwSystems = ["kyber", "convex"];
+const shMwSystems = ["kyber", "convex", "changes"];
 const shMw = summarizeLeaderboard(readJsonlGz("multiwriter-self-hosted.jsonl.gz"), shMwSystems, "self-hosted multiwriter", { expectedIso: 20 });
 verifyPivotedAndDetails(tables.get("Multi-writer concurrency > Self-hosted (8 concurrent writers)"), shMw.groups, shMwSystems, mwRates, 8, "SH 8w");
 
@@ -406,9 +407,9 @@ for (const spec of rampSpecs) {
     assert.ok(rd, `Missing ramp detail row: ${spec.label} ${rate}`);
     eq(rd["Writes sent"], `${Math.round(100 * g.writes / g.offered)}%`, `ramp det ${spec.label} ${rate} sent`);
     eq(rd["Delivered %"], deliv, `ramp det ${spec.label} ${rate} deliv`);
-    eq(rd["Correct boards/s"], fmtNum(g.send.length * 1000 / g.duration, 1), `ramp det ${spec.label} ${rate} bps`);
+    eq(rd["Updates/s"], fmtNum(g.send.length * 1000 / g.duration, 1), `ramp det ${spec.label} ${rate} bps`);
     eq(rd["Median from send (ms)"], fmtNum(percentiles(g.send).p50, 2), `ramp det ${spec.label} ${rate} p50`);
-    eq(rd["Reply to board (ms)"], fmtNum(percentiles(g.reply).p50, 2), `ramp det ${spec.label} ${rate} reply`);
+    eq(rd["Reply to result (ms)"], fmtNum(percentiles(g.reply).p50, 2), `ramp det ${spec.label} ${rate} reply`);
   }
 }
 

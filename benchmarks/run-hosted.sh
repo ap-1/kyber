@@ -70,22 +70,28 @@ if [[ " ${ACTIVE_SYSTEMS[*]} " == *" changes "* ]]; then
   node - "$ROOT" <<'NODE'
 const [root] = process.argv.slice(2);
 const { default: postgres } = await import(root + "/kybersql/src/index.ts");
+const { feed } = await import(root + "/kybersql/bench/rooms/postgres.mjs");
 const sql = postgres(process.env.SUPABASE_HOSTED_PG, { max: 1, onnotice: () => {} });
 await sql.unsafe("create table if not exists public.bench_rt_anchor(id int primary key)");
 await sql.unsafe("alter table public.bench_rt_anchor disable row level security");
 await sql.unsafe("grant select on public.bench_rt_anchor to anon");
 try { await sql.unsafe("alter publication supabase_realtime add table public.bench_rt_anchor"); } catch {}
+const wake = await feed("changes", "bench_rt_anchor_wake", "bench_rt_anchor", () => {}, () => {});
 let active = false;
-for (let i = 0; i < 40; i++) {
-  const slots = await sql`select slot_name from pg_replication_slots where plugin = 'wal2json' and active`;
-  if (slots.length) {
-    console.log("    wal2json slot active:", slots[0].slot_name);
-    active = true;
-    break;
+try {
+  for (let i = 0; i < 45; i++) {
+    const slots = await sql`select slot_name from pg_replication_slots where plugin = 'wal2json' and active`;
+    if (slots.length) {
+      console.log("    wal2json slot active:", slots[0].slot_name);
+      active = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 2000));
   }
-  await new Promise((r) => setTimeout(r, 2000));
+} finally {
+  wake.close();
+  await sql.end();
 }
-await sql.end();
 if (!active) throw new Error("Timed out waiting for active Supabase wal2json slot");
 NODE
   cleanup_anchor() {
