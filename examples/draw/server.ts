@@ -558,8 +558,21 @@ const TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+// Share /x in a post. Opening the link directly and pressing Play both reach the same canvas.
+const PLAYER_CARD = `
+    <meta name="twitter:card" content="player" />
+    <meta name="twitter:site" content="@colinhacks" />
+    <meta name="twitter:title" content="Draw together on Kyber" />
+    <meta name="twitter:description" content="Everyone draws on the same canvas. Strokes fade after a minute." />
+    <meta name="twitter:image" content="https://draw.kybersql.com/draw.png" />
+    <meta name="twitter:image:alt" content="A cat watches a blue paper plane loop across the shared canvas." />
+    <meta name="twitter:player" content="https://draw.kybersql.com/" />
+    <meta name="twitter:player:width" content="640" />
+    <meta name="twitter:player:height" content="480" />`;
+
 async function serveFile(pathname: string, res: http.ServerResponse) {
-  const file = path.join(STATIC, path.normalize(pathname === '/' ? '/index.html' : pathname));
+  const share = pathname === '/x' || pathname === '/x/';
+  const file = path.join(STATIC, path.normalize(share || pathname === '/' ? '/index.html' : pathname));
   if (!file.startsWith(STATIC + path.sep)) return res.writeHead(404).end();
   try {
     const body = await readFile(file);
@@ -567,7 +580,7 @@ async function serveFile(pathname: string, res: http.ServerResponse) {
       'content-type': TYPES[path.extname(file)] ?? 'application/octet-stream',
       'cache-control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
     });
-    res.end(body);
+    res.end(share ? body.toString().replace('<head>', `<head>${PLAYER_CARD}`) : body);
   } catch {
     res.writeHead(404).end();
   }
