@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
+import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -77,6 +77,66 @@ test("each writer sees its own commit through a shared result during DDL and asy
     await live.close();
   } finally {
     await db.end();
+  }
+});
+
+faultsTest("waiting for decoding after DDL costs neither an expensive query nor a first result its turn", { skip, timeout: 60_000 }, async () => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_turn";
+  try {
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    for (const setting of ["kyber.snapshot_pause = 1000", "kyber.rerun_max_share = 100", "kyber.delta_path = off"]) await admin.query(`alter database ${name} set ${setting}`);
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 1 });
+    try {
+      await db.query("create extension kyber");
+      await decodeLogically(db, admin, name);
+      await db.query("set kyber.deliver_together = off");
+      await db.query("create table turns (v int) with (autovacuum_enabled = false)");
+      await db.query("insert into turns values (0)");
+      // Past the 10 ms that makes a query expensive, as in limits.test.ts.
+      await db.query("create function busy() returns int language plpgsql as $$ declare slept text; begin slept := pg_sleep(0.03)::text; return 1; end $$");
+      const channel = "7700000098";
+      const subscribe = async (text: string) => (await db.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, $2)", [channel, text]))[0]!;
+      const slow = await subscribe("select busy(), v from turns");
+      let after = "0";
+      const next = async () => {
+        for (let i = 0; i < 50; i++) {
+          const rows = await db.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, slow.epoch]);
+          for (const row of rows) {
+            if (row.sub === "-1") continue;
+            after = row.seq;
+            return { sub: row.sub, body: JSON.parse(row.body) };
+          }
+        }
+        assert.fail("no delivery");
+      };
+      assert.deepEqual((await next()).body.rows, [["1", "0"]]);
+      const other = await subscribe("select busy() + 1, v from turns");
+      assert.deepEqual((await next()).body.rows, [["2", "0"]]);
+      const interrupt = async (value: number) => {
+        for (let i = 0; i < 1000; i++) {
+          const paused = await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep' and query like 'kyber.snapshot_pause %'`);
+          if (paused.length) return db.query(`alter table turns alter column v set default ${value}`);
+          await sleep(10);
+        }
+        assert.fail("the worker never stopped before its snapshot");
+      };
+      // The update gives an expensive query the lead. DDL before the snapshot puts the batch off, so the new subscription joins the queue before either runs.
+      await db.query("update turns set v = 1");
+      await interrupt(2);
+      const fresh = await subscribe("select v from turns");
+      const first = await next();
+      assert.ok(first.sub === slow.id || first.sub === other.id, "the expensive query lost its turn");
+      // This time the first result leads, ahead of the other expensive query. Put that batch off too.
+      await interrupt(3);
+      assert.equal((await next()).sub, fresh.id);
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await dropWithWorker(admin, name);
+    await admin.end();
   }
 });
 

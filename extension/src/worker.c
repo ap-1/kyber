@@ -17166,14 +17166,12 @@ run_batch(void)
 	if (expensive != NIL)
 	{
 		LiveQuery  *oldest = linitial(expensive);
-		bool		lead = !expensive_led && TimestampDifferenceExceeds(oldest->not_before, now, EXPENSIVE_WAIT_MS);
 
-		if (lead)
+		if (!expensive_led && TimestampDifferenceExceeds(oldest->not_before, now, EXPENSIVE_WAIT_MS))
 		{
 			dirty = lcons(oldest, dirty);
 			expensive = list_delete_first(expensive);
 		}
-		expensive_led = lead;
 		dirty = list_concat(dirty, expensive);
 		list_free(expensive);
 	}
@@ -17542,6 +17540,9 @@ again:
 			q->lock_deferred = true;
 			continue;
 		}
+		/* Count the turn only when a query takes it: a catalog change can make every other batch wait for decoding, always the expensive one's. */
+		if (runs == 0)
+			expensive_led = q->last_ms >= EXPENSIVE_RERUN_MS;
 		runs++;
 		ran = true;
 		MemoryContextReset(run);
