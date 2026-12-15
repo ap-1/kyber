@@ -61,7 +61,7 @@ await using live = await sql<Todo[]>`
 </Tab>
 </Tabs>
 
-You can also pass a plain SQL string with `$1` parameters (`sql.watch<Todo[]>("select id, title from todos where owner = $1 order by id", [owner])`), a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`), or chain `.watch(options)` onto a lazy `sql\`...\`` query.
+You can also pass a plain SQL string with `$1` parameters (`sql.watch<Todo[]>("select id, title from todos where owner = $1 order by id", [owner])`), a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`), or chain `.watch(options)` onto a lazy `` sql`...` `` query.
 
 ### Row identity and `key`
 

@@ -198,6 +198,26 @@ html #nd-page .prose td:first-child code {
   overflow-wrap: break-word;
 }
 
+@media (max-width: 639px) {
+  /* Inline code over 24 characters (`kd-code-long`, from components/mdx.tsx) is longer than some
+     phone lines: kept whole, a connection URL or a whole statement ran up to 343px past the screen's
+     edge. On a phone it wraps where it must; shorter code still never breaks. */
+  html #nd-page .prose code.kd-code-long {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  /* A three-column reference table that names things in code (settings, functions, query shapes):
+     the names take most of a phone's width, which left the prose in the last column about 95px, a
+     word or two a line. That column keeps 8rem, and the table scrolls sideways instead; at 8rem a
+     three-column table of short values still fits. */
+  html #nd-page .prose table:has(td:first-child > code):not(:has(tr > :nth-child(4))) :is(td, th):last-child {
+    min-width: 8rem;
+  }
+}
+
 /* ── Single-page /docs layout: top bar + docs left, table of contents right ── */
 .kd-docs-nav {
   border-bottom: 1px solid var(--color-fd-border);
