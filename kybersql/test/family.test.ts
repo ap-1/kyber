@@ -153,7 +153,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     const lives = [];
     for (const p of params) lives.push(await sql.watch<{ id: number }>(text, p, { key: (r) => r.id }));
     assert.equal((await counts()).plans - before, 1, "one plan for every query");
-    for (const [i, live] of lives.entries()) await sameAsRun(live.data, sql, text, params[i]);
+    for (const [i, live] of lives.entries()) await sameAsRun(live.data, sql, text, params[i]!);
     // A word Postgres reads as the time each time it binds it, which the plan would take, and a count of parameters the statement does not take.
     await assert.rejects(sql.watch(text, ["now", 1]), (e) => e instanceof LiveError && /parameter \$1 is 'now'/.test(e.message));
     await assert.rejects(sql.watch(text, ["2020-01-10"]), (e) => e instanceof LiveError && /takes 2 parameters, and 1 were given/.test(e.message));
