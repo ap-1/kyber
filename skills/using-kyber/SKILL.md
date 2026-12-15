@@ -1,6 +1,6 @@
 ---
 name: using-kyber
-description: "Build live Postgres applications with Kyber (the kyber extension and kybersql driver). Use in a project that depends on kybersql, imports kybersql/drizzle or kybersql/kysely, runs CREATE EXTENSION kyber, or calls sql.watch(), kyber.subscribe(), kyber.next(), kyber.track(), kyber.loss_window(), kyber.expiry(), or kyber.server(), or when building or diagnosing Kyber live queries on Postgres 14 to 19: feeds, chat, activity logs, dashboards, leaderboards, presence, live cursors, multiplayer canvases, expiring sessions, leases, high-churn counters, per-user RLS with sql.as(), fan-out, read replicas, watchUrl standbys, LiveError refusals, coarse_queries, delta_mismatches, or evictions. Not for hosts that disallow custom Postgres extensions, plain pg/LISTEN-NOTIFY, or Supabase Realtime, Electric, or Zero."
+description: "Build live Postgres applications with Kyber (the kyber extension and kybersql driver). Use in a project that depends on kybersql, imports kybersql/drizzle, kybersql/kysely or kybersql/effect, runs CREATE EXTENSION kyber, or calls sql.watch(), kyber.subscribe(), kyber.next(), kyber.track(), kyber.loss_window(), kyber.expiry(), or kyber.server(), or when building or diagnosing Kyber live queries on Postgres 14 to 19: feeds, chat, activity logs, dashboards, leaderboards, presence, live cursors, multiplayer canvases, expiring sessions, leases, high-churn counters, per-user RLS with sql.as(), fan-out, read replicas, watchUrl standbys, LiveError refusals, coarse_queries, delta_mismatches, or evictions. Not for hosts that disallow custom Postgres extensions, plain pg/LISTEN-NOTIFY, or Supabase Realtime, Electric, or Zero."
 license: MIT
 compatibility: "Postgres 14 to 19 with the kyber C extension (some hosted providers may not allow arbitrary extension installations); Node 18.18+, 20.4+, or 24+ for kybersql, or any Postgres driver via plain SQL."
 ---
@@ -105,6 +105,9 @@ const drizzleLive = await sql.watch(live(db.select().from(todos).orderBy(todos.i
 // Kysely: import { live, liveQueries } from "kybersql/kysely"
 const kdb = liveQueries(kyselyDb);
 const kyselyLive = await sql.watch(live(kdb.selectFrom("todos").select(["id", "title"]).orderBy("id")));
+
+// Effect: import { watch } from "kybersql/effect"; runs on the app's own @effect/sql-pg SqlClient
+const effectLive = watch(effectSql<Todo>`select id, title from todos order by id`); // Stream<ReadonlyArray<Todo>, SqlError, SqlClient>
 ```
 
 ### Schema and runtime rules

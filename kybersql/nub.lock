@@ -12,12 +12,18 @@ importers:
         specifier: 4.1.1
         version: 4.1.1
     devDependencies:
+      '@effect/sql-pg':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@types/node':
         specifier: ^26.6.1
         version: 26.6.5
       drizzle-orm:
         specifier: 0.45.4
         version: 0.45.4(kysely@0.29.9)(postgres@4.1.1)
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
       kysely:
         specifier: 0.29.9
         version: 0.29.9
@@ -29,6 +35,11 @@ importers:
         version: 7.1.0-dev.20261025.1
 
 packages:
+
+  '@effect/sql-pg@4.2.1':
+    resolution: {integrity: sha512-C4WzGmF60i0oss4KAxw4XRgquLIx/dciz3DVFAxNluho0to5DXzfHLYXbvO00YNz/pngc3K89bTO8kmAFweV2w==}
+    peerDependencies:
+      effect: ^4.2.1
 
   '@types/node@26.6.5':
     resolution: {integrity: sha512-uMzsv9stDdofIZBx4UGh4Z9ZgXnGC9seRDscilBcTHAeOFk67MZg/k9bWVfO+bk4qZmG+l52hRnLwUiH2LnJTg==}
@@ -170,6 +181,9 @@ packages:
       sqlite3:
         optional: true
 
+  effect@4.2.1:
+    resolution: {integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==}
+
   kysely-postgres-js@5.1.0:
     resolution: {integrity: sha512-n5OLGrxyb89l+gpmC97tGN7vCt+KRcck1JG0hEunnWuk2oKCeBrmK+0ADu6lJwLfCCZAdSC1kEhqbUUyXWqbgw==}
     engines: {bun: '>=1.2', node: '>=22'}
@@ -197,6 +211,10 @@ packages:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
 snapshots:
+
+  '@effect/sql-pg@4.2.1(effect@4.2.1)':
+    dependencies:
+      effect: 4.2.1
 
   '@types/node@26.6.5':
     dependencies:
@@ -227,6 +245,8 @@ snapshots:
     optionalDependencies:
       kysely: 0.29.9
       postgres: 4.1.1
+
+  effect@4.2.1: {}
 
   kysely-postgres-js@5.1.0(kysely@0.29.9)(postgres@4.1.1):
     dependencies:

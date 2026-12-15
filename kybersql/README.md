@@ -387,6 +387,38 @@ Optional peer versions: `drizzle-orm` 0.45 and `kysely` 0.28.17–0.29. Unsuppor
 | Drizzle | `db.select()` (joins, set operations, `$with`, subqueries); `db.query.*.findMany` and `findFirst` | `db.$count()` (select `count()` instead), prepared queries (use `placeholders`), writes, `db.execute()`, Drizzle 1.0 |
 | Kysely | Selects with `CamelCasePlugin`, `ParseJSONResultsPlugin`, and SQL-only plugins | Writes and other result-mapping plugins (build those from `liveQueries(db.withoutPlugins())`) |
 
+### Effect
+
+Pass an Effect SQL statement to `watch()` from `kybersql/effect` to stream its result, then each new result after a commit:
+
+```ts
+import { Effect, Stream } from "effect";
+import { SqlClient } from "effect/sql";
+import { watch } from "kybersql/effect";
+
+const program = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;                            // @effect/sql-pg's
+  // a Stream<ReadonlyArray<Todo>, SqlError, SqlClient>
+  const todos = watch(sql<Todo>`select id, title from todos where owner = ${owner} order by id`);
+  yield* Stream.runForEach(todos, (rows) => Effect.log(rows));
+});
+
+watch(listTodos, { owner: "ada" });                                  // a Standard Query, such as a Reylo import
+```
+
+It runs on the app's own `SqlClient`, with no second pool. Rows match what the same statement returns through Effect: an `int8` is a `bigint`, a `time` is its microseconds, and `transformResultNames` applies. Errors are Effect's `SqlError`, and interrupting the stream unsubscribes.
+
+Optional peer version: `effect` 4.2.1 or later. These setups fail with an explicit error:
+
+| Refused | Instead |
+| --- | --- |
+| `watch()` inside `sql.withTransaction` | Watch outside it |
+| Another driver's `SqlClient` | `PgClient` from `@effect/sql-pg` |
+| A `PgClient` made with `types` | A client without custom codecs |
+| `maxConnections: 1` | 2 or more, since the live queries' listener holds one connection |
+| `regclass` and `record` columns | Select the `oid`, or the record's fields |
+| A DateStyle other than ISO, or an IntervalStyle other than `postgres` | Postgres's defaults |
+
 ### Shared subscriptions
 
 Within one client, `.watch()` and `.changes()` automatically deduplicate identical queries, parameters, and identities onto one server subscription:

@@ -34,6 +34,10 @@
       "types": "./dist/kysely.d.ts",
       "default": "./dist/kysely.js"
     },
+    "./effect": {
+      "types": "./dist/effect.d.ts",
+      "default": "./dist/effect.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",
@@ -57,6 +61,7 @@
   "peerDependencies": {
     "@types/node": ">=18.18.0",
     "drizzle-orm": ">=0.45.2 <0.46",
+    "effect": ">=4.2.1 <5",
     "kysely": ">=0.28.17 <0.30"
   },
   "peerDependenciesMeta": {
@@ -66,13 +71,18 @@
     "drizzle-orm": {
       "optional": true
     },
+    "effect": {
+      "optional": true
+    },
     "kysely": {
       "optional": true
     }
   },
   "devDependencies": {
+    "@effect/sql-pg": "4.2.1",
     "@types/node": "^26.6.1",
     "drizzle-orm": "0.45.4",
+    "effect": "4.2.1",
     "kysely": "0.29.9",
     "kysely-postgres-js": "5.1.0",
     "typescript": "^7.1.0-dev.20260918.1"

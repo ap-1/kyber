@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "lib": ["es2022", "esnext.disposable"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": false,
+    "outDir": "out",
+    "erasableSyntaxOnly": true
+  },
+  "include": ["effect.ts"]
+}
