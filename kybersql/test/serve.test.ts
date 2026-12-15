@@ -1,8 +1,9 @@
 // KyberAPI and its browser client, end to end: calls as the caller's role and claims,
 // statuses a function chooses, live calls over a streamed response, tokens, uploads and types.
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -43,6 +44,36 @@ async function until(what: string, ok: () => boolean, ms = 10_000): Promise<void
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await sleep(20);
   }
+}
+
+/** A fetch that records each request to a path and the events of its response, as a browser's network tab would. */
+function recorder() {
+  const requests: { path: string; events: string[]; ended: boolean }[] = [];
+  const recorded: typeof fetch = async (input, init) => {
+    const res = await fetch(input, init);
+    const entry = { path: new URL(String(input)).pathname, events: [] as string[], ended: false };
+    requests.push(entry);
+    if (!res.body || !(res.headers.get("content-type") ?? "").includes("text/event-stream")) return res;
+    const [mine, theirs] = res.body.tee();
+    void (async () => {
+      const decoder = new TextDecoder();
+      let text = "";
+      try {
+        for await (const chunk of mine as unknown as AsyncIterable<Uint8Array>) {
+          text += decoder.decode(chunk, { stream: true });
+          let end: number;
+          while ((end = text.indexOf("\n\n")) >= 0) {
+            const name = /^event: (.*)$/m.exec(text.slice(0, end))?.[1];
+            if (name) entry.events.push(name);
+            text = text.slice(end + 2);
+          }
+        }
+      } catch {}
+      entry.ended = true;
+    })();
+    return new Response(theirs, { status: res.status, headers: res.headers });
+  };
+  return { fetch: recorded, requests, to: (path: string) => requests.filter((r) => r.path === path) };
 }
 
 describe("KyberAPI", { skip, concurrency: false }, () => {
@@ -253,6 +284,108 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
     assert.ok(tokens >= 2);
     await as("ada").add_todo({ org: 1, title: "after the token" });
     await until("a change after it", () => live.data.some((t) => t.title === "after the token"));
+  });
+
+  test("a live call that names the result it holds is answered ok, and one that names another is sent the result", async () => {
+    const open = (have?: string) =>
+      fetch(`${base}/rpc/my_todos`, { method: "POST", headers: { accept: "text/event-stream", authorization: `Bearer ${tokenOf("ada")}`, ...(have ? { "kyber-have": have } : {}) }, body: "{}" });
+    const firstEvent = async (res: Response) => {
+      const reader = res.body!.getReader();
+      let text = "";
+      while (!text.includes("\n\n")) text += new TextDecoder().decode((await reader.read()).value);
+      await reader.cancel();
+      const [, name, data] = /^event: (.*)\ndata: (.*)$/m.exec(text)!;
+      return { name, data };
+    };
+    const value = await firstEvent(await open());
+    assert.equal(value.name, "value");
+    const hash = `sha256:${createHash("sha256").update(value.data!).digest("hex")}`;
+    assert.deepEqual(await firstEvent(await open(hash)), { name: "ok", data: "{}" });
+    assert.equal((await firstEvent(await open(`sha256:${"0".repeat(64)}`))).name, "value");
+  });
+
+  test("a client's live calls share one response, and a call added sends it again, the others answered ok", async () => {
+    const r = recorder();
+    const api = connect<Api>(base, { token: () => tokenOf("ada"), fetch: r.fetch });
+    const lives = await Promise.all([api.my_todos.watch(), api.todo_count.watch(), api.whoami.watch(), api.titles.watch(), ...[1, 2, 3, 4].map(() => api.org_todos.watch({ org: 1 }))]);
+    assert.equal(r.to("/live").length, 1, "eight calls made together go in one request");
+    assert.equal(r.to("/live")[0]!.events.filter((e) => e === "value").length, 8);
+    const values: number[] = [];
+    await using more = await api.my_todos.watch({}, { onValue: () => values.push(1) });
+    assert.equal(r.to("/live").length, 2);
+    const second = r.to("/live")[1]!;
+    await until("the second response's ready", () => second.events.includes("ready"));
+    assert.deepEqual(
+      second.events.filter((e) => e !== "ready").sort(),
+      ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "value"],
+    );
+    await until("the first response's end", () => r.to("/live")[0]!.ended);
+    await as("ada").add_todo({ org: 1, title: "seen by every call" });
+    await until("the write in every call", () => [lives[0]!, more].every((l) => (l.data as Todo[]).some((t) => t.title === "seen by every call")) && (lives[4]!.data as Todo[]).some((t) => t.title === "seen by every call"));
+    assert.ok(values.length >= 1);
+    for (const l of lives) l.close();
+  });
+
+  test("a call that fails ends alone, and one that leaves is dropped from the server's next response", async () => {
+    const subscriptions = async () => (JSON.parse((await db.unsafe("select kyber.server() as s"))[0]!.s as string) as { subscriptions: number }).subscriptions;
+    const r = recorder();
+    const api = connect<Api>(base, { token: () => tokenOf("ada"), fetch: r.fetch });
+    const [mine, theirs, name] = await Promise.allSettled([api.my_todos.watch(), api.org_todos.watch({ org: 77 }), api.whoami.watch()]);
+    assert.equal(mine.status, "fulfilled");
+    assert.equal(name.status, "fulfilled");
+    assert.equal(theirs.status, "rejected");
+    assert.equal(((theirs as PromiseRejectedResult).reason as ApiError).status, 403);
+    const before = await subscriptions();
+    (name as PromiseFulfilledResult<Live<string | null>>).value.close();
+    const deadline = Date.now() + 10_000;
+    while ((await subscriptions()) >= before) {
+      assert.ok(Date.now() < deadline, "the call that left still has a query on the server");
+      await sleep(50);
+    }
+    assert.equal((mine as PromiseFulfilledResult<Live<Todo[]>>).value.status, "live");
+    (mine as PromiseFulfilledResult<Live<Todo[]>>).value.close();
+  });
+
+  test("a live call reconnected after its token ran out is answered ok, and its value is not handed out again", async () => {
+    const r = recorder();
+    // Each token is good for one to two seconds, and each response ends when its token does.
+    const api = connect<Api>(base, { token: () => tokenOf("ada", 2), fetch: r.fetch });
+    let values = 0;
+    await using live = await api.my_todos.watch({}, { onValue: () => values++ });
+    const firsts = () => r.to("/live").map((q) => q.events.find((e) => e !== "ready"));
+    await until("two reconnects", () => firsts().filter((e) => e !== undefined).length >= 3, 15_000);
+    assert.deepEqual(firsts().slice(0, 3), ["value", "ok", "ok"]);
+    assert.equal(values, 0);
+    assert.equal(live.status, "live");
+  });
+
+  test("live calls work through a balancer that sends each request to another server", async () => {
+    const dbUrl = Object.assign(new URL(url!), { pathname: `/${DB}` }).href;
+    const second = await serve({ url: dbUrl, schema: "api", auth: { app: { jwt: { secret: SECRET, role: "kyber_serve_user" } } }, anon: "kyber_serve_anon" });
+    const targets = [new URL(base), new URL(await second.listen(0))];
+    let turn = 0;
+    const balancer = http.createServer((req, res) => {
+      const to = targets[turn++ % 2]!;
+      const out = http.request({ host: to.hostname, port: to.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
+        res.writeHead(answer.statusCode!, answer.headers);
+        answer.pipe(res);
+      });
+      req.pipe(out);
+      res.on("close", () => out.destroy());
+    });
+    await new Promise<void>((resolve) => balancer.listen(0, "127.0.0.1", resolve));
+    try {
+      const api = connect<Api>(`http://127.0.0.1:${(balancer.address() as { port: number }).port}`, { token: () => tokenOf("ada") });
+      const first = await Promise.all([api.my_todos.watch(), api.todo_count.watch()]);
+      await using added = await api.titles.watch();
+      await as("ada").add_todo({ org: 1, title: "through the balancer" });
+      await until("the write in each call", () => (first[0]!.data as Todo[]).some((t) => t.title === "through the balancer") && added.data.includes("through the balancer"));
+      for (const l of first) l.close();
+    } finally {
+      balancer.closeAllConnections();
+      balancer.close();
+      await second.close();
+    }
   });
 
   test("an upload is kept under its uploader, and a function decides what its key may be used for", async () => {

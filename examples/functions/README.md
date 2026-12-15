@@ -91,8 +91,17 @@ An `http` authenticator asks an introspection endpoint ([RFC 7662](https://www.r
 | --- | --- |
 | `POST /rpc/<function>` with its arguments by name, `{"org": 1}` | The result, as JSON |
 | The same, with `Accept: text/event-stream` | The result, then its changes after each commit, until the credential expires or its session ends |
+| `POST /live` with a list of calls, `{"calls": [{"ref": "a", "fn": "my_todos", "args": {}}]}` | The same for each call, on one response, each event tagged with its `ref` |
 | `POST /upload` with a file's bytes | `{"key": "<sub>/<uuid>", "url": "/files/…"}`, the key for a function to take |
 | `GET /api.d.ts` | The functions' types, for `connect<Api>()` |
+
+The browser client puts a page's live calls on one `POST /live`, since a browser keeps at most six connections to a server over HTTP/1.1, and sends the list again when it changes. A call that holds a result sends its hash, and is answered `ok` instead of the result while it hasn't changed:
+
+```json
+{"calls": [{"ref": "a", "fn": "my_todos", "args": {}, "have": "sha256:2c26b46b68ffc68f…"}]}
+```
+
+On `/rpc/<function>`, the hash goes in a `kyber-have` header.
 
 ## Run it
 
