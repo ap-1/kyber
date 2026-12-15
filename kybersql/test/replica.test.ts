@@ -471,10 +471,13 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const before = await server(standby);
     const lives = await Promise.all([1, 2].map((o) => sql.watch<{ id: number; title: string; n: number }>(text, [o], { key: (r) => r.id })));
     try {
-      // A family waits for the plan cache's generic plan, and leaves out a query whose last run took 10 ms, which a busy host can make one take.
-      for (let i = 0; i < 40 && (await server(standby)).families === before.families; i++) {
+      // A family waits for the plan cache's generic plan, leaves out a query whose last run took 10 ms, which a busy host can make one take, and
+      // forms none for five seconds after a run meets a lock: writes come for 15 seconds, past all of these, where 40 have not brought one.
+      const until = Date.now() + 15_000;
+      for (let i = 0; (i < 40 || Date.now() < until) && (await server(standby)).families === before.families; i++) {
         await sql.query("update items set title = title where owner in (1, 2)");
         await Promise.all(lives.map((l) => l.sync()));
+        if (i >= 40) await new Promise((r) => setTimeout(r, 50));
       }
       assert.ok((await server(standby)).families > before.families);
       await sql.query("update items set title = 'each its own' where owner in (1, 2)");

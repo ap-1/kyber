@@ -91,7 +91,9 @@ export class Connections {
   }
 
   async #end(): Promise<void> {
+    // A renewal in flight that the proxy's close beats comes back refused: unmarked, it would settle every connection as lapsed.
     clearInterval(this.#timer);
+    this.#timer = undefined;
     // An open already admitted may still register its connection or replace a lapsed proxy.
     // Closing the proxy first could itself trigger that retry after we had closed everything.
     if (this.#opening) {
