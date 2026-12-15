@@ -462,6 +462,7 @@ describe("a live query's handle", { skip }, () => {
         await client.watch("select id, v from t order by id");
         await client.query("drop table t");
         await ended(w, /does not exist/);
+        assert.equal((w.errors[0] as { code?: unknown }).code, "42P01");
         assert.match((await warned).message, /A live query ended: .*does not exist/);
       } finally {
         await done();

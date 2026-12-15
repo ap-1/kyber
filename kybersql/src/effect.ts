@@ -349,7 +349,7 @@ function sqlError(e: unknown): SqlError.SqlError {
   const code = (e as { code?: unknown }).code;
   const message = e instanceof Error ? e.message : String(e);
   const props = { cause: e, message, operation: "watch" };
-  return new SqlError.SqlError({ reason: typeof code === "string" && e instanceof PostgresError ? classify(code, (e as { constraint?: string }).constraint, props) : new SqlError.UnknownError(props) });
+  return new SqlError.SqlError({ reason: typeof code === "string" && (e instanceof PostgresError || e instanceof LiveError) ? classify(code, (e as { constraint?: string }).constraint, props) : new SqlError.UnknownError(props) });
 }
 
 /** A SQLSTATE's class of error, as @effect/sql-pg classifies the server's errors. */

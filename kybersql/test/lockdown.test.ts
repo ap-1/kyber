@@ -105,7 +105,7 @@ describe("who may start a live query", { skip }, () => {
       async () => {
         for (;;) await lost.next(5000);
       },
-      (e) => e instanceof LiveError && /may no longer start live queries/.test(e.message) && e.message.includes(`GRANT EXECUTE ON FUNCTION kyber.subscribe TO ${APP2}`),
+      (e) => e instanceof LiveError && e.code === "42501" && /may no longer start live queries/.test(e.message) && e.message.includes(`GRANT EXECUTE ON FUNCTION kyber.subscribe TO ${APP2}`),
     );
     await sql.query(`insert into notes values (13, '${APP}')`);
     await kept.sync();
@@ -126,7 +126,7 @@ describe("who may start a live query", { skip }, () => {
           for (;;) await lost.next(5000);
         },
         // The membership gave it kyber.next too, so its listener's next call can be refused before the worker's pass ends the query: either says what it lost.
-        (e) => e instanceof LiveError && (/may no longer start live queries/.test(e.message) || /permission denied for kyber\.next\(\)/.test(e.message)),
+        (e) => e instanceof LiveError && e.code === "42501" && (/may no longer start live queries/.test(e.message) || /permission denied for kyber\.next\(\)/.test(e.message)),
       );
     } finally {
       await sql.query(`grant ${APP} to ${INHERITS}`);

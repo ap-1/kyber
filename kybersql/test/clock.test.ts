@@ -151,7 +151,7 @@ describe("the clock where the executor does not look", { skip }, () => {
     test(`refused: ${title}`, async () => {
       for (const s of setup) await sql.query(s);
       const on = role ? sql.as({ role: role[0]! }) : sql;
-      await assert.rejects(on.watch(text), (e) => e instanceof LiveError && reason.test(e.message), text);
+      await assert.rejects(on.watch(text), (e) => e instanceof LiveError && e.code === "0A000" && reason.test(e.message), text);
     });
   }
 

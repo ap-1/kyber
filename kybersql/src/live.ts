@@ -330,6 +330,19 @@ export const delivery = { fast: true };
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
   override name = "LiveError";
+  /** The server's SQLSTATE, where the error that ended the live query is the server's: 42501 for a revoked grant, 0A000 for a query no commit can report. */
+  declare readonly code?: string;
+
+  constructor(message?: string, options?: { cause?: unknown; code?: string | undefined }) {
+    super(message, options && "cause" in options ? { cause: options.cause } : undefined);
+    if (options?.code !== undefined) this.code = options.code;
+  }
+}
+
+/** The SQLSTATE of an error the server reported, if `e` is one. */
+function sqlState(e: unknown): string | undefined {
+  const code = (e as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
 }
 
 /** What `watch()` rejects with where a statement's `check` found its parameters' types changed: made again, it is subscribed again. */
@@ -1028,7 +1041,7 @@ async function lockedOut(e: unknown, query: (text: string) => Promise<Result>): 
   const m = /^permission denied for function (subscribe|unsubscribe|next|position|server|log_standby_snapshot)$/.exec((e as { message?: string } | undefined)?.message ?? "");
   if ((e as { code?: string } | undefined)?.code !== "42501" || !m) return e;
   const role = await query("select quote_ident(current_user::text)").then((r) => r.rows[0]![0]!, () => "the role this client connects as");
-  return new LiveError(`This client's role may not use live queries: permission denied for kyber.${m[1]}(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO ${role} allows it.`, { cause: e });
+  return new LiveError(`This client's role may not use live queries: permission denied for kyber.${m[1]}(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO ${role} allows it.`, { cause: e, code: "42501" });
 }
 
 /** The transactions a proof of progress names, the newest and those just before it: the extension's KYBER_PROOF_BITS. */
@@ -2478,7 +2491,7 @@ class Server {
       } catch (e) {
         // The connection went, as close() ends the listener's: nothing of this read is applied, so the caller reads it again.
         if (transient(e)) throw e;
-        this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
+        this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e, code: sqlState(e) }));
       }
     }
     for (const [seq, id, original] of bodies) {
@@ -2600,7 +2613,7 @@ class Server {
         } catch (e) {
           // The connection went, as close() ends the listener's: nothing of this read is applied, so the caller reads it again.
           if (transient(e)) throw e;
-          this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
+          this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e, code: sqlState(e) }));
         }
       }
     return this.#install(bodies, 0, epoch);
@@ -3132,7 +3145,7 @@ class Server {
     if (typeof body.error === "string") {
       this.#ids.delete(sub);
       this.#byId.delete(id);
-      this.#fail(sub, new LiveError(body.error));
+      this.#fail(sub, new LiveError(body.error, { code: typeof body.code === "string" ? body.code : undefined }));
       return;
     }
     const txids = (body.txids as string[]) ?? [];

@@ -253,16 +253,27 @@ describe("kybersql/effect", { skip }, () => {
     }
   });
 
-  test("a statement's error is Effect's SqlError, with the server's message, and a refused query says why", async () => {
+  test("an error is Effect's SqlError, of the class Effect gives the server's code, with the server's message", async () => {
     await run(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const live = yield* Effect.flip(first(watch(sql`select * from effect_nowhere`)));
         assert.ok(SqlError.isSqlError(live));
+        assert.equal(live.reason._tag, "SqlSyntaxError");
         assert.match(live.message, /relation "effect_nowhere" does not exist/);
+        // 0A000, which @effect/sql-pg classes as unknown too.
         const refused = yield* Effect.flip(first(watch(sql`select now() as t from effect_one`)));
         assert.equal(refused.reason._tag, "UnknownError");
+        assert.equal((refused.reason.cause as { code?: unknown }).code, "0A000");
         assert.match(refused.message, /now\(\)/);
+        // The worker ends a live query whose table is dropped, with the server's 42P01.
+        yield* sql`create table effect_gone (id int primary key)`;
+        const gone = yield* reader(watch(sql<{ id: number }>`select id from effect_gone`));
+        assert.deepStrictEqual(yield* gone.next, []);
+        yield* sql`drop table effect_gone`;
+        const ended = yield* Effect.flip(gone.next);
+        assert.equal(ended.reason._tag, "SqlSyntaxError");
+        assert.match(ended.message, /does not exist/);
       }),
     );
   });
