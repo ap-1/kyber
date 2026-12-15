@@ -308,7 +308,6 @@ function Install({
   const [copied, setCopied] = useState(false);
   const [methodAt, setMethodAt] = useState(0);
   const active = methods[methodAt]!;
-  const prompt = active.prompt ?? '$';
 
   return (
     <div className={`ml-install${centered ? ' ml-centered' : ''}`}>
@@ -332,7 +331,13 @@ function Install({
             ))}
           </div>
           <div className="ml-cmd">
-            <span className="ml-dollar">{prompt}</span>
+            <span className="ml-dollar kh-prompt-stack" aria-hidden="true">
+              {methods.map((m, i) => (
+                <span key={m.label} className="kh-prompt-item" data-on={i === methodAt || undefined}>
+                  {m.prompt ?? '$'}
+                </span>
+              ))}
+            </span>
             <span className="kh-cmd-stack">
               {methods.map((m, i) => (
                 <span key={m.label} className="kh-cmd-item" data-on={i === methodAt || undefined} aria-hidden={i !== methodAt || undefined}>
@@ -451,7 +456,9 @@ function OverviewCards() {
       <div className="kh-ov-card">
         <div className="kh-ov-card-head">
           <ExtensionTile />
-          <h3 className="kh-ov-title">kyber extension</h3>
+          <h3 className="kh-ov-title">
+            <code>kyber</code> extension
+          </h3>
         </div>
         <p className="kh-ov-body">
           Runs inside vanilla Postgres 14–19. Records each query&apos;s index scans and matches committed WAL tuples in-process, with no fork or sync server.
@@ -478,7 +485,9 @@ function OverviewCards() {
       <div className="kh-ov-card">
         <div className="kh-ov-card-head">
           <DriverTile />
-          <h3 className="kh-ov-title">kybersql driver</h3>
+          <h3 className="kh-ov-title">
+            <code>kybersql</code> driver
+          </h3>
         </div>
         <p className="kh-ov-body">
           A drop-in <code>postgres.js</code> 4.1 client with <code>sql.watch</code>. Delivers initial rows and typed <code>added</code>, <code>changed</code>, and <code>removed</code> events.
@@ -905,7 +914,11 @@ export function HomeLanding() {
   const beats: Beat[] = [
     {
       id: 'overview',
-      heading: 'Kyber has two parts: the kyber extension and the kybersql driver.',
+      heading: (
+        <>
+          Kyber has two parts: the <code>kyber</code> extension and the <code>kybersql</code> driver.
+        </>
+      ),
       width: 'wide',
       visual: <OverviewCards />,
     },
