@@ -885,10 +885,10 @@ export function HomeLanding() {
     },
     {
       id: 'invalidation',
-      heading: 'No polling. No LISTEN/NOTIFY.',
+      heading: 'No polling. No LISTEN/NOTIFY. Not a sync engine.',
       note: (
         <>
-          The <code>kyber</code> extension records every B-tree scan range a query reads and matches committed WAL tuples inside Postgres, rerunning only queries a commit can actually change.
+          The <code>kyber</code> extension runs inside Postgres — no sidecar, no local-first client store. It records every B-tree scan range a query reads and matches committed WAL tuples in-process, rerunning only queries a commit can actually change.
         </>
       ),
       width: 'medium',
