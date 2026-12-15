@@ -18,8 +18,8 @@ import './home-blueprint.css';
  */
 
 const NEWS = {
-  href: 'https://github.com/reylosql/kyber/releases/tag/v0.1.0',
-  title: 'Kyber v0.1.0 — Live queries inside vanilla Postgres 14–19',
+  href: '/whitepaper',
+  title: 'Introducing Kyber — A reactivity engine for live queries in Postgres',
 };
 
 const HERO_TAGLINE = 'Live queries for vanilla Postgres 14–19';
