@@ -9,20 +9,23 @@ on:
       name:
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   pullfrog:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
-      - uses: pullfrog/pullfrog@v0
+      - uses: pullfrog/pullfrog@bc44c37e9690e536c401fd599953e58ff369c801 # v0
         with:
           prompt: ${{ inputs.prompt }}
+          push: disabled
+          shell: restricted
+          timeout: 40m
