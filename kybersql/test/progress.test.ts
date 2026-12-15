@@ -49,6 +49,39 @@ test("an await no delivery answers costs one trip cold and none once proofs come
   }
 });
 
+test("an await of a commit to a table no live query reads is answered by a proof, its tables dropped and made again first", { skip }, async () => {
+  const db = new Postgres(url!, { max: 4 });
+  const asked: string[] = [];
+  try {
+    // On the commit ring such a commit writes no frame, which is how the worker learned of a commit: none was proven,
+    // and every await asked once no proof had come for 20 ms.
+    for (let i = 0; i < 2; i++) {
+      await db.query("drop table if exists progress_read, progress_unread");
+      await db.query("create table progress_unread(id int)");
+      await db.query("create table progress_read(id int primary key)");
+    }
+    const live = await db.watch("select id from progress_read where id = 0");
+    const write = "insert into progress_unread values ($1) returning pg_current_xact_id()::text as x";
+    faults.status = (x) => asked.push(x);
+    const [first] = await db.query<{ x: string }>(write, [1]);
+    await live.awaitTxId(first!.x);
+    assert.ok(asked.length <= 1, `the first await asked ${asked.length} times`);
+    asked.length = 0;
+    faults.proofWaitMs = 5_000;
+    for (let i = 2; i <= 11; i++) {
+      const [row] = await db.query<{ x: string }>(write, [i]);
+      await live.awaitTxId(row!.x);
+    }
+    faults.proofWaitMs = undefined;
+    assert.deepEqual(asked, []);
+    await live.close();
+  } finally {
+    faults.status = undefined;
+    faults.proofWaitMs = undefined;
+    await db.end();
+  }
+});
+
 test("a proof the listener brings only after the next commit answers that commit's await", { skip }, async () => {
   const db = new Postgres(url!, { max: 4 });
   const asked: string[] = [];

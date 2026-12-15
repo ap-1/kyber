@@ -591,6 +591,7 @@ On one server the driver takes the position and waits for it in one statement. A
 An `awaitTxId()` usually costs no trip. A delivery that names the transaction answers it, and so does a proof the worker publishes after a pass. A snapshot alone cannot say which transactions rolled back, so the proof names commits: bit `i` of its 64-bit mask says the worker decoded the commit of full transaction ID `newest - i`, took in the catalog messages it sent, and ran every query that either reached.
 
 - **On the primary**, the worker counts a commit once the transaction's lock is free. By then it has left the list of transactions in progress and sent its messages, after `COMMIT PREPARED` too. The commit wakes the worker a moment before it frees the lock, so a commit still holding it is looked at again after 1 ms, then 2, up to 64. A commit a synchronous standby holds back keeps its lock, so a later proof counts it.
+- **On the commit ring**, a commit that reached a query counts once the worker reads its frame, which the transaction publishes after it frees its lock. One that reached none publishes no frame, and counts once the commit log says it committed and no transaction with a lower ID is still committing, looked at again after 1 ms, then 2, up to 64.
 - **On a standby**, it counts only what replay has reached.
 - **A proof goes out** only while no sweep waits and no query owes a run. A query put off is the exception: the proof names its subscriptions, and an await on one of them asks the server. Past the 512 subscriptions the floors hold, the proof waits.
 

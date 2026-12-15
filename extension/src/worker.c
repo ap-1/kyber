@@ -2292,7 +2292,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"classifications\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"gap_waits\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT "",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"classifications\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"gap_waits\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.parallel_runs, copy.families, copy.family_queries, copy.family_probes, copy.family_probe_queries, copy.nplans,
@@ -2703,6 +2703,9 @@ static HTAB *keys = NULL;
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static uint64 dirty_queued = 0;
 static void prove_commit(uint64 x);
+#if HAVE_KYBER_CORE
+static bool commit_proven(uint64 x);
+#endif
 
 #if HAVE_KYBER_CORE
 /* Between batch_begin and batch_end: decoding in a batch (its catch-up) finds commits its snapshot may not show, which ring_seen keeps for the settle after a run (settle_hit). */
@@ -2830,6 +2833,12 @@ static uint64 ring_cursor = 0;
 static char *ring_buf = NULL;
 static Size ring_held = 0;		/* bytes at the start of ring_buf already read from the ring, from a frame whose commit is not flushed yet */
 static XLogRecPtr ring_held_lsn = InvalidXLogRecPtr;	/* that commit's end */
+/* The oldest full xid a proof may yet name with no frame of its own (ring_unframed), from the ring's start. */
+static uint64 unframed_from = 0;
+/* Of the KYBER_PROOF_BITS xids from there, by bit, those the commit log said committed: no later pass asks it again. */
+static uint64 unframed_committed = 0;
+/* A commit the last pass found in the commit log, still on its way to the ring: nothing wakes the worker when it gets there. */
+static bool unframed_waiting = false;
 static MemoryContext ring_buf_cxt = NULL;	/* the buffer's own, so the budget leaves it out as it leaves out decoding (budget_walk) */
 static MemoryContext ring_filter_cxt = NULL;
 static LiveQuery *get_query(int64 id);
@@ -5690,6 +5699,8 @@ start_decoding(void)
 		KyberRingSetEnabled(MyDatabaseId, true);
 		ring_cursor = KyberRingWritePos();
 		ring_lsn = kyber_insert_end();
+		/* A transaction given its xid from here on commits with the ring on, and marks its slot (ring_unframed). */
+		unframed_from = U64FromFullTransactionId(ReadNextFullTransactionId());
 		using_core_ring = true;
 		set_slot_state(SLOT_READY);
 		return;
@@ -6687,6 +6698,57 @@ ring_ddl_frame(const KyberRingTxnHeader *hdr, const char *catalog_ptr, const cha
 	if (types != KYBER_NO_TYPE_CHANGE)
 		kyber_types_changed(hdr->xid);
 }
+
+/*
+ * The commits since the last pass that wrote no frame, for a proof to name as it names one whose frame the worker
+ * read. Such a commit reached no query: a transaction publishes a frame for any query its writes hit, any row of a
+ * table a query depends on, any DDL, and any commit a run's settle step waits on (AtCommit_KyberRing). It has finished
+ * as a framed one has once its slot is clear, since its backend marks the slot before its commit record and clears it
+ * after it has left the proc array, sent its messages, let go of its locks and published its frame if it had one. So
+ * the commit log, read first, says which committed; the slots, read next, hold back every one from the oldest still
+ * finishing on (KyberRingInflightXid); and the ring, read last, holds the frame of each of the rest. Returns how many
+ * it found, in `found`.
+ */
+/* The oldest xid ring_unframed is still to settle is `to`. */
+static void
+unframed_advance(uint64 to)
+{
+	uint64		d = to - unframed_from;
+
+	unframed_committed = d >= KYBER_PROOF_BITS ? 0 : unframed_committed >> d;
+	unframed_from = to;
+}
+
+static int
+ring_unframed(uint64 next, uint64 *found)
+{
+	uint64		from;
+	uint64		settled_to;
+	int			n = 0;
+
+	if (next > KYBER_PROOF_BITS && unframed_from < next - KYBER_PROOF_BITS)
+		unframed_advance(next - KYBER_PROOF_BITS);
+	from = settled_to = unframed_from;
+	for (uint64 x = from; x < next; x++)
+	{
+		uint64		bit = UINT64CONST(1) << (x - from);
+		TransactionId xid = XidFromFullTransactionId(FullTransactionIdFromU64(x));
+		bool		settled = !TransactionIdIsNormal(xid) || commit_proven(x);
+
+		if (!settled && ((unframed_committed & bit) || TransactionIdDidCommit(xid)))
+		{
+			unframed_committed |= bit;
+			found[n++] = x;
+		}
+		else if (!settled)
+			settled = TransactionIdDidAbort(xid);
+		/* Named already, or rolled back: no later pass looks at it again. */
+		if (settled && settled_to == x)
+			settled_to = x + 1;
+	}
+	unframed_advance(settled_to);
+	return n;
+}
 #endif
 
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
@@ -6697,6 +6759,9 @@ decode_available(void)
 	if (using_core_ring)
 	{
 		XLogRecPtr	flushed;
+		uint64		unframed[KYBER_PROOF_BITS];
+		int			nunframed;
+		uint64		finishing;
 
 		if (ring_dispatch_cxt == NULL)
 			ring_dispatch_cxt = AllocSetContextCreate(worker_cxt, "kyber ring dispatch", ALLOCSET_SMALL_SIZES);
@@ -6704,6 +6769,9 @@ decode_available(void)
 		flush_unbounded_commits();
 		flushed = GetFlushRecPtr(NULL);
 		xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
+		/* The commit log, then the slots, then the ring below: KyberRingInflightXid's barriers keep that order. */
+		nunframed = ring_unframed(xid_near, unframed);
+		finishing = nunframed > 0 ? KyberRingInflightXid(NULL, MyDatabaseId) : 0;
 		for (;;)
 		{
 			bool		overrun = false;
@@ -6890,6 +6958,15 @@ decode_available(void)
 				prove_commit(early);
 		}
 #endif
+		/* What no slot holds back, unless a frame still waits for its flush: the frames after it, which can be these, are unread. */
+		unframed_waiting = false;
+		for (int i = 0; i < nunframed; i++)
+		{
+			if (ring_held > 0 || (finishing != 0 && unframed[i] >= finishing))
+				unframed_waiting = true;
+			else
+				prove_commit(unframed[i]);
+		}
 		/*
 		 * Past the WAL no frame is still to come for: the insert position, or short of it the least position a commit
 		 * not yet in the ring can start at (KyberRingInflightLSN, read after the insert position), so that sync() never
@@ -18539,6 +18616,16 @@ prove_commit(uint64 x)
 		visible_commits.mask |= UINT64CONST(1) << (visible_commits.newest - x);
 }
 
+#if HAVE_KYBER_CORE
+/* Whether the next proof names this commit already. */
+static bool
+commit_proven(uint64 x)
+{
+	return x <= visible_commits.newest && visible_commits.newest - x < KYBER_PROOF_BITS &&
+		(visible_commits.mask >> (visible_commits.newest - x)) & 1;
+}
+#endif
+
 /* Whether a message on functions since the last sweep was for this function. */
 static bool
 function_changed(Oid fn)
@@ -19913,6 +20000,14 @@ kyber_worker_main(Datum arg)
 			/* A frame waits for its commit's flush, which may be the WAL writer's, and which wakes nothing here. */
 			if (ring_held > 0)
 				wait = Min(wait, POLL_WAIT_MS);
+			/* A commit with no frame wakes the worker a moment before its slot is clear, as decoding's does before its lock is free (collect_progress). */
+			if (unframed_waiting)
+			{
+				wait = Min(wait, finishing_ms);
+				finishing_ms = Min(finishing_ms * 2, 64);
+			}
+			else
+				finishing_ms = 1;
 			ConditionVariablePrepareToSleep(KyberRingCV());
 			if (KyberRingWritePos() > ring_cursor || (ring_held > 0 && ring_held_lsn <= GetFlushRecPtr(NULL)))
 			{
