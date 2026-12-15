@@ -2186,6 +2186,9 @@ class Server {
   /** Awaits in progress, and proofs that arrived since the last with none: a listener woken by every proof costs every commit a round trip. */
   #awaiting = 0;
   #idleProofs = WARM_PROOFS;
+  /** Whether an await's nudge has returned the listener's read, and the read after it: that read's proof is the await's, even once its own trip has answered it. */
+  #nudged = false;
+  #readNudged = false;
   #lastAwait = -Infinity;
   /** Whether the listener's read in flight returns for a proof. */
   #woken = false;
@@ -2313,7 +2316,9 @@ class Server {
   #named(sub: Subscription<any> | undefined, nudge: boolean): string | null {
     const id = sub && this.#ids.get(sub);
     if (id === undefined) return null;
-    return nudge && this.#proving && !this.#woken ? `-${id}` : id;
+    if (!(nudge && this.#proving && !this.#woken)) return id;
+    this.#nudged = true;
+    return `-${id}`;
   }
 
   /**
@@ -2640,7 +2645,7 @@ class Server {
       this.#mask = BigInt(proof.mask as string);
       this.#except = new Set(proof.except as string[]);
       this.#proving = true;
-      if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
+      if (this.#awaiting === 0 && !this.#readNudged && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
       faults.progress?.(this.#newest, this.#mask);
     }
   }
@@ -2915,6 +2920,8 @@ class Server {
         const asks = !pending && (!this.#proving || this.#awaited || placing.length > 0);
         this.#asked = asks;
         this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS || placing.length > 0);
+        this.#readNudged = this.#nudged;
+        this.#nudged = false;
         const known = asks ? String(-1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n))) : NO_PROOFS;
         // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
         const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
