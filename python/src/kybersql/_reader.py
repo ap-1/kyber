@@ -37,6 +37,34 @@ class Item:
     cols: list[tuple[str, int]] = field(default_factory=list)
     txids: list[str] = field(default_factory=list)
     whole: bool = False
+    #: For edits that only replaced rows where they stood, the indexes replaced, ascending.
+    slots: list[int] | None = None
+
+
+def _slots(edits: list[Any], count: int) -> list[int] | None:
+    """The indexes ``edits`` replace in place, ascending, or None when they do anything else.
+
+    That is k removals at falling indexes, then k additions at the same indexes rising, as the worker writes
+    an update: applied in order, each addition puts its row back where a removal took one out. Anything
+    else, a malformed edit included, is None, and is applied edit by edit.
+    """
+    k = len(edits) // 2
+    if k == 0 or 2 * k != len(edits):
+        return None
+    slots: list[int] = []
+    last = -1
+    for j in range(k):
+        removal, addition = edits[k - 1 - j], edits[k + j]
+        if type(removal) is not list or type(addition) is not list or len(removal) != 2 or len(addition) != 3:
+            return None
+        i = removal[1]
+        if removal[0] != "r" or addition[0] != "a" or type(i) is not int or type(addition[1]) is not int or addition[1] != i:
+            return None
+        if not last < i < count or type(addition[2]) is not list:
+            return None
+        last = i
+        slots.append(i)
+    return slots
 
 
 @dataclass
@@ -140,6 +168,7 @@ class Reader:
             return [] if sub in self._broken else self._repair(sub)
         n = body.get("n") if isinstance(body.get("n"), int) else None
         txids = list(body.get("txids") or [])
+        slots = None
         if isinstance(body.get("cols"), list):
             # A whole result: what came before it no longer matters, whatever its number.
             self._broken.discard(sub)
@@ -154,7 +183,16 @@ class Reader:
                 return self._repair(sub)
             rows = list(last.rows)
             digest = last.digest.copy()
-            for edit in body["edits"]:
+            edits = body["edits"]
+            slots = _slots(edits, len(rows))
+            if slots is not None:
+                # In place: every other row stays where it is, and nothing is left to apply edit by edit.
+                for j, i in enumerate(slots):
+                    digest.toggle(rows[i])
+                    rows[i] = list(edits[len(slots) + j][2])
+                    digest.toggle(rows[i])
+                edits = []
+            for edit in edits:
                 op, i = edit[0], edit[1]
                 if op == "r":
                     if not 0 <= i < len(rows):
@@ -184,4 +222,4 @@ class Reader:
             return self._repair(sub)
         self._mismatches.pop(sub, None)
         self._held[sub] = held
-        return [Item("result", sub, body, rows=held.rows, cols=held.cols, txids=txids, whole=whole)]
+        return [Item("result", sub, body, rows=held.rows, cols=held.cols, txids=txids, whole=whole, slots=slots)]

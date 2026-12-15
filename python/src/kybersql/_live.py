@@ -141,7 +141,10 @@ class LiveQuery(Generic[Row]):
         self.id: str | None = None
         self.rows: list[Row] = []
         self.columns: list[str] = []
-        self._values: list[list[Any]] = []
+        #: The rows as last delivered, which ``rows`` is a copy of for the user to keep, or to change.
+        self._current: list[Row] = []
+        #: Whether ``_replace`` may deliver the next result: False, True, or None for not worked out yet.
+        self._fast: bool | None = False
         self._ids: list[Hashable] = []
         self._sigs: list[tuple[str | None, ...]] = []
         self._by_sig: dict[tuple[str | None, ...], tuple[list[Any], Row]] = {}
@@ -217,6 +220,7 @@ class LiveQuery(Generic[Row]):
             self._queue.put_nowait(e)
 
     def _deliver(self, rows_text: list[list[str | None]], cols: list[tuple[str, int]], columns: _Columns, txids: list[str]) -> None:
+        self._fast = False
         if columns is not self._cols:
             self._cols = columns
             self.columns = columns.names
@@ -247,7 +251,7 @@ class LiveQuery(Generic[Row]):
         self._named.update(txids)
         if not self.started:
             self.started = True
-            self.rows, self._values, self._ids, self._sigs, self._by_sig = rows, values, ids, sigs, by_sig
+            self._keep(rows, ids, sigs, by_sig)
             self._first.set_result(None)
             return
         events: list[Added[Row] | Changed[Row] | Removed[Row]] = []
@@ -258,9 +262,60 @@ class LiveQuery(Generic[Row]):
                 events.append(Added(rows[e.new_index], e.index))
             else:
                 events.append(Changed(rows[e.new_index], self.rows[e.old_index], e.from_, e.index))
-        self.rows, self._values, self._ids, self._sigs, self._by_sig = rows, values, ids, sigs, by_sig
+        self._keep(rows, ids, sigs, by_sig)
         if events or resynced or txids:
             self._queue.put_nowait(Delivery(events, rows, list(txids), resynced))
+
+    def _keep(self, rows: list[Row], ids: list[Hashable], sigs: list[tuple[str | None, ...]], by_sig: dict[tuple[str | None, ...], tuple[list[Any], Row]]) -> None:
+        self.rows, self._current, self._ids, self._sigs, self._by_sig = rows, rows.copy(), ids, sigs, by_sig
+        # Replacements in place skip the diff where a row's identity is the text of one column, and nothing of the user's makes rows.
+        builtin = self._row_factory is tuple_row or self._row_factory is dict_row
+        self._fast = None if builtin and type(self._key) is str and self._key in self.columns else False
+
+    def _replace(self, item: Item) -> bool:
+        """Delivers a result that only replaced rows in place, each keeping its key, as ``_deliver`` would, decoding only those rows.
+
+        Returns False, having changed nothing, wherever the two might differ: then ``_deliver`` delivers it.
+        """
+        slots = item.slots
+        columns = self._cols
+        if not slots or self._fast is False or self.resync or columns is None:
+            return False
+        count = len(self._current)
+        # The reader's rows are these with some replaced; and an event reads ``rows`` at its index, which a list the user
+        # shortened can lack: the full diff then fails as it always has, before changing anything.
+        if len(item.rows) != count or len(self.rows) != count:
+            return False
+        if self._fast is None:
+            # Unique keys make each row's text unique, so a replaced row's cache entry is its own to drop.
+            self._fast = len(set(self._ids)) == count
+            if not self._fast:
+                return False
+        col = self.columns.index(self._key)
+        sigs = []
+        for i in slots:
+            text = item.rows[i]
+            sig = tuple(text)
+            # A row whose key or width changed, or whose content is as before, is the full diff's to read.
+            if len(sig) != len(self.columns) or sig[col] != self._ids[i] or sig in self._by_sig:
+                return False
+            sigs.append(sig)
+        make = self._row_factory(self.columns)
+        made = []
+        for i in slots:
+            values = columns.decode(item.rows[i])
+            made.append((values, make(values)))
+        events: list[Added[Row] | Changed[Row] | Removed[Row]] = []
+        for i, sig, got in zip(slots, sigs, made):
+            events.append(Changed(got[1], self.rows[i], i, i))
+            del self._by_sig[self._sigs[i]]
+            self._by_sig[sig] = got
+            self._sigs[i] = sig
+            self._current[i] = got[1]
+        self.rows = self._current.copy()
+        self._named.update(item.txids)
+        self._queue.put_nowait(Delivery(events, self.rows, list(item.txids), False))
+        return True
 
     def _warn(self, message: str) -> None:
         now = time.monotonic()
@@ -643,7 +698,8 @@ class AsyncLive:
         elif item.kind == "result":
             cols = columns.get(item.sub) or q._cols
             assert cols is not None
-            q._deliver(item.rows, item.cols, cols, item.txids)
+            if not q._replace(item):
+                q._deliver(item.rows, item.cols, cols, item.txids)
 
     # Catching up.
 

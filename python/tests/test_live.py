@@ -320,3 +320,73 @@ def test_a_database_without_the_extension_says_what_to_do():
                 drop(admin, "kyber_test_python_bare")
 
     run(go())
+
+
+def test_updates_in_place_take_the_shortcut_and_every_delivery_matches_a_fresh_read(db, monkeypatch):
+    """A tuple and a dict query keyed by a column take LiveQuery._replace for updates that keep each row's key and place; one keyed by a function, and one with no key, never do. Each rebuilds its rows from its events, and each result matches the table."""
+
+    async def go():
+        await execute(db, "create table ranked (id int primary key, v int not null, rank int not null)", "insert into ranked select i, 0, i from generate_series(1, 120) i")
+        statement = "select id, v from ranked order by rank, id"
+        taken: dict[int, list[bool]] = {}
+        replace = kybersql.LiveQuery._replace
+
+        def spy(self, item):
+            got = replace(self, item)
+            if item.slots:
+                taken.setdefault(id(self), []).append(got)
+            return got
+
+        monkeypatch.setattr(kybersql.LiveQuery, "_replace", spy)
+        async with AsyncConnectionPool(db, open=False) as pool, kybersql.AsyncLive(pool) as live:
+            queries = [
+                await live.watch(statement, key="id"),
+                await live.watch(statement, key="id", row_factory=kybersql.dict_row),
+                await live.watch(statement, key=lambda row: row[0]),
+                await live.watch(statement),
+            ]
+            shown = [list(q.rows) for q in queries]
+            first = [(q.rows, list(q.rows)) for q in queries]
+            kept = []
+            async with await psycopg.AsyncConnection.connect(db, autocommit=True) as c:
+                for i in range(150):
+                    j = (i * 37) % 100 + 1
+                    async with c.transaction():
+                        if i % 9 == 0:
+                            await c.execute("update ranked set rank = rank + 500 where id = %s", [j])
+                        elif i % 13 == 0:
+                            await c.execute("update ranked set id = id + 1000, v = v + 1 where id = %s", [j])
+                        elif i % 17 == 0:
+                            await c.execute("delete from ranked where id = %s", [j])
+                            await c.execute("insert into ranked values (%s, 0, %s)", [2000 + i, j])
+                        await c.execute("update ranked set v = v + 1 where id between %s and %s", [j, j + i % 8])
+                        (txid,) = await (await c.execute("select pg_current_xact_id()::text")).fetchone()
+                    expected = await (await c.execute(statement)).fetchall()
+                    for k, q in enumerate(queries):
+                        await q.await_txid(txid)
+                        while not q._queue.empty():
+                            d = await anext(q)
+                            kept.append((d, list(d.rows), [dict(r) if isinstance(r, dict) else r for r in d.rows]))
+                            for e in d.events:
+                                if isinstance(e, Added):
+                                    shown[k].insert(e.new_index, e.row)
+                                elif isinstance(e, Removed):
+                                    assert shown[k].pop(e.old_index) == e.row
+                                else:
+                                    assert shown[k].pop(e.old_index) == e.previous
+                                    shown[k].insert(e.new_index, e.row)
+                            assert shown[k] == d.rows
+                        rows = [tuple(r.values()) if isinstance(r, dict) else r for r in q.rows]
+                        assert rows == expected, (i, k)
+                        assert txid in q._named
+            fast, dicts, keyed, plain = (taken.get(id(q), []) for q in queries)
+            assert sum(fast) > 50 and sum(dicts) == sum(fast) and not any(keyed) and not any(plain)
+            assert not all(fast)  # a reorder, a key changed or a row in or out takes the full diff
+            # Lists the client delivered are as they were delivered.
+            for rows, copy in first:
+                assert rows == copy
+            for d, refs, copy in kept:
+                assert all(a is b for a, b in zip(d.rows, refs)) and d.rows == copy
+            assert not any(q.repairs for q in queries)
+
+    run(go())
