@@ -552,10 +552,35 @@
 }
 
 .kh-demo-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  width: 100%;
   margin: 0.875rem 0 0;
   text-align: center;
   font: 400 0.75rem/1.25rem var(--font-code);
   color: var(--color-fd-muted-foreground);
+}
+
+.kh-demo-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--color-fd-muted-foreground);
+  opacity: 0.55;
+}
+
+.kh-demo-dot[data-state='live'] {
+  background: var(--ml-accent);
+  opacity: 1;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ml-accent) 20%, transparent);
+}
+
+.kh-demo-dot[data-state='offline'] {
+  background: #ef4444;
+  opacity: 0.85;
 }
 
 /* ── Beat 04: Reylo-style unified SELECT + live diff event card ── */

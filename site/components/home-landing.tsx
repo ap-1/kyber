@@ -22,7 +22,7 @@ const NEWS = {
   title: 'Introducing Kyber — A reactivity engine for live queries in Postgres',
 };
 
-const HERO_TAGLINE = 'Live queries for vanilla Postgres 14–19';
+const HERO_TAGLINE = 'An in-database reactivity engine and extension for live queries in Postgres';
 
 type InstallMethod = {
   label: string;
@@ -619,14 +619,9 @@ function WatchPairVisual({ mode }: { mode: 'sql' | 'reylo' }) {
         {activePop === 'event' && (
           <div className="kh-hover kh-hover-float" role="tooltip">
             <pre className="kh-code">
-              <Kw>const</Kw> event:{'\n'}
-              {'  '}| {'{'} kind: <Str>&quot;added&quot;</Str>; row: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
-              {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}{'\n'}
-              {'  '}| {'{'} kind: <Str>&quot;changed&quot;</Str>; row: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>; previous: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>;{'\n'}
-              {'      '}oldIndex: <Ty>number</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
-              {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}{'\n'}
-              {'  '}| {'{'} kind: <Str>&quot;removed&quot;</Str>; row: <Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>; oldIndex: <Ty>number</Ty>;{'\n'}
-              {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}
+              <Kw>const</Kw> event: <Ty>RowAdded</Ty>&lt;<Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>&gt; |{' '}
+              <Ty>RowChanged</Ty>&lt;<Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>&gt; |{' '}
+              <Ty>RowRemoved</Ty>&lt;<Ty>{mode === 'reylo' ? 'Todo' : 'Row'}</Ty>&gt;
             </pre>
           </div>
         )}
@@ -1029,7 +1024,7 @@ export function HomeLanding() {
       heading: 'Try a live query against Postgres right now.',
       note: (
         <>
-          Draw on the left; <code>node tail-prod.ts</code> streams live commits from <code>events</code>.
+          Draw above; <code>node tail-prod.ts</code> streams live commits from <code>events</code>.
         </>
       ),
       width: 'wide',
@@ -1037,11 +1032,14 @@ export function HomeLanding() {
         <>
           <HeroDemo onStatus={setDemoStatus} />
           <p className="kh-demo-meta">
-            {demoStatus.state === 'live'
-              ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''} · GCE us-west2`.trim()
-              : demoStatus.state === 'connecting'
-                ? 'Connecting to Postgres…'
-                : 'Demo backend offline'}
+            <span className="kh-demo-dot" data-state={demoStatus.state} aria-hidden="true" />
+            <span>
+              {demoStatus.state === 'live'
+                ? `All state stored in Postgres ${demoStatus.pg?.split('.')[0] ?? '19'} (us-west2)`
+                : demoStatus.state === 'connecting'
+                  ? 'Connecting to Postgres 19 (us-west2)…'
+                  : 'Demo backend offline'}
+            </span>
           </p>
         </>
       ),

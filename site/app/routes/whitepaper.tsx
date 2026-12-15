@@ -28,7 +28,7 @@ export async function loader() {
 export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
   if (!loaderData) return [];
   return siteMeta(
-    { ...site, ogAlt: 'Kyber: A reactivity engine for live queries in Postgres' },
+    { ...site, ogAlt: 'Kyber Whitepaper: A reactivity engine for live queries in Postgres' },
     {
       title: `Whitepaper — ${site.name}`,
       description: loaderData.description,

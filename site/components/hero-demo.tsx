@@ -19,43 +19,67 @@ function formatData(data: EventData): string {
   return `{ ${entries.map(([k, v]) => `${k}: ${typeof v === 'string' ? `'${v}'` : v}`).join(', ')} }`;
 }
 
+interface FormattedLogLine {
+  client: string;
+  type: string;
+  data: string;
+}
+
 /**
  * Formats the live canvas event stream in the exact output shape produced by `examples/draw/tail-prod.ts`
- * (`console.log(e.row.type, e.row.data)` on `select type, data from events order by id`).
+ * (`console.log(e.row.client, e.row.type, e.row.data)` on `select client, type, data from events order by id`).
  */
-function formatTailOutput(events: LogRow[]): string[] {
-  const lines: string[] = [];
+function formatTailOutput(events: LogRow[]): FormattedLogLine[] {
+  const lines: FormattedLogLine[] = [];
   for (const ev of events) {
+    const client = ev.client ?? 'anon';
     if (ev.type === 'clicked') {
-      lines.push(`drag_started ${formatData(ev.data)}`);
-      lines.push(`drag_ended ${formatData({ x: Number(ev.data.x ?? 0), y: Number(ev.data.y ?? 0) })}`);
+      lines.push({ client, type: 'drag_started', data: formatData(ev.data) });
+      lines.push({
+        client,
+        type: 'drag_ended',
+        data: formatData({ x: Number(ev.data.x ?? 0), y: Number(ev.data.y ?? 0) }),
+      });
     } else {
-      lines.push(`${ev.type} ${formatData(ev.data)}`);
+      lines.push({ client, type: ev.type, data: formatData(ev.data) });
     }
   }
   return lines;
 }
 
-/** Other visitors' cursors, sized and coloured to each one's pen, re-rendered alone on every frame they move. */
+/** Other visitors' cursors: angled multiplayer pointer + pen-down halo + client ID pill. */
 function PeerCursors({ board, isDark }: { board: SharedCanvas; isDark: boolean }) {
   const [, moved] = useReducer((n: number) => n + 1, 0);
   useEffect(() => board.onPeers(moved), [board]);
   return board.peers.map((peer) => {
     const [c0] = swatchStops(peer.color, isDark);
-    const size = Math.max(8, peer.size + 2);
+    const darkPillText = isDark && peer.color === 'ink';
     return (
       <span
         key={peer.id}
         className="kd-peer-cursor"
         data-drawing={peer.drawing || undefined}
         aria-hidden="true"
-        style={{
-          transform: `translate(${peer.x - size / 2}px, ${peer.y - size / 2}px)`,
-          width: `${size}px`,
-          height: `${size}px`,
-          background: c0,
-        }}
-      />
+        style={
+          {
+            transform: `translate3d(${peer.x}px, ${peer.y}px, 0)`,
+            '--peer-color': c0,
+            '--peer-fg': darkPillText ? '#18181b' : '#ffffff',
+          } as React.CSSProperties
+        }
+      >
+        {peer.drawing && <span className="kd-peer-ring" />}
+        <svg className="kd-peer-arrow" viewBox="0 0 20 20" width="18" height="18">
+          <path
+            d="M2.2 1.8L16.8 9.2L10.3 11.1L7.8 17.5L2.2 1.8Z"
+            fill="var(--peer-color)"
+            stroke={isDark ? '#0e0e12' : '#ffffff'}
+            strokeWidth="1.6"
+            strokeLinejoin="round"
+          />
+        </svg>
+        <span className="kd-peer-tag">{peer.id}</span>
+      </span>
     );
   });
 }
@@ -293,7 +317,13 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 ) : (
                   <>
                     Streaming events from draw.kybersql.com...
-                    {outputLines.length > 0 ? `\n${outputLines.join('\n')}` : ''}
+                    {outputLines.map((line, i) => (
+                      <span key={i} className="kd-term-line">
+                        {'\n'}
+                        <span className="kd-term-client">{line.client.padEnd(11)}</span>{' '}
+                        <span className="kd-term-type">{line.type.padEnd(13)}</span> {line.data}
+                      </span>
+                    ))}
                   </>
                 )}
               </pre>
@@ -306,17 +336,18 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>; <Cm>{'// augmented postgres.js'}</Cm>{'\n'}
                 {'\n'}
                 <Kw>interface</Kw> <Ty>Event</Ty> {'{'}{'\n'}
+                {'  '}client: <Ty>string</Ty>;{'\n'}
                 {'  '}type: <Ty>string</Ty>;{'\n'}
                 {'  '}data: <Ty>any</Ty>;{'\n'}
                 {'}'}{'\n'}
                 {'\n'}
                 <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL); <Cm>{'// driver'}</Cm>{'\n'}
                 {'\n'}
-                <Kw>const</Kw> events = <Fn>sql</Fn>&lt;<Ty>Event</Ty>[]&gt;<Str>`select type, data from events order by id`</Str>{'\n'}
+                <Kw>const</Kw> events = <Fn>sql</Fn>&lt;<Ty>Event</Ty>[]&gt;<Str>`select client, type, data from events order by id`</Str>{'\n'}
                 {'\n'}
                 console.<Fn>log</Fn>(<Str>&quot;Streaming events from draw.kybersql.com...&quot;</Str>);{'\n'}
                 <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> <Kw>await</Kw> events.<Fn>watch</Fn>()) {'{'} <Cm>{'// live change stream!'}</Cm>{'\n'}
-                {'  '}<Kw>if</Kw> (e.kind === <Str>&quot;added&quot;</Str>) console.<Fn>log</Fn>(e.row.type, e.row.data);{'\n'}
+                {'  '}<Kw>if</Kw> (e.kind === <Str>&quot;added&quot;</Str>) console.<Fn>log</Fn>(e.row.client, e.row.type, e.row.data);{'\n'}
                 {'}'}
               </pre>
             </div>
@@ -335,7 +366,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 );{'\n'}
                 {'\n'}
                 <Cm>-- live query watched by tail-prod.ts</Cm>{'\n'}
-                <Kw>select</Kw> type, data{'\n'}
+                <Kw>select</Kw> client, type, data{'\n'}
                 <Kw>from</Kw> events{'\n'}
                 <Kw>order by</Kw> id;
               </pre>
