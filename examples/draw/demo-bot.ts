@@ -406,24 +406,35 @@ async function writePhrase(ws: WebSocket, spec: (typeof PHRASES)[number], lastPo
     const dist = Math.hypot(first[0] - pos[0], first[1] - pos[1]);
     await glideTo(ws, pos, first, Math.max(4, Math.min(12, Math.round(dist / 18))));
 
+    const t0 = clock();
     send(ws, [
+      { type: 'cursor_moved', data: { x: first[0], y: first[1], t: t0 } },
       {
         type: 'drag_started',
-        data: { x: first[0], y: first[1], color: spec.color, width: spec.width, t: clock() },
+        data: { x: first[0], y: first[1], color: spec.color, width: spec.width, t: t0 },
       },
     ]);
     await sleep(FRAME_MS);
 
     for (let i = 1; i < pts.length; i++) {
       const [x, y] = pts[i]!;
-      send(ws, [{ type: 'drag_moved', data: { x, y, t: clock() } }]);
+      const ti = clock();
+      send(ws, [
+        { type: 'cursor_moved', data: { x, y, t: ti } },
+        { type: 'drag_moved', data: { x, y, t: ti } },
+      ]);
       await sleep(FRAME_MS);
     }
 
     const last = pts[pts.length - 1]!;
-    send(ws, [{ type: 'drag_ended', data: { x: last[0], y: last[1], t: clock() } }]);
+    const te = clock();
+    send(ws, [
+      { type: 'cursor_moved', data: { x: last[0], y: last[1], t: te } },
+      { type: 'drag_ended', data: { x: last[0], y: last[1], t: te } },
+    ]);
     pos = last;
-    await sleep(55);
+    // Wait past at least two 50ms server flushes so the ended stroke commits cleanly before starting the next.
+    await sleep(140);
   }
 
   return pos;

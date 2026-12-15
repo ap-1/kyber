@@ -398,7 +398,10 @@ function played(stroke: Stroke, pen: Track): Point[] | undefined {
   if (s < pts[0]!.t!) return undefined;
   let n = 0;
   while (n < pts.length && (pts[n]!.t ?? -Infinity) <= s) n++;
-  if (n === pts.length && stroke.ended) return pts;
+  if (n === pts.length) {
+    if (stroke.ended || !pen.drawing) return pts;
+    return [...pts, { x: pen.x, y: pen.y }];
+  }
   return [...pts.slice(0, n), { x: pen.x, y: pen.y }];
 }
 
@@ -421,6 +424,7 @@ class Scene {
     if ((COLOR_NAMES as readonly string[]).includes(d.color as string)) pen.color = d.color as ColorName;
     if (isWidth(d.width)) pen.width = d.width;
     if (type === 'clicked' || type === 'drag_started') {
+      if (pen.stroke) pen.stroke.ended = true;
       const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y, t }], born, ended: type === 'clicked' };
       this.strokes.push(stroke);
       pen.stroke = type === 'drag_started' ? stroke : undefined;

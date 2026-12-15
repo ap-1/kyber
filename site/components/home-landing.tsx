@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Brand } from './brand';
 import { CompareTable } from './compare-table';
 import { HeroDemo, type DemoStatus } from './hero-demo';
+import { ArchitectureDiagram } from './how-it-works-charts';
 import { Wordmark, wordmark } from './wordmark';
 import site from '@/docs.config';
 import { KYBER_AGENT_PROMPT } from '@/lib/agent-prompt';
@@ -708,36 +709,7 @@ function SelectQueriesVisual() {
   );
 }
 
-/* ── Beat 05: WAL matcher terminal trace ────────────────────────────────── */
-
-function WalMatcherVisual() {
-  return (
-    <div className="ml-win">
-      <div className="ml-bar">
-        <span className="ml-dots" aria-hidden="true">
-          <i />
-          <i />
-          <i />
-        </span>
-        postgres · kyber worker
-      </div>
-      <pre className="kh-code kh-pad kh-term">
-        <Cm># recorded read set for sub #1</Cm>{'\n'}
-        <span className="tk-dim">plan   </span>index scan todos_owner_idx  owner ∈ [<Str>&apos;ada&apos;</Str>, <Str>&apos;ada&apos;</Str>]{'\n'}
-        {'\n'}
-        <Cm># commit xid 742 — unrelated owner</Cm>{'\n'}
-        <span className="tk-dim">wal    </span>INSERT todos (id=9, owner=<Str>&apos;bob&apos;</Str>){'\n'}
-        <span className="tk-dim">match  </span>0 subscriptions touched → <span className="tk-ok">0 reruns</span>{'\n'}
-        {'\n'}
-        <Cm># commit xid 743 — inside scan range</Cm>{'\n'}
-        <span className="tk-dim">wal    </span>UPDATE todos SET done=true WHERE id=1 (owner=<Str>&apos;ada&apos;</Str>){'\n'}
-        <span className="tk-dim">match  </span>sub #1 → delta probe key=1 → <span className="tk-ty">changed [0]</span>
-      </pre>
-    </div>
-  );
-}
-
-/* ── Beat 06: Postgres roles and RLS ────────────────────────────────────── */
+/* ── Beat 04: Postgres roles and RLS ────────────────────────────────────── */
 
 function RlsVisual() {
   return (
@@ -919,8 +891,8 @@ export function HomeLanding() {
           The <code>kyber</code> extension records every B-tree scan range a query reads and matches committed WAL tuples inside Postgres, rerunning only queries a commit can actually change.
         </>
       ),
-      width: 'code',
-      visual: <WalMatcherVisual />,
+      width: 'medium',
+      visual: <ArchitectureDiagram />,
     },
     {
       id: 'rls',
