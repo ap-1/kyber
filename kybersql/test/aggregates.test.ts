@@ -802,9 +802,13 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     assert.ok(b.folds - a.folds >= 250, `${b.folds - a.folds} folds`);
     assert.deepEqual(live.data, await sql.query(text));
     // More states let go than held: every state went, and a group no change had named since is read again, once.
+    const c = await server();
     const first = await cost(live, () => sql.query(`update ${t} set amt = amt + 1 where id = 25`));
     const second = await cost(live, () => sql.query(`update ${t} set amt = amt + 1 where id = 25`));
-    if (b.delta_revalidations === a.delta_revalidations && b.reruns === a.reruns) assert.deepEqual([first.folds, first.kept, second.folds, second.kept], [1, 0, 0, 1]);
+    const d = await server();
+    // Seen once on a loaded machine, as neither a fold nor a move: what else the worker did over the two writes.
+    const besides = { breaks: d.delta_breaks - c.delta_breaks, whole: d.whole_folds - c.whole_folds, checks: d.delta_checks - c.delta_checks, revalidations: d.delta_revalidations - c.delta_revalidations, first, second };
+    if (b.delta_revalidations === a.delta_revalidations && b.reruns === a.reruns) assert.deepEqual([first.folds, first.kept, second.folds, second.kept], [1, 0, 0, 1], JSON.stringify(besides));
     assert.deepEqual(live.data, await sql.query(text));
     await live.close();
     assert.equal((await server()).delta_mismatches, 0);
