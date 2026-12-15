@@ -4,7 +4,7 @@ title: "Setup"
 
 ## Setup
 
-Kyber has two parts: the `kyber` C extension inside Postgres and the `kybersql` Node driver. You need self-hosted Postgres 14 to 19 and Node 24 or later to run TypeScript with `await using` directly (Node 18.18+ in the 18 line or 20.4+ when compiled).
+Install the `kyber` C extension on self-hosted Postgres 14 to 19. You can use [any Postgres driver](#driver-examples) or follow the TypeScript setup below with `kybersql`.
 
 <AgentPrompt>
 
@@ -87,6 +87,8 @@ No `shared_preload_libraries` entry is required. A database with no active live 
 </Tabs>
 
 ### Install the driver
+
+Use Node 24 or later to run TypeScript with `await using` directly (Node 18.18+ in the 18 line or 20.4+ when compiled):
 
 ```sh
 npm install kybersql

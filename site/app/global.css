@@ -3,6 +3,15 @@
 @import './fonts.css';
 @import 'docs-kit/style.css';
 
+.driver-tabs [role='tablist'] {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.driver-tabs [role='tab'] {
+  border-top: 1px solid transparent;
+}
+
 :root {
   --font-text: 'Geist', 'Geist Fallback';
   --font-code: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;

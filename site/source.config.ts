@@ -3,7 +3,7 @@ import { kyberTwoslash } from './lib/twoslash.ts';
 
 const mdxOptions = async (environment: 'bundler' | 'runtime') =>
   (await import('docs-kit/mdx')).docsMdxOptions(environment, {
-    langs: ['ts', 'sql', 'sh', 'json'],
+    langs: ['ts', 'sql', 'sh', 'json', 'js', 'python', 'go', 'rust', 'ruby', 'java', 'csharp', 'php'],
     twoslash: kyberTwoslash(),
   });
 

@@ -189,7 +189,7 @@ To stop watching before your process exits, keep the handle and call `await live
 
 ## Any language or driver
 
-Kyber's subscription interface is plain SQL, so any Postgres driver in Python, Go, Rust, or another language works over ordinary connections. Clients never speak the replication protocol or hold a slot because the extension decodes the WAL inside Postgres.
+Kyber's subscription interface is plain SQL, so you can [watch a query with any Postgres driver](https://kybersql.com/docs#driver-examples). Clients never speak the replication protocol or hold a slot because the extension decodes the WAL inside Postgres.
 
 Pick a 64-bit integer channel for your process, subscribe on any connection, and loop on `kyber.next()` on a dedicated connection:
 

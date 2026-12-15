@@ -1,0 +1,571 @@
+---
+title: "Driver examples"
+---
+
+## Driver examples
+
+Watch Ada's todos with any Postgres driver. For the [Docker setup](#setup), set these variables in the shell that runs the watcher:
+
+```sh
+export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=postgres
+export PGUSER=postgres PGPASSWORD=postgres
+export DATABASE_URL="postgres://$PGUSER:$PGPASSWORD@$PGHOST:$PGPORT/$PGDATABASE"
+```
+
+In a separate SQL session, create the table once:
+
+```sql
+create table kyber_todos (id int primary key, owner text not null, title text not null);
+insert into kyber_todos values (1, 'ada', 'Draft');
+```
+
+Start a watcher below. After the first result, run this in the SQL session:
+
+```sql
+update kyber_todos set title = title || '!' where id = 1;
+```
+
+Each watcher prints the initial result and one change, then unsubscribes. The TypeScript client returns decoded rows. The other drivers print the JSON that Postgres sends over the [Kyber protocol](#protocol).
+
+<Tabs className="driver-tabs" items={["TypeScript", "Node.js", "Python", "Go", "Rust", "Ruby", "Java", "C#", "PHP", "SQL"]}>
+<Tab value="TypeScript" id="driver-typescript">
+
+Install Kyber's TypeScript client for Node 24 or later:
+
+```sh
+npm install kybersql@0.1.1
+```
+
+Save the watcher as `live.ts`:
+
+```ts twoslash title="live.ts"
+// @hover: live, batch
+import { postgres } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+
+try {
+  await using live = await sql.watch`
+    select id, title from kyber_todos where owner = ${owner} order by id
+  `;
+  console.log(live.initialData);
+  for await (const batch of live.batches()) {
+    console.log(batch.value);
+    break;
+  }
+} finally {
+  await sql.end();
+}
+```
+
+Start the watcher:
+
+```sh
+node live.ts
+```
+
+</Tab>
+<Tab value="Node.js" id="driver-node">
+
+Install node-postgres:
+
+```sh
+npm install pg
+```
+
+Save the watcher as `live.mjs`. By default, `pg` reads Postgres `bigint` values as strings:
+
+```js title="live.mjs"
+import { randomBytes } from "node:crypto";
+import { Client } from "pg";
+
+const db = new Client();
+await db.connect();
+try {
+  const channel = (randomBytes(8).readBigUInt64BE() % (2n ** 63n - 1n)) + 1n;
+  const query = "select id, title from kyber_todos where owner = $1 order by id";
+  const { rows: [sub] } = await db.query(
+    "select id, epoch from kyber.subscribe($1, $2, $3)",
+    [channel, query, ["ada"]],
+  );
+  try {
+    let after = "0";
+    let seen = 0;
+    while (seen < 2) {
+      const { rows } = await db.query(
+        "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
+        [channel, after, sub.epoch],
+      );
+      for (const row of rows) {
+        after = row.seq;
+        if (row.sub !== sub.id) continue;
+        console.log(row.body);
+        if (++seen === 2) break;
+      }
+    }
+  } finally {
+    await db.query("select kyber.unsubscribe($1)", [sub.id]);
+  }
+} finally {
+  await db.end();
+}
+```
+
+Start the watcher:
+
+```sh
+node live.mjs
+```
+
+</Tab>
+<Tab value="Python" id="driver-python">
+
+Install Psycopg 3 in a virtual environment:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install 'psycopg[binary]'
+```
+
+Save the watcher as `live.py`. Use autocommit so the subscription commits before the first read:
+
+```python title="live.py"
+import secrets
+import psycopg
+
+channel = secrets.randbelow(2**63 - 1) + 1
+query = "select id, title from kyber_todos where owner = $1 order by id"
+
+with psycopg.connect(autocommit=True) as db:
+    sub_id, epoch = db.execute(
+        "select id, epoch from kyber.subscribe(%s, %s, %s)",
+        (channel, query, ["ada"]),
+    ).fetchone()
+    try:
+        after = seen = 0
+        while seen < 2:
+            for seq, sub, body in db.execute(
+                "select seq, sub, body from kyber.next(%s, %s, 10000, %s)",
+                (channel, after, epoch),
+            ):
+                after = seq
+                if sub != sub_id:
+                    continue
+                print(body)
+                seen += 1
+                if seen == 2:
+                    break
+    finally:
+        db.execute("select kyber.unsubscribe(%s)", (sub_id,))
+```
+
+Start the watcher:
+
+```sh
+.venv/bin/python live.py
+```
+
+</Tab>
+<Tab value="Go" id="driver-go">
+
+Create a Go module and install pgx:
+
+```sh
+mkdir kyber-go && cd kyber-go
+go mod init example.com/kyber-go
+go get github.com/jackc/pgx/v5
+```
+
+Save the watcher as `main.go`:
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	ctx := context.Background()
+	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	check(err)
+	defer db.Close(ctx)
+
+	channel := rand.Int64N(math.MaxInt64) + 1
+	const query = "select id, title from kyber_todos where owner = $1 order by id"
+	const subscribe = "select id, epoch from kyber.subscribe($1, $2, array[$3])"
+	var id, epoch, after int64
+	check(db.QueryRow(ctx, subscribe, channel, query, "ada").Scan(&id, &epoch))
+	defer db.Exec(ctx, "select kyber.unsubscribe($1)", id)
+
+	const next = "select seq, sub, body from kyber.next($1, $2, 10000, $3)"
+	for received := 0; received < 2; {
+		rows, err := db.Query(ctx, next, channel, after, epoch)
+		check(err)
+		for received < 2 && rows.Next() {
+			var seq, sub int64
+			var body string
+			check(rows.Scan(&seq, &sub, &body))
+			after = max(after, seq)
+			if sub != id {
+				continue
+			}
+			fmt.Println(body)
+			received++
+		}
+		rows.Close()
+		check(rows.Err())
+	}
+}
+```
+
+Start the watcher:
+
+```sh
+go run .
+```
+
+</Tab>
+<Tab value="Rust" id="driver-rust">
+
+Create a Rust project and install tokio-postgres:
+
+```sh
+cargo new --vcs none kyber-rust
+cd kyber-rust
+cargo add tokio@1 --features macros,rt-multi-thread
+cargo add tokio-postgres@0.7 rand@0.10
+```
+
+Replace `src/main.rs` with this watcher for a local Postgres without TLS:
+
+```rust title="src/main.rs"
+use tokio_postgres::{Client, Error, NoTls};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("DATABASE_URL")?;
+    let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let (result, closed) = tokio::join!(watch(db), connection);
+    result?;
+    closed?;
+    Ok(())
+}
+
+async fn watch(db: Client) -> Result<(), Error> {
+    let channel = rand::random_range(1..=i64::MAX);
+    let query = "select id, title from kyber_todos where owner = $1 order by id";
+    let subscribe = "select id, epoch from kyber.subscribe($1, $2, array[$3])";
+    let sub = db.query_one(subscribe, &[&channel, &query, &"ada"]).await?;
+    let id: i64 = sub.try_get("id")?;
+    let epoch = sub.try_get("epoch")?;
+
+    let result = read(&db, channel, id, epoch).await;
+    db.execute("select kyber.unsubscribe($1)", &[&id]).await?;
+    result
+}
+
+async fn read(db: &Client, channel: i64, id: i64, epoch: i64) -> Result<(), Error> {
+    let next = "select seq, sub, body from kyber.next($1, $2, 10000, $3)";
+    let mut after = 0_i64;
+    let mut received = 0;
+    loop {
+        for row in db.query(next, &[&channel, &after, &epoch]).await? {
+            after = after.max(row.try_get("seq")?);
+            if row.try_get::<_, i64>("sub")? != id {
+                continue;
+            }
+            println!("{}", row.try_get::<_, &str>("body")?);
+            received += 1;
+            if received == 2 {
+                return Ok(());
+            }
+        }
+    }
+}
+```
+
+Start the watcher:
+
+```sh
+cargo run
+```
+
+</Tab>
+<Tab value="Ruby" id="driver-ruby">
+
+Install the Ruby Postgres driver:
+
+```sh
+gem install pg
+```
+
+Save the watcher as `live.rb`:
+
+```ruby title="live.rb"
+require "pg"
+require "securerandom"
+
+channel = SecureRandom.random_number(2**63 - 1) + 1
+query = "select id, title from kyber_todos where owner = $1 order by id"
+
+PG.connect do |db|
+  sub = db.exec_params(
+    "select id, epoch from kyber.subscribe($1, $2, array[$3])",
+    [channel, query, "ada"]
+  ).first
+  begin
+    after = seen = 0
+    while seen < 2
+      rows = db.exec_params(
+        "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
+        [channel, after, sub["epoch"]]
+      )
+      rows.each do |row|
+        after = row["seq"]
+        next unless row["sub"] == sub["id"]
+        puts row["body"]
+        seen += 1
+        break if seen == 2
+      end
+    end
+  ensure
+    db.exec_params("select kyber.unsubscribe($1)", [sub["id"]])
+  end
+end
+```
+
+Start the watcher:
+
+```sh
+ruby live.rb
+```
+
+</Tab>
+<Tab value="Java" id="driver-java">
+
+Download the PostgreSQL JDBC driver for JDK 17 or later:
+
+```sh
+curl -fLo postgresql.jar https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.14/postgresql-42.7.14.jar
+```
+
+Save the watcher as `Live.java`:
+
+```java title="Live.java"
+import java.security.SecureRandom;
+import java.sql.DriverManager;
+
+class Live {
+  public static void main(String[] args) throws Exception {
+    var env = System.getenv();
+    var url = "jdbc:postgresql://%s:%s/%s".formatted(
+        env.get("PGHOST"), env.get("PGPORT"), env.get("PGDATABASE"));
+    long channel = new SecureRandom().nextLong(1, Long.MAX_VALUE);
+    try (var db = DriverManager.getConnection(url, env.get("PGUSER"), env.get("PGPASSWORD"));
+         var start = db.prepareStatement("""
+             select id, epoch from kyber.subscribe(?,
+               'select id, title from kyber_todos where owner = $1 order by id', array[?])
+             """);
+         var read = db.prepareStatement("select * from kyber.next(?, ?, 10000, ?)");
+         var stop = db.prepareStatement("select kyber.unsubscribe(?)")) {
+      start.setLong(1, channel);
+      start.setString(2, "ada");
+      try (var sub = start.executeQuery()) {
+        sub.next();
+        long id = sub.getLong("id");
+        try {
+          read.setLong(1, channel);
+          read.setLong(3, sub.getLong("epoch"));
+          long after = 0;
+          int seen = 0;
+          while (seen < 2) {
+            read.setLong(2, after);
+            try (var rows = read.executeQuery()) {
+              while (seen < 2 && rows.next()) {
+                after = rows.getLong("seq");
+                if (rows.getLong("sub") != id) continue;
+                System.out.println(rows.getString("body"));
+                seen++;
+              }
+            }
+          }
+        } finally {
+          stop.setLong(1, id);
+          stop.execute();
+        }
+      }
+    }
+  }
+}
+```
+
+Run it with the driver on the classpath:
+
+```sh
+java -cp postgresql.jar Live.java
+```
+
+</Tab>
+<Tab value="C#" id="driver-csharp">
+
+Create a console app with the .NET 10 SDK and install Npgsql:
+
+```sh
+dotnet new console -o Live
+cd Live
+dotnet add package Npgsql --version 11.0.0
+```
+
+Replace `Program.cs` with the watcher:
+
+```csharp title="Program.cs"
+using Npgsql;
+using static System.Environment;
+
+var options = new NpgsqlConnectionStringBuilder {
+    Host = GetEnvironmentVariable("PGHOST"),
+    Port = int.Parse(GetEnvironmentVariable("PGPORT")!),
+    Database = GetEnvironmentVariable("PGDATABASE"),
+    Username = GetEnvironmentVariable("PGUSER"),
+    Password = GetEnvironmentVariable("PGPASSWORD"),
+    Pooling = false
+};
+using var db = new NpgsqlConnection(options.ConnectionString);
+db.Open();
+long channel = Random.Shared.NextInt64(1, long.MaxValue);
+using var start = new NpgsqlCommand("""
+    select id, epoch from kyber.subscribe($1,
+      'select id, title from kyber_todos where owner = $1 order by id', array[$2])
+    """, db);
+start.Parameters.AddWithValue(channel);
+start.Parameters.AddWithValue("ada");
+long id, epoch;
+using (var sub = start.ExecuteReader()) {
+    sub.Read();
+    id = sub.GetInt64(0);
+    epoch = sub.GetInt64(1);
+}
+try {
+    using var read = new NpgsqlCommand("select seq, sub, body from kyber.next($1, $2, 10000, $3)", db);
+    read.Parameters.AddWithValue(channel);
+    var after = read.Parameters.AddWithValue(0L);
+    read.Parameters.AddWithValue(epoch);
+    int seen = 0;
+    while (seen < 2) {
+        using var rows = read.ExecuteReader();
+        while (seen < 2 && rows.Read()) {
+            after.Value = rows.GetInt64(0);
+            if (rows.GetInt64(1) != id) continue;
+            Console.WriteLine(rows.GetString(2));
+            seen++;
+        }
+    }
+} finally {
+    using var stop = new NpgsqlCommand("select kyber.unsubscribe($1)", db);
+    stop.Parameters.AddWithValue(id);
+    stop.ExecuteNonQuery();
+}
+```
+
+Run the app from `Live`:
+
+```sh
+dotnet run
+```
+
+</Tab>
+<Tab value="PHP" id="driver-php">
+
+Check that PHP 8 has the PDO PostgreSQL driver enabled:
+
+```sh
+php --ri pdo_pgsql
+```
+
+Save the watcher as `live.php`:
+
+```php title="live.php"
+<?php
+function watch(PDO $db): void {
+    $channel = random_int(1, PHP_INT_MAX);
+    $start = $db->prepare(<<<'SQL'
+        select id, epoch from kyber.subscribe(?,
+          'select id, title from kyber_todos where owner = $1 order by id', array[?])
+        SQL);
+    $start->execute([$channel, 'ada']);
+    [$id, $epoch] = $start->fetch(PDO::FETCH_NUM);
+    try {
+        $read = $db->prepare('select * from kyber.next(?, ?, 10000, ?)');
+        $after = $seen = 0;
+        while ($seen < 2) {
+            $read->execute([$channel, $after, $epoch]);
+            while ($seen < 2 && ($row = $read->fetch(PDO::FETCH_ASSOC))) {
+                $after = $row['seq'];
+                if ($row['sub'] !== $id) continue;
+                echo $row['body'], PHP_EOL;
+                $seen++;
+            }
+        }
+    } finally {
+        $db->prepare('select kyber.unsubscribe(?)')->execute([$id]);
+    }
+}
+
+watch(new PDO('pgsql:'));
+```
+
+Run it with the PHP CLI:
+
+```sh
+php live.php
+```
+
+</Tab>
+<Tab value="SQL" id="driver-psql">
+
+Save the watcher as `live.sql`. In `psql`, `\gset` stores a single result row as variables:
+
+```sql title="live.sql"
+select 1 + floor(random() * 9e18)::bigint as channel \gset
+
+select id, epoch from kyber.subscribe(
+  :channel,
+  'select id, title from kyber_todos where owner = $1 order by id',
+  array['ada']
+) \gset
+
+select seq, body from kyber.next(:channel, 0, 10000, :epoch)
+where sub = :id order by seq limit 1 \gset
+\if :{?seq}
+  \echo :body
+  select body from kyber.next(:channel, :seq, 60000, :epoch)
+  where sub = :id order by seq limit 1;
+\endif
+
+select kyber.unsubscribe(:id);
+```
+
+Start the watcher and make the change within a minute of the first result:
+
+```sh
+psql -XqAt -f live.sql
+```
+
+</Tab>
+</Tabs>
+
+For a long-running client, handle [lease loss and worker restarts](#channels-leases-and-epochs) and verify the [digest](#delivery-bodies-and-digests) after each result.
