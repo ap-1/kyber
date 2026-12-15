@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { loadavg } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -121,9 +122,10 @@ export async function measure(adapter, data, writes, timeout = 30_000) {
   await timed("settle", () => sleep(250));
   for (let i = 0; i < data.rooms.length; i++) assert.deepEqual(current.get(i), expected(i));
   return {
-    initialMs, extraSnapshots,
+    initialMs, extraSnapshots, hostLoad: loadavg(),
     fromSend: percentiles(samples.map((s) => s.fromSend)),
     fromAck: percentiles(samples.map((s) => s.fromAck)),
+    write: percentiles(samples.map((s) => s.ack - s.sent)),
     samples,
   };
 }

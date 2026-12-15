@@ -32,6 +32,14 @@ const OUTPUT_CONFIG = {
       continue: true,
     },
     {
+      src: '^/benchmarks/?$',
+      status: 302,
+      headers: {
+        location: 'https://github.com/reylosql/kyber/tree/main/benchmarks',
+        'cache-control': 'public, max-age=300',
+      },
+    },
+    {
       src: '^/patterns/?$',
       status: 301,
       headers: { location: '/docs#recipes' },

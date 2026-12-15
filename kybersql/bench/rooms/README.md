@@ -1,5 +1,7 @@
 # How long does a rename take to reach three rooms?
 
+See [benchmarks/README.md](../../../benchmarks/README.md) for current results, methodology, and committed raw samples.
+
 One Node client watches 1,000 rooms, each with 30 messages. A separate writer changes an author's name.
 
 ```sh

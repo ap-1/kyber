@@ -1,9 +1,10 @@
+import { loadavg } from "node:os";
 import { setTimeout as sleep, setImmediate as yieldNow } from "node:timers/promises";
 import { percentiles } from "./workload.mjs";
 
 // One writer, one row, a different listening client. A newer result can
 // supersede any number of intermediate versions, but never the final one.
-export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000 }) {
+export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000, includeSerial = true }) {
   let latest = -1;
   let sent = 0;
   let repeated = 0;
@@ -60,40 +61,56 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
   }
   for (let i = 0; i < 8; i++) await roundTrip([]);
   const trials = [];
-  function finish(kind, samples, duration, rate) {
+  function finish(kind, samples, duration, rate, start, extra = {}) {
     for (const s of samples) s.seen = observed.get(s.v) ?? null;
     const offered = rate ? rate * seconds : samples.length;
-    trials.push({ kind, rate, offered, duration, samples, ...summarize(samples, duration) });
+    trials.push({ kind, rate, offered, duration, start, hostLoad: loadavg(), ...extra, samples, ...summarize(samples, duration) });
   }
   const isolated = [];
+  const isoCpu = process.cpuUsage();
   for (let i = 0; i < count; i++) {
     await sleep(20);
     await roundTrip(isolated);
   }
-  finish("isolated", isolated, performance.now() - isolated[0].sent);
-  const serial = [];
-  const begin = performance.now();
-  do {
-    await roundTrip(serial);
-  } while (performance.now() < begin + seconds * 1000);
-  finish("serial", serial, performance.now() - begin);
+  const isoDiff = process.cpuUsage(isoCpu);
+  finish("isolated", isolated, performance.now() - isolated[0].sent, undefined, undefined, {
+    cpuMs: { user: +(isoDiff.user / 1000).toFixed(2), system: +(isoDiff.system / 1000).toFixed(2) },
+  });
+  if (includeSerial) {
+    const serial = [];
+    const begin = performance.now();
+    do {
+      await roundTrip(serial);
+    } while (performance.now() < begin + seconds * 1000);
+    finish("serial", serial, performance.now() - begin);
+  }
   for (const rate of rates) {
     await sleep(200);
     const samples = [];
     const pending = new Set();
+    let skippedBackpressure = 0;
+    let skippedLate = 0;
+    const cpuStart = process.cpuUsage();
     const start = performance.now();
     await timed(async () => {
       for (let i = 0; i < rate * seconds; i++) {
         const due = start + i * 1000 / rate;
         while (performance.now() < due) {
           const left = due - performance.now();
-          if (left > 2) await sleep(left - 1);
+          if (left > 1.2) await sleep(Math.max(1, Math.floor(left - 1)));
           else await yieldNow();
         }
         // Don't replay an overdue burst or let the client queue grow unbounded.
         // Unsent slots still count against the offered workload.
         if (stopped) return;
-        if (pending.size >= 64 || performance.now() >= due + 1000 / rate) continue;
+        if (pending.size >= 64) {
+          skippedBackpressure++;
+          continue;
+        }
+        if (performance.now() >= due + 1000 / rate) {
+          skippedLate++;
+          continue;
+        }
         const p = write(samples, due).catch(failure.reject).finally(() => pending.delete(p));
         pending.add(p);
       }
@@ -101,19 +118,43 @@ export async function measureTicks(adapter, { count, seconds, rates, timeout = 3
       await Promise.all(pending);
       await waitFor(sent);
     }, timeout + seconds * 1000);
-    finish("paced", samples, Math.max(seconds * 1000, performance.now() - start), rate);
+    const cpuDiff = process.cpuUsage(cpuStart);
+    finish("paced", samples, Math.max(seconds * 1000, performance.now() - start), rate, start, {
+      skippedBackpressure,
+      skippedLate,
+      cpuMs: { user: +(cpuDiff.user / 1000).toFixed(2), system: +(cpuDiff.system / 1000).toFixed(2) },
+    });
   }
   await timed(() => sleep(200));
   return { initialMs, repeated, trials };
 }
 
+// Sample at 60 Hz. Several results in one frame supply one new board.
+export function freshFrames(samples, start, seconds) {
+  if (!Number.isFinite(start)) throw new Error("Missing paced trial start");
+  const frames = new Set();
+  for (const { seen } of samples) {
+    if (seen === null || seen < start || seen >= start + seconds * 1000) continue;
+    frames.add(Math.floor((seen - start) * 60 / 1000));
+  }
+  return frames.size;
+}
+
 export function summarize(samples, duration) {
   const delivered = samples.filter((s) => s.seen !== null);
   const gaps = delivered.slice(1).map((s, i) => s.seen - delivered[i].seen);
+  let nextSeen = null;
+  let newestWithinFrame = 0;
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const s = samples[i];
+    if (s.seen !== null) nextSeen = nextSeen === null ? s.seen : Math.min(nextSeen, s.seen);
+    if (nextSeen !== null && nextSeen - (s.due ?? s.sent) <= 1000 / 60) newestWithinFrame++;
+  }
   return {
     writes: samples.length,
     delivered: delivered.length,
     withinFrame: delivered.filter((s) => s.seen - (s.due ?? s.sent) <= 1000 / 60).length,
+    newestWithinFrame,
     within50ms: delivered.filter((s) => s.seen - (s.due ?? s.sent) <= 50).length,
     perSecond: delivered.length * 1000 / duration,
     fromSend: percentiles(delivered.map((s) => s.seen - s.sent)),

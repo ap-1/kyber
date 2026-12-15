@@ -1,11 +1,12 @@
-import { ConvexClient, ConvexHttpClient } from "convex/browser";
+import { ConvexClient } from "convex/browser";
 import { anyApi } from "convex/server";
 
 export async function open() {
   const url = process.env.CONVEX_BENCH_URL;
   if (!url) throw new Error("Set CONVEX_BENCH_URL to a disposable deployment");
+  // Separate persistent WebSocket clients for reader and writer, matching Postgres's persistent TCP pair.
   const reader = new ConvexClient(url);
-  const writer = new ConvexHttpClient(url);
+  const writer = new ConvexClient(url);
   const api = anyApi.rooms;
   const authors = [];
   const rooms = [];
@@ -27,8 +28,12 @@ export async function open() {
     rename: (key, name) => writer.mutation(api.rename, { author: authors[key], name }),
     async close() {
       await reader.close();
-      const ids = [...rooms, ...authors];
-      for (let i = 0; i < ids.length; i += 250) await writer.mutation(api.remove, { ids: ids.slice(i, i + 250) });
+      try {
+        const ids = [...rooms, ...authors];
+        for (let i = 0; i < ids.length; i += 250) await writer.mutation(api.remove, { ids: ids.slice(i, i + 250) });
+      } finally {
+        await writer.close();
+      }
     },
   };
 }

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { measureTicks, summarize } from "./refresh.mjs";
+import { freshFrames, measureTicks, summarize } from "./refresh.mjs";
+
+test("a 60 Hz interval counts once, excluding skipped versions and drain time", () => {
+  const samples = [100, 101, 116, null, 117, 150, 1099, 1100, 1110].map((seen) => ({ seen }));
+  assert.equal(freshFrames(samples, 100, 1), 4);
+  assert.throws(() => freshFrames(samples, undefined, 1), /Missing paced trial start/);
+});
 
 test("only distinct delivered versions count, and the clock includes drain time", () => {
   const trial = summarize([
@@ -12,11 +18,21 @@ test("only distinct delivered versions count, and the clock includes drain time"
   assert.equal(trial.delivered, 3);
   assert.equal(trial.perSecond, 30);
   assert.equal(trial.withinFrame, 1);
+  assert.equal(trial.newestWithinFrame, 1);
   assert.equal(trial.within50ms, 2);
   assert.equal(trial.fromSend.p50, 14);
   assert.equal(trial.fromAck.p50, 12);
   assert.equal(trial.gap.max, 62);
   assert.equal(trial.finalMs, 68);
+});
+
+test("newestWithinFrame counts a superseded version reflected within 16.7 ms", () => {
+  const trial = summarize([
+    { sent: 0, due: 0, ack: 2, seen: null },
+    { sent: 8, due: 8, ack: 10, seen: 14 },
+  ], 100);
+  assert.equal(trial.withinFrame, 1);
+  assert.equal(trial.newestWithinFrame, 2);
 });
 
 function run(write, timeout = 1000) {
@@ -46,4 +62,5 @@ test("an update can beat the acknowledgement but not count twice", async () => {
   assert.equal(repeated, 10);
   assert.equal(trials[0].delivered, 1);
   assert.ok(trials[0].fromAck.max <= 0);
+  assert.equal(trials[0].hostLoad.length, 3);
 });
