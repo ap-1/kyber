@@ -103,10 +103,11 @@ restart() {
 
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 
-# Why a test may skip: a build without planted faults, for a test written with faultsTest (kybersql/test/helpers.ts), whose name says so, a Postgres older than the feature, an openssl command older than ML-DSA (3.5) for a certificate of it, a server without the preload for what only the preload does, or Gear 2 / Rust proxy tests when their patched server or binary is absent. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
+# Why a test may skip: a build without planted faults, for a test written with faultsTest (kybersql/test/helpers.ts), whose name says so, a Postgres older than the feature, an openssl command older than ML-DSA (3.5) for a certificate of it, a server without the preload for what only the preload does, or, before Postgres 16, for a timing a commit must wake the worker for, or Gear 2 / Rust proxy tests when their patched server or binary is absent. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
 allowed_skip='\(KYBER_FAULTS\) \([0-9.]+m?s\) # kyber was built without -DKYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built|the openssl command makes no ML-DSA keys before 3.5'
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
 [ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
+[ "$preload" = 1 ] || [ "$major" -ge 16 ] || allowed_skip="$allowed_skip|not preloaded, the worker finds a commit by looking every 10 ms"
 # A bound on the keys logical decoding's read sets learn from inserts, which the commit ring learns none of, and the groups an aggregate over joins keeps on logical decoding alone, whose moves and reads only there are counted.
 [ "${KYBER_CI_RING:-0}" = 1 ] && allowed_skip="$allowed_skip|the commit ring matches no read set by key|counted on logical decoding"
 # The build with faults planted runs every test written with faultsTest, which names it and skips it on a release build. A test that asked for the build itself ran nowhere unless its name happened to say so, as a test of a planted decoding error ran nowhere, broken, until 2026-12-13: a release build's skip of any other kind fails the run.
