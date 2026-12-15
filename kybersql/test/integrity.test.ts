@@ -23,6 +23,38 @@ test("a row's hash is FNV-1a 64 over its values, each with its length in front, 
   assert.notEqual(hex(rowHash(["ab", "c"])), hex(rowHash(["a", "bc"])));
 });
 
+test("a row's hash is the same as FNV-1a 64 computed in BigInt, on random rows", () => {
+  const encoder = new TextEncoder();
+  const fnv = (row: readonly (string | null)[]) => {
+    let h = 0xcbf29ce484222325n;
+    const take = (b: number) => (h = ((h ^ BigInt(b)) * 0x100000001b3n) & 0xffffffffffffffffn);
+    for (const v of row) {
+      const bytes = v === null ? undefined : encoder.encode(v);
+      const n = bytes ? bytes.length : 0xffffffff;
+      for (let i = 0; i < 4; i++) take((n >>> (8 * i)) & 0xff);
+      for (const b of bytes ?? []) take(b);
+    }
+    return h.toString(16).padStart(16, "0");
+  };
+  // Code units from every range the encoding treats apart: ASCII, two and three UTF-8 bytes, surrogates paired and lone.
+  const units = [0, 0x41, 0x7f, 0x80, 0xe9, 0x7ff, 0x800, 0x65e5, 0xd83c, 0xdf89, 0xd800, 0xdfff, 0xfffd, 0xffff];
+  let seed = 1;
+  const random = (n: number) => ((seed = (seed * 48271) % 0x7fffffff) % n);
+  const value = () => {
+    const kind = random(10);
+    if (kind === 0) return null;
+    // Lengths past 255 and 65,535 put bytes in the length's second and third.
+    const length = kind === 1 && random(40) === 0 ? 65_536 + random(1000) : kind === 1 ? 256 + random(500) : random(40);
+    let s = "";
+    for (let i = 0; i < length; i++) s += String.fromCharCode(random(4) ? 0x20 + random(0x5f) : units[random(units.length)]!);
+    return s;
+  };
+  for (let r = 0; r < 2000; r++) {
+    const row = Array.from({ length: random(6) }, value);
+    assert.equal(hex(rowHash(row)), fnv(row), JSON.stringify(row).slice(0, 200));
+  }
+});
+
 describe("the change stream", { skip }, () => {
   const sql = new Postgres(url!, { max: 4 });
   before(async () => {

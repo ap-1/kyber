@@ -17,53 +17,52 @@ export type Hash = [hi: number, lo: number];
 const encoder = new TextEncoder();
 let scratch = new Uint8Array(256);
 
-/** The hash being computed, as two unsigned 32-bit halves. */
-let hi = 0;
-let lo = 0;
-
-/** One byte into the hash: (hi, lo) XOR the byte, × (2^40 + 0x1b3) modulo 2^64; each product fits a double exactly. */
-function step(b: number): void {
-  lo = (lo ^ b) >>> 0;
-  const low = lo * 0x1b3;
-  hi = (hi * 0x1b3 + ((lo << 8) >>> 0) + Math.floor(low / 4294967296)) >>> 0;
-  lo = low >>> 0;
-}
-
-/** A length as four bytes, little-endian. */
-function length(n: number): void {
-  step(n & 0xff);
-  step((n >>> 8) & 0xff);
-  step((n >>> 16) & 0xff);
-  step((n >>> 24) & 0xff);
-}
-
-/** A row's hash: its values' text in order, each with its length in front; NULL its own marker. */
+/**
+ * A row's hash: its values' text in order, each with its length in front; NULL its own marker.
+ *
+ * FNV-1a 64 one byte at a time: the hash XOR the byte, × (2^40 + 0x1b3) modulo 2^64. The hash is kept as four 16-bit
+ * limbs, least significant first, in local variables, where each stays a small integer: a limb × 0x1b3, plus the limb two
+ * below shifted by 8 (the 2^40), plus a carry, fits 31 bits. A module's variables would hold numbers past 31 bits as heap
+ * objects, and halves of 32 bits need a division for the high product's carry; either costs two to four times as much.
+ */
 export function rowHash(row: readonly (string | null)[]): Hash {
-  hi = 0xcbf29ce4;
-  lo = 0x84222325;
-  for (const v of row) {
-    if (v === null) {
-      length(0xffffffff);
-      continue;
+  let h0 = 0x2325;
+  let h1 = 0x8422;
+  let h2 = 0x9ce4;
+  let h3 = 0xcbf2;
+  for (let k = 0; k < row.length; k++) {
+    const v = row[k]!;
+    let n: number;
+    let bytes: Uint8Array | undefined;
+    if (v === null) n = 0xffffffff;
+    else {
+      n = v.length;
+      for (let i = 0; i < v.length; i++)
+        if (v.charCodeAt(i) > 0x7f) {
+          if (scratch.length < v.length * 3) scratch = new Uint8Array(v.length * 3);
+          n = encoder.encodeInto(v, scratch).written;
+          bytes = scratch;
+          break;
+        }
     }
-    const n = v.length;
-    let ascii = true;
-    for (let i = 0; i < n; i++)
-      if (v.charCodeAt(i) > 0x7f) {
-        ascii = false;
-        break;
-      }
-    if (ascii) {
-      length(n);
-      for (let i = 0; i < n; i++) step(v.charCodeAt(i));
-    } else {
-      if (scratch.length < n * 3) scratch = new Uint8Array(n * 3);
-      const written = encoder.encodeInto(v, scratch).written;
-      length(written);
-      for (let i = 0; i < written; i++) step(scratch[i]!);
+    // The length's four bytes, little-endian, then the text's: ASCII as its UTF-16 units, any other as its UTF-8.
+    const end = v === null ? 0 : n;
+    for (let i = -4; i < end; i++) {
+      h0 ^= i < 0 ? (n >>> (8 * (i + 4))) & 0xff : bytes ? bytes[i]! : v!.charCodeAt(i);
+      const t0 = h0 * 0x1b3;
+      let t1 = h1 * 0x1b3;
+      let t2 = h2 * 0x1b3 + (h0 << 8);
+      let t3 = h3 * 0x1b3 + (h1 << 8);
+      t1 += t0 >>> 16;
+      h0 = t0 & 0xffff;
+      t2 += t1 >>> 16;
+      h1 = t1 & 0xffff;
+      t3 += t2 >>> 16;
+      h2 = t2 & 0xffff;
+      h3 = t3 & 0xffff;
     }
   }
-  return [hi, lo];
+  return [((h3 << 16) | h2) >>> 0, ((h1 << 16) | h0) >>> 0];
 }
 
 const hex = (h: Hash) => h[0].toString(16).padStart(8, "0") + h[1].toString(16).padStart(8, "0");
