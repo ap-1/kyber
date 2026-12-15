@@ -49,6 +49,50 @@ test("an await no delivery answers costs one trip cold and none once proofs come
   }
 });
 
+test("a proof the listener brings only after the next commit answers that commit's await", { skip }, async () => {
+  const db = new Postgres(url!, { max: 4 });
+  const asked: string[] = [];
+  let newest = 0n;
+  let held: Promise<void> | undefined;
+  let release = () => {};
+  try {
+    await db.query("drop table if exists progress_late");
+    await db.query("create table progress_late(id int primary key)");
+    let proofs = 0;
+    faults.progress = (n) => void ((newest = n), proofs++);
+    const live = await db.watch("select id from progress_late where id < 0");
+    const write = "insert into progress_late values ($1) returning pg_current_xact_id()::text as x";
+    faults.status = (x) => asked.push(x);
+    for (const until = Date.now() + 10_000; proofs === 0 && Date.now() < until; ) await sleep(5);
+    assert.ok(proofs > 0, "a first proof came");
+    const [first] = await db.query<{ x: string }>(write, [1]);
+    // The listener, which has read again since the first result, reads after the first await only once the second commit
+    // is decoded: its first proof since covers that commit.
+    held = new Promise((resolve) => (release = resolve));
+    faults.listen = () => held ?? Promise.resolve();
+    await live.awaitTxId(first!.x);
+    assert.ok(asked.length <= 1, `the first await asked ${asked.length} times`);
+    asked.length = 0;
+    const [second] = await db.query<{ x: string }>(write, [2]);
+    await live.sync();
+    held = undefined;
+    release();
+    for (const until = Date.now() + 10_000; newest < BigInt(second!.x) && Date.now() < until; ) await sleep(5);
+    assert.ok(newest >= BigInt(second!.x), "a proof of the second commit came");
+    faults.proofWaitMs = 5_000;
+    await live.awaitTxId(second!.x);
+    assert.deepEqual(asked, [], "the proof answered the second await");
+    await live.close();
+  } finally {
+    release();
+    faults.listen = undefined;
+    faults.progress = undefined;
+    faults.status = undefined;
+    faults.proofWaitMs = undefined;
+    await db.end();
+  }
+});
+
 test("each writer sees its own commit through a shared result during DDL and asynchronous writes", { skip }, async () => {
   const db = new Postgres(url!, { max: 8, connection: { synchronous_commit: "off" } });
   try {

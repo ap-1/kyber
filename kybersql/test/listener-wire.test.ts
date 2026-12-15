@@ -104,7 +104,7 @@ async function waitFor(what: string, check: () => boolean | Promise<boolean>, ms
   }
 }
 
-test("the listener prepares its read once, and asks for proofs only once an await waits on it", { skip }, async () => {
+test("the listener prepares its read once, and past placing a live query asks for proofs only once an await waits", { skip }, async () => {
   const capture = await wire(url!);
   const db = new Postgres(capture.url, { max: 2 });
   let proofs = 0;
@@ -117,8 +117,13 @@ test("the listener prepares its read once, and asks for proofs only once an awai
     const live = await db.watch<{ id: number; n: number }>("select id, n from wire_reads order by id");
     const reader = new Reader(live);
     await reader.next();
-    // It asks until the worker has sent one, which shows it sends them.
+    // It asks until the worker has sent one, which shows it sends them, and for one after a first result it read with none,
+    // which places its live query: by the second change's data at the latest.
     await waitFor("a first proof", () => proofs > 0);
+    for (const n of [-2, -1]) {
+      await db.query("update wire_reads set n = $1 where id = 1", [n]);
+      assert.deepEqual((await reader.next()).value, [{ id: 1, n }]);
+    }
     const listener = listenerOf(capture.sockets);
     const quiet = listener.length;
     for (let n = 1; n <= 10; n++) {

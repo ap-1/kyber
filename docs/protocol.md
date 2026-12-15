@@ -254,7 +254,7 @@ The worker holds the new live query until the standby has replayed that far, so 
 
 ## Proofs
 
-Proofs are optional: a client can leave them out and still deliver every result correctly. A proof rides on every reply that asks for one, so kybersql asks only once an await has waited. Until then it passes the largest serial, `-1 - ((2^62 - 1) << 1)`: no proof is newer, and an await's nudge still returns the read.
+Proofs are optional: a client can leave them out and still deliver every result correctly. A proof rides on every reply that asks for one, so kybersql asks only once an await has waited. Until then it passes the largest serial, `-1 - ((2^62 - 1) << 1)`: no proof is newer, and an await's nudge still returns the read. It also asks, woken, after a first result that came with no proof, until a proof places that live query.
 
 A proof says which recent commits every result on the channel shows, so an `awaitTxId()` costs no trip. A client asks for proofs by passing `-1 - (serial << 1 | wake)` as `for_sub`, with no `until_lsn`. `serial` is the newest proof it holds, and with `wake` set the call returns for the next one. A proof arrives on sub `-1`, after the read's bodies:
 
@@ -262,4 +262,4 @@ A proof says which recent commits every result on the channel shows, so an `awai
 {"serial":"…","newest":"…","mask":"…","epoch":"…","told":…,"except":["<sub>",…]}
 ```
 
-Bit `i` of `mask` says the commit of transaction `newest − i` is shown in every subscription's results but those in `except`. It counts for a subscription only from the first proof newer than the one the client held when that subscription's first result arrived. [Catching up](design.md#catching-up) has the rules.
+Bit `i` of `mask` says the commit of transaction `newest − i` is shown in every subscription's results but those in `except`. It counts for a subscription only from the first proof newer than the one the client held when that subscription's first result arrived, on a read that asked for proofs. A first result that came on a read that asked for none places its subscription at the first proof a later read brings, and only proofs newer than that one count. [Catching up](design.md#catching-up) has the rules.
