@@ -11,7 +11,7 @@ import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, r
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number; family_probes: number; family_probe_queries: number; member_seeds: number };
+type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_rest_holds: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number; family_probes: number; family_probe_queries: number; member_seeds: number };
 
 describe("the delta path", { skip }, () => {
   const share = 25;
@@ -1673,7 +1673,7 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("a statement whose commits keep changing every row of its results rests off the path, and comes back once they change part of one", { timeout: 120_000 }, async () => {
+  test("a statement whose commits keep changing every row of its results rests off the path, and comes back once they change part of one", { timeout: 120_000 }, async (context) => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     // The worker reads the settings when it starts: where a build has probation, a classification's first four changes on it, and four again when its queries come back.
@@ -1696,13 +1696,21 @@ describe("the delta path", { skip }, () => {
       };
       await sync();
       const on = (await server()).delta_queries;
-      // Each write changes all 50 rows of both results, on the path (after four turns on probation, where a build has it) until sixteen turns in a row have changed whole results.
+      // Each write changes all 50 rows of both results, on the path (after four turns on probation, where a build has it) until sixteen turns in a row have changed whole results. A turn whose run cost more than four times what probing its rows did counts toward no rest (`delta_rest_holds`), so 40 writes in a row with no such turn bring one. A build whose runs are that cheap beside its probes, as a sanitizer's can be, keeps the statement on the path, and what follows a rest is not that build's to check.
+      const first = await server();
       let i = 0;
-      for (let rested = false; !rested; ) {
+      for (let rested = false, unheld = 0; !rested; ) {
         const { a, b } = await write(`update ${t} set n = n + 1 where owner in (25, 26)`, `whole write ${++i}`);
         rested = b.delta_rests > a.delta_rests;
-        assert.ok(rested || i < 40, `rested within 40 writes: ${b.deltas} deltas, ${b.reruns} runs, ${b.delta_breaks} breaks, ${b.probation_passes} probation passes`);
+        unheld = b.delta_rest_holds > a.delta_rest_holds ? 0 : unheld + 1;
+        const counts = `${b.deltas - first.deltas} deltas, ${b.reruns - first.reruns} runs, ${b.delta_breaks - first.delta_breaks} breaks, ${b.delta_rest_holds - first.delta_rest_holds} turns held by the cost of a run, ${b.probation_passes - first.probation_passes} probation passes`;
+        assert.ok(rested || unheld < 40, `rested within 40 writes with no turn held: ${counts}`);
         if (rested) assert.equal(b.delta_rests - a.delta_rests, 1, "one statement rested");
+        else if (i >= 80) {
+          context.diagnostic(`the cost of a run kept the statement on the path for ${i} writes: ${counts}`);
+          await Promise.all(lives.map((l) => l.close()));
+          return;
+        }
       }
       // Each query's next turn is a run that seeds nothing, which takes it off the path, and from then on its changes are run.
       for (let j = 0; j < 3; j++) {

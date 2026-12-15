@@ -383,6 +383,7 @@ typedef struct KyberDb
 	int32		ndelta;			/* queries on the delta path */
 	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
 	uint64		delta_rests;	/* times a statement's queries left the path because its commits kept changing whole results */
+	uint64		delta_rest_holds;	/* turns that changed a whole result and did not count toward a rest, a run costing more than probing (weigh_whole_turn) */
 	uint64		delta_returns;	/* and came back to it */
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
@@ -416,7 +417,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 12
+#define KYBER_SHARED_VERSION 13
 
 typedef struct KyberShared
 {
@@ -742,6 +743,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->ndelta = 0;
 	db->delta_breaks = 0;
 	db->delta_rests = 0;
+	db->delta_rest_holds = 0;
 	db->delta_returns = 0;
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
@@ -2292,11 +2294,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT "",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"classifications\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"gap_waits\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_rest_holds\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"classifications\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"gap_waits\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.parallel_runs, copy.families, copy.family_queries, copy.family_probes, copy.family_probe_queries, copy.nplans,
-					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations, copy.classifications,
+					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_rest_holds, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations, copy.classifications,
 					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, copy.turns, (int) copy.pass_gap_ms, copy.gap_waits,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
@@ -4026,6 +4028,7 @@ static double run_wait_ms = 0;
 static int	on_path = 0;
 static uint64 delta_breaks = 0;
 static uint64 delta_rests = 0;
+static uint64 delta_rest_holds = 0;
 static uint64 delta_returns = 0;
 static uint64 delta_checks = 0;
 static uint64 delta_mismatches = 0;
@@ -12855,6 +12858,7 @@ weigh_whole_turn(LiveQuery *q, int had, int gone)
 		return;
 	if (d->run_least > REST_RUN_PROBES * had * d->change_cost)
 	{
+		delta_rest_holds++;
 		if (!d->run_least_cold)
 			k->whole_turns = 0;
 		else if (kept_plan_may_warm(k))
@@ -19148,6 +19152,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->ndelta = on_path;
 	my_db->delta_breaks = delta_breaks;
 	my_db->delta_rests = delta_rests;
+	my_db->delta_rest_holds = delta_rest_holds;
 	my_db->delta_returns = delta_returns;
 	my_db->delta_checks = delta_checks;
 	my_db->delta_mismatches = delta_mismatches;

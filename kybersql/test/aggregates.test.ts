@@ -83,8 +83,8 @@ function database(name: string, settings: Record<string, string | number>) {
       await (i > 0 && again ? again : write)();
       await live.sync({ timeout: 20_000 });
       const b = await server();
-      // An invalidation, or the breaker on a loaded machine, sent the write to a run: what it cost says nothing of the path (steady).
-      if ((b.delta_revalidations !== a.delta_revalidations || b.delta_breaks !== a.delta_breaks) && (!again || i === 4)) here.unsettled++;
+      // An invalidation, or the breaker on a loaded machine, sent the write to a run; or reads of groups not held had cost what reading every group at once does, as they soon do where a run is cheap beside them, and the write's turn was that read (a whole fold), which counts neither a group's read nor its move: what it cost says nothing of the path (steady).
+      if ((b.delta_revalidations !== a.delta_revalidations || b.delta_breaks !== a.delta_breaks || b.whole_folds !== a.whole_folds) && (!again || i === 4)) here.unsettled++;
       if (b.delta_revalidations === a.delta_revalidations || !again || i === 4)
         return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes, kept: b.maintained - a.maintained, folds: b.folds - a.folds, seeds: b.member_seeds - a.member_seeds };
     }
