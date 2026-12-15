@@ -41,7 +41,7 @@ console.table([...groups.values()].map(({ mode, load, runs, offered, writes, dur
   const { p50, p95, p99 } = percentiles(send);
   return {
     mode, load, runs, offered, writes, seen: send.length,
-    "seen/s": load === "isolated" ? "-" : (send.length * 1000 / duration).toFixed(2),
+    "updates/s": load === "isolated" ? "-" : (send.length * 1000 / duration).toFixed(2),
     "range/s": load === "isolated" ? "-" : [Math.min(...rates), Math.max(...rates)].map(Math.round).join("-"),
     "fresh frames/s": seconds && seconds * load === offered ? (frames / seconds).toFixed(2) : "-",
     p50: p50.toFixed(2), p95: p95.toFixed(2), p99: p99.toFixed(2),

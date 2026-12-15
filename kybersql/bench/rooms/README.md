@@ -173,7 +173,7 @@ The summary pools samples across runs. Keep local and remote runs in separate fi
 | Column | Measurement |
 | --- | --- |
 | `offered`, `writes`, `seen` | Scheduled writes, writes issued and distinct versions observed. The writer skips a slot if a whole interval has passed or 64 writes still await replies. |
-| `seen/s` | Distinct versions per second, including time to drain outstanding work. Serial measures completed round trips with one write in flight, not maximum throughput. |
+| `updates/s` | Distinct versions received per second, including time to drain outstanding work. Serial measures completed round trips with one write in flight, not maximum throughput. |
 | `p50`, `p95`, `p99` | Milliseconds from submission to observation for delivered versions only. |
 | `ackP50` | Median milliseconds from the writer's reply to observation. This is not a server commit timestamp. |
 | Deadline percentages | Fraction of all offered writes visible within 1/60 second or 50 ms of their scheduled time. Unsent and skipped versions miss the deadline. |

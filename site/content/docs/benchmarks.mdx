@@ -13,18 +13,19 @@ order by score desc, id
 limit 10
 ```
 
-## Leaderboard latency
+## Leaderboard latency and updates per second
 
-On this query, **Kyber updated the board 9× faster than self-hosted Convex** at the median. Supabase Broadcast came close to Kyber and had a lower p95.
+On this query, **Kyber updated the board 9× faster than self-hosted Convex** at the median. Supabase Broadcast delivered the most updates per second.
 
-| Self-hosted system | Median (ms) | p95 (ms) | Median / Kyber |
+| Self-hosted system | Median latency (ms) | p95 latency (ms) | Best updates/s |
 | --- | ---: | ---: | ---: |
-| Kyber | **1.55** | 15.69 | 1× |
-| Supabase Broadcast | 2.03 | **13.47** | 1.3× |
-| Convex | 14.05 | 72.85 | **9.0×** |
-| Supabase Postgres Changes (idle) | 490.44 | 504.97 | 316× |
+| Kyber | **1.55** | 15.69 | 858 |
+| Supabase Broadcast | 2.03 | **13.47** | **1,222** |
+| Convex | 14.05 | 72.85 | 99 |
+| Supabase Postgres Changes | 490.44 | 504.97 | 818 |
 
-The clock starts when one client submits the write and stops when another has the correct ten players in order. We pooled 90 writes per system on the same machine, pausing 20 ms between updates. Across the three runs, Kyber's median ranged from 1.29 to 2.68 ms and Convex's from 10.77 to 19.24 ms.
+- **Latency:** One client sends a write. The clock stops when another client has the correct top ten in order. This includes the write itself. We measured 90 writes per system with a 20 ms pause between updates.
+- **Updates/s:** In a separate test, the writer keeps sending without waiting for the reader. We count how many different, correct boards the reader receives per second and report the best rate we observed.
 
 **Why the last row is different:** our self-hosted Postgres Changes service [polls less often when idle](https://github.com/supabase/realtime/blob/v2.143.4/lib/extensions/postgres_cdc_rls/replication_poller.ex#L196-L209). The pause often put the next write just after a poll. This result doesn't describe Broadcast or a busy feed.
 
@@ -48,15 +49,15 @@ How many different boards did the second client see per second as the writer spe
 | 1,920 | **857.96** | **1,221.63** | **817.85** | 92.05 |
 | Best rate: Kyber / system | 1× | 0.70× | 1.05× | **8.64×** |
 
-**Broadcast delivered the most updates.** The last row compares the highest rates in this sweep, not capacity limits. The writer and reader shared CPU time with the servers, so delays in either client affect the results.
+The last row compares the highest rates in this sweep, not capacity limits. The writer and reader shared CPU time with the servers, so delays in either client affect the results.
 
 The writer skips a slot if it falls a full interval behind or already has 64 writes in flight. Kyber can skip intermediate states. At 1,920/s, it issued 18,143 writes out of 23,040 scheduled and delivered 10,305 distinct boards. Every measured run reached the correct final board.
 
 ## One write at a time
 
-If the writer waits for both the acknowledgement and the new board before writing again, every version has to arrive.
+How many updates can the reader receive each second if the writer waits for both the database reply and the new board before writing again?
 
-| System | Cycles/s | Range across runs | Kyber / system |
+| System | Updates/s with waiting | Range across runs | Kyber / system |
 | --- | ---: | ---: | ---: |
 | Kyber | **929** | 463–1,624 | 1× |
 | Broadcast | 787 | 709–890 | 1.18× |
@@ -74,7 +75,7 @@ At 60 scheduled writes per second, how often could a screen show a new board?
 | Convex | 50.0 | 61.3% |
 | Postgres Changes | 2.7 | 3.1% |
 
-Multiple results in one frame count once. The percentage is the share of all scheduled writes that arrived within one frame of their due time. We timed JavaScript callbacks, not browser paints.
+Ten results in one frame count as ten updates but only one frame with new data. The percentage is the share of all scheduled writes that arrived within one frame of their due time. We timed JavaScript callbacks, not browser paints.
 
 ## Single counter
 
@@ -120,5 +121,6 @@ The [benchmark directory](https://github.com/reylosql/kyber/tree/main/kybersql/b
 
 - **Setup:** Each run verifies the initial result and completes eight warmups. Both clients use one monotonic clock. The timer excludes setup, optimistic updates and rendering.
 - **Order:** We rotated the systems and rates across three runs. Each leaderboard run has 30 isolated writes, four seconds of sequential writes and four seconds at each scheduled rate.
+- **Variation:** Across those runs, Kyber's median leaderboard latency ranged from 1.29 to 2.68 ms and Convex's from 10.77 to 19.24 ms.
 - **Calculations:** We pool observations for nearest-rank percentiles. We divide total deliveries by total elapsed time, including the wait for outstanding writes and the last result.
 - **Incomplete runs:** A preliminary Postgres Changes run timed out on its first write. A Broadcast connection and a separate readiness check failed before measurement. The tables cover the three complete runs per system.
