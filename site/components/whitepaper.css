@@ -362,41 +362,44 @@
   content: '\200b';
 }
 
-/* ── Callouts (<Callout>, matching docs-kit) ── */
+/* ── Callouts (<Callout>, understated editorial aside subordinate to body prose) ── */
 .wp-prose .dk-callout {
-  margin: 1.5rem 0;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 10px;
-  background: var(--color-fd-card);
-  overflow: hidden;
+  margin: 1.25rem 0;
+  padding: 0.125rem 0 0.125rem 1rem;
+  border: 0;
+  border-left: 2px solid color-mix(in oklab, var(--color-fd-border) 90%, transparent);
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
 }
 
 .wp-prose .dk-callout-head {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  min-height: 2.375rem;
-  padding: 0.4375rem 1rem;
-  border-bottom: 1px solid var(--color-fd-border);
-  background: color-mix(in oklab, var(--color-fd-foreground) 4%, var(--color-fd-card));
-  font-size: 0.84375rem;
-  font-weight: 600;
-  line-height: 1.25rem;
-  color: var(--color-fd-headings);
+  gap: 0.4rem;
+  min-height: 0;
+  padding: 0 0 0.25rem;
+  border-bottom: 0;
+  background: transparent;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
 }
 
 .wp-prose .dk-callout-head svg {
   flex: none;
-  width: 1rem;
-  height: 1rem;
-  color: var(--color-fd-primary);
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.72;
 }
 
 .wp-prose .dk-callout-body {
-  padding: 0.875rem 1.125rem 1rem;
-  font-size: 0.84375rem;
-  line-height: 1.68;
-  color: color-mix(in srgb, var(--color-fd-foreground) 76%, var(--color-fd-background));
+  padding: 0;
+  font-size: 0.8125rem;
+  line-height: 1.62;
+  color: var(--color-fd-muted-foreground);
 }
 
 .wp-prose .dk-callout-body > :first-child {

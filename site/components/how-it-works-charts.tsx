@@ -1,6 +1,7 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
 import './how-it-works-charts.css';
 import { useTapNote } from './tap-note';
+import { wordmark } from './wordmark';
 
 interface CurvePoint {
   x: number;
@@ -247,9 +248,20 @@ export function ArchitectureDiagram() {
 
           {/* Inner boundary: kyber extension nested inside Postgres */}
           <rect x="220" y="38" width="420" height="170" rx="9" className="kh-svg-ext" />
-          <text x="234" y="56" className="kh-svg-group-label">
-            kyber extension
-          </text>
+          <svg
+            x="234"
+            y="45.5"
+            width="60.7"
+            height="13.5"
+            viewBox={wordmark.viewBox}
+            fill="currentColor"
+            className="kh-svg-wordmark"
+            aria-label="Kyber"
+          >
+            <path className="kyber-mark-light" d={wordmark.mark} />
+            <path className="kyber-mark-dark" d={wordmark.markDark} />
+            <path transform={wordmark.wordTransform} d={wordmark.word} />
+          </svg>
 
           {/* App Server (outside Postgres) */}
           <rect x="6" y="96" width="120" height="74" rx="8" className="kh-svg-box" />
@@ -355,9 +367,20 @@ export function ArchitectureDiagram() {
           </text>
 
           <rect x="12" y="136" width="276" height="288" rx="9" className="kh-svg-ext" />
-          <text x="24" y="154" className="kh-svg-group-label">
-            kyber extension
-          </text>
+          <svg
+            x="24"
+            y="144"
+            width="60.7"
+            height="13.5"
+            viewBox={wordmark.viewBox}
+            fill="currentColor"
+            className="kh-svg-wordmark"
+            aria-label="Kyber"
+          >
+            <path className="kyber-mark-light" d={wordmark.mark} />
+            <path className="kyber-mark-dark" d={wordmark.markDark} />
+            <path transform={wordmark.wordTransform} d={wordmark.word} />
+          </svg>
 
           <rect x="60" y="6" width="180" height="72" rx="8" className="kh-svg-box" />
           <text x="150" y="33" textAnchor="middle" className="kh-svg-title">

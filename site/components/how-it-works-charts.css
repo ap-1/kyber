@@ -394,6 +394,16 @@
   font-weight: 600;
 }
 
+.kh-svg-wordmark {
+  color: var(--color-fd-primary);
+  overflow: visible;
+}
+
+.dark .kh-svg-wordmark {
+  color: #e2c6ff;
+  filter: drop-shadow(0 0 8px rgb(153 51 255 / 0.55));
+}
+
 .kh-svg-edge {
   stroke: var(--color-fd-muted-foreground);
   stroke-width: 1.4;
