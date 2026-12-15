@@ -23,7 +23,7 @@ const NEWS = {
   title: 'Introducing Kyber — A reactivity engine for live queries in Postgres',
 };
 
-const HERO_TAGLINE = 'An in-database reactivity engine and extension for live queries in Postgres';
+const HERO_TAGLINE = 'An in-database reactivity extension for live queries in Postgres';
 
 type InstallMethod = {
   label: string;
