@@ -69,22 +69,49 @@ export const UNKNOWN = 705;
 
 /**
  * Runs an internal statement unnamed. The server resolves each parameter's type and returns every column as text.
- * `named` prepares it once on its connection where the client prepares statements, for one a connection of its own
- * runs over and over: each later run is a Bind and an Execute, with no parse and no description of its columns.
+ * `named` prepares it once on its connection where the client prepares statements, for one kybersql sends over and over
+ * on the same connections (the listener's read at every delivery, an await's): each later run is a Bind and an Execute,
+ * with no parse, analysis, plan or description of its columns. postgres.js names it only where the client's `prepare`
+ * allows, and `prepare: false` is the setting for a pooler that cannot keep a statement. Its parameters are kyber's own
+ * functions' arguments, which no migration of the caller's tables retypes as it can a caller's write's: it is a read in
+ * `prepareWrites`'s sense, as is any statement that calls a function.
+ *
+ * A named statement can stop fitting its connection, and the server refuses it at Bind, before it runs: it has no such
+ * statement (26000), after a DISCARD ALL or DEALLOCATE ALL on the session, or a pooler that gave the connection another
+ * backend; or a function it calls now returns another row type (0A000, from RevalidateCachedQuery), after kyber was
+ * updated, or dropped and created again. postgres.js prepares it again and reruns it itself where it can (nothing else in
+ * flight on the connection, outside a transaction). Where it cannot, it reports the error, and so it does where it
+ * describes the statement again and finds the same column types, keeping the refused statement, which the server would
+ * then refuse at every run on that connection. Either way the statement runs again here, once, unnamed, which no cached
+ * plan can refuse, and since the refusal came before it ran, it runs once in all. A refused plan also has its text named
+ * afresh from then on, with a comment that counts the refusals, so that no connection uses the refused statement again;
+ * after a 26000 postgres.js has dropped the statement, and prepares it at the next run.
  */
 export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false, named = false): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
+  const refused = named ? refusals.get(statement) : undefined;
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = h.unsafe(statement, args, named ? NAMED : UNNAMED).values().parsers(asText);
+    q = h.unsafe(refused ? `${statement}\n-- ${refused}` : statement, args, named ? NAMED : UNNAMED).values().parsers(asText);
   } catch (e) {
     return Promise.reject(translate(e));
   }
-  return q.then(result<(string | null)[]>, rethrow);
+  if (!named) return q.then(result<(string | null)[]>, rethrow);
+  return q.then(result<(string | null)[]>, (e: unknown) => {
+    const { code, routine, where } = e as { code?: string; routine?: string; where?: string };
+    // An error with a `where` came from a statement nested in this one, which may have run for a while: it stands.
+    if (where || !(code === "26000" || (code === "0A000" && routine === "RevalidateCachedQuery"))) return rethrow(e);
+    // Counted once for each text refused: the runs already in flight under it may be refused too.
+    if (code === "0A000" && refusals.get(statement) === refused) refusals.set(statement, (refused ?? 0) + 1);
+    return execute(h, statement, params, shared);
+  });
 }
+
+/** How many times the server refused a plan of each text `execute` names: a few internal statements, each refused once per catalog change at most. */
+const refusals = new Map<string, number>();
 
 /** An identity a statement runs as: a role, and settings, as `set_config`'s names and values, the role first; the statement that sets them, and its parameters. */
 export interface As {

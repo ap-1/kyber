@@ -1,90 +1,11 @@
 import assert from "node:assert/strict";
-import net from "node:net";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { liveSkip, Reader, sleep } from "./helpers.ts";
+import { liveSkip, type Message, Reader, sleep, wire } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
-
-interface Message {
-  type: string;
-  /** A DataRow's values, or a RowDescription's column names. */
-  cols?: (string | null)[];
-}
-
-/** A proxy in front of the test server that records what each connection reads from it, message by message. */
-async function wire(target: string): Promise<{ url: string; sockets: Message[][]; close(): Promise<void> }> {
-  const sockets: Message[][] = [];
-  const open = new Set<net.Socket>();
-  const to = new URL(target);
-  const server = net.createServer({ noDelay: true }, (client) => {
-    const messages: Message[] = [];
-    sockets.push(messages);
-    const upstream = net.connect({ port: Number(to.port || 5432), host: to.hostname, noDelay: true });
-    for (const s of [client, upstream]) {
-      open.add(s);
-      s.on("error", () => {});
-      s.on("close", () => {
-        open.delete(s);
-        client.destroy();
-        upstream.destroy();
-      });
-    }
-    client.pipe(upstream);
-    let buf = Buffer.alloc(0);
-    let first = true;
-    upstream.on("data", (chunk: Buffer) => {
-      client.write(chunk);
-      buf = Buffer.concat([buf, chunk]);
-      // A refused SSLRequest is answered with one byte.
-      if (first && buf[0] === 0x4e) buf = buf.subarray(1);
-      first = false;
-      while (buf.length >= 5 && buf.length >= buf.readInt32BE(1) + 1) {
-        const end = buf.readInt32BE(1) + 1;
-        const type = String.fromCharCode(buf[0]!);
-        const body = buf.subarray(5, end);
-        messages.push(type === "D" ? { type, cols: values(body) } : type === "T" ? { type, cols: names(body) } : { type });
-        buf = buf.subarray(end);
-      }
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = new URL(target);
-  url.hostname = "127.0.0.1";
-  url.port = String((server.address() as net.AddressInfo).port);
-  return {
-    url: url.href,
-    sockets,
-    close: () => {
-      for (const s of open) s.destroy();
-      return new Promise((resolve) => server.close(() => resolve()));
-    },
-  };
-}
-
-function values(body: Buffer): (string | null)[] {
-  const out: (string | null)[] = [];
-  let at = 2;
-  for (let i = body.readUInt16BE(0); i > 0; i--) {
-    const length = body.readInt32BE(at);
-    at += 4;
-    out.push(length < 0 ? null : body.subarray(at, (at += length)).toString());
-  }
-  return out;
-}
-
-function names(body: Buffer): string[] {
-  const out: string[] = [];
-  let at = 2;
-  for (let i = body.readUInt16BE(0); i > 0; i--) {
-    const end = body.indexOf(0, at);
-    out.push(body.subarray(at, end).toString());
-    at = end + 1 + 18;
-  }
-  return out;
-}
 
 const isRead = (m: Message) => m.type === "T" && m.cols!.join() === "seq,sub,body";
 const isProof = (m: Message) => m.type === "D" && m.cols![1] === "-1" && m.cols![2]!.startsWith('{"serial"');
