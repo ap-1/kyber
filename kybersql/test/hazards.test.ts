@@ -132,8 +132,10 @@ describe("the delta path's hazards", { skip }, () => {
     const b = await server();
     const runs = b.reruns - a.reruns;
     // Each write moves one row's partner, which its probe reads by key: a probe answers it, or a run once the probes' additions pass the bound, a hundred probes at least after the last.
+    // More runs than that say which way they came: the breaker, a check or a revalidation, a rest, or none of these (15 once on the commit ring, in CI).
+    const besides = { breaks: b.delta_breaks - a.delta_breaks, checks: b.delta_checks - a.delta_checks, revalidations: b.delta_revalidations - a.delta_revalidations, rests: b.delta_rests - a.delta_rests, probes: b.probes - a.probes };
     assert.ok(runs >= 1, "a run took what the probes added anew");
-    assert.ok(runs <= writes / 100, `${runs} runs`);
+    assert.ok(runs <= writes / 100, `${runs} runs ${JSON.stringify(besides)}`);
     assert.ok(b.deltas - a.deltas >= writes - runs, `${b.deltas - a.deltas} of ${writes} by the path`);
     assert.equal(live.repairCount, 0);
     await live.close();
