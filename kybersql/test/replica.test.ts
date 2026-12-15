@@ -632,6 +632,86 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("on a standby that lags, a first result shows every commit made before it was asked for: a table made just then, the client's own write and another client's", { timeout: 60_000 }, async () => {
+    const delay = (value: string) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", `alter system set recovery_min_apply_delay = '${value}'`, "-c", "select pg_reload_conf()");
+    delay("500ms");
+    try {
+      const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+      // Asked for at once, its first run would not find the table, which the standby has yet to replay.
+      await sql.query("create table lagged (id int primary key, title text not null)");
+      const empty = await sql.watch<{ id: number; title: string }>("select id, title from lagged order by id", [], { key: (r) => r.id });
+      assert.deepEqual(empty.data, []);
+      await sql.query("insert into lagged values (1, 'its own')");
+      const t0 = Date.now();
+      const own = await sql.watch<{ id: number; title: string }>("select id, title from lagged where id > 0 order by id", [], { key: (r) => r.id });
+      assert.deepEqual(own.data, [{ id: 1, title: "its own" }]);
+      assert.ok(Date.now() - t0 >= 300, `the first result waited for replay: ${Date.now() - t0} ms`);
+      await primary.query("insert into lagged values (2, 'another client')");
+      const other = await sql.watch<{ id: number; title: string }>("select id, title from lagged where id < 100 order by id", [], { key: (r) => r.id });
+      assert.deepEqual(other.data.map((r) => r.id), [1, 2]);
+      for (const live of [empty, own, other]) await live.close();
+      await sql.end();
+    } finally {
+      delay("0");
+    }
+  });
+
+  test("on a standby whose replay is paused, a live query asked for after a commit it has not replayed is refused after 10 s, saying how far replay got", { timeout: 60_000 }, async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    // The worker is up, so the wait is for replay alone.
+    const warm = await sql.watch<{ id: number }>("select id from items where id = 6");
+    await standby.query("select pg_wal_replay_pause()");
+    try {
+      await sql.query("update items set title = 'not replayed' where id = 16");
+      const t0 = Date.now();
+      await assert.rejects(
+        sql.watch<{ title: string }>("select title from items where id = 16"),
+        /this standby has replayed the WAL to [0-9A-F]+\/[0-9A-F]+, short of [0-9A-F]+\/[0-9A-F]+, where the primary was when the live query was asked for, and got no further in 10000 ms/,
+      );
+      assert.ok(Date.now() - t0 >= 9_500, `refused after ${Date.now() - t0} ms`);
+    } finally {
+      await standby.query("select pg_wal_replay_resume()");
+    }
+    const live = await sql.watch<{ title: string }>("select title from items where id = 16");
+    assert.deepEqual(live.data, [{ title: "not replayed" }]);
+    await live.close();
+    await warm.close();
+    await sql.end();
+  });
+
+  test("kyber.subscribe_after on a standby: a subscription dropped while it waits for replay never starts, and one that waits too long is refused once", { timeout: 60_000 }, async () => {
+    const sql = client(primaryUrl, { max: 2, watchUrl: standbyUrl });
+    const warm = await sql.watch<{ id: number }>("select id from items where id = 6");
+    const channel = "7700000031";
+    // As a client sets it, in the statement that subscribes: a position replay will not reach.
+    const subscribe = async (query: string) =>
+      ((await standby.query<{ id: string; epoch: string }>(
+        "with ready as materialized (select pg_catalog.set_config('kyber.subscribe_after', 'FFFFFFFF/0', true) as after) select id::text, epoch::text from ready, lateral kyber.subscribe($1, $2)",
+        [channel, query],
+      )) as [{ id: string; epoch: string }])[0];
+    const waits = await subscribe("select 1 as waits");
+    const dropped = await subscribe("select 2 as dropped");
+    await standby.query("select kyber.unsubscribe($1)", [dropped.id]);
+    const t0 = Date.now();
+    const seen: { seq: string; sub: string; body: string }[] = [];
+    let after = "0";
+    const read = async (wait: number) => {
+      const rows = await standby.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [channel, after, String(wait), waits.epoch]);
+      if (rows.length) after = rows.at(-1)!.seq;
+      seen.push(...rows);
+    };
+    while (!seen.some((r) => r.sub === waits.id) && Date.now() - t0 < 30_000) await read(1000);
+    assert.ok(Date.now() - t0 >= 9_000, `refused after ${Date.now() - t0} ms`);
+    const body = JSON.parse(seen.find((r) => r.sub === waits.id)!.body) as { error: string; code: string };
+    assert.match(body.error, /short of FFFFFFFF\/0, where the primary was when the live query was asked for, and got no further in 10000 ms/);
+    assert.equal(body.code, "55000");
+    await read(500);
+    assert.deepEqual(seen.filter((r) => r.sub === dropped.id), [], "the dropped one neither ran nor was refused");
+    assert.equal(seen.filter((r) => r.sub === waits.id).length, 1);
+    await warm.close();
+    await sql.end();
+  });
+
   test("a first result arrives while a transaction is open on the primary, and that transaction's commit reaches it", async () => {
     // A standby's snapshot keeps xids in progress elsewhere than a primary's: a run it does not show must not count as having shown it.
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });

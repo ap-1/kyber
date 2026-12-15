@@ -1067,6 +1067,8 @@ typedef struct KyberRequest
 	bool		drop;
 	int32		nparams;
 	int32		nsettings;
+	XLogRecPtr	after;			/* on a standby, where replay must be before its first run: where the primary was when the client asked (kyber.subscribe_after); InvalidXLogRecPtr for anywhere */
+	TimestampTz asked;			/* when it was asked for: it waits SUBSCRIBE_AFTER_MS at most for replay to reach `after` */
 	Size		size;
 	char		data[FLEXIBLE_ARRAY_MEMBER];	/* the query, then each parameter and setting: 'n', or 'v' and its text */
 } KyberRequest;
@@ -1259,7 +1261,7 @@ names_setting(Datum array, bool isnull, const char *name)
 
 /* Keeps a request for the end of this transaction. */
 static void
-request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, const char *query, Datum params, bool noparams, Datum settings, bool nosettings)
+request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, const char *query, Datum params, bool noparams, Datum settings, bool nosettings, XLogRecPtr after)
 {
 	static bool registered = false;
 	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
@@ -1303,6 +1305,8 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 	r->rerun_timeout = role_given("kyber.rerun_timeout") ? kyber_rerun_timeout : 0;
 	r->rerun_share = role_given("kyber.rerun_max_share") ? kyber_rerun_max_share : 0;
 	r->drop = drop;
+	r->after = after;
+	r->asked = GetCurrentTimestamp();
 	r->nparams = nparams;
 	r->nsettings = nsettings;
 	r->size = data.len;
@@ -1354,6 +1358,31 @@ refuse_waiting_on_self(void)
 				 errhint("Commit first, or call kyber.subscribe outside this transaction.")));
 }
 
+/* How long a live query asked for on a standby waits for replay to reach kyber.subscribe_after, before it is refused. */
+#define SUBSCRIBE_AFTER_MS 10000
+
+/*
+ * On a standby, kyber.subscribe_after: where the primary was when the client asked for the live query,
+ * which its first result must follow. On a primary, or where it is not set, InvalidXLogRecPtr.
+ */
+static XLogRecPtr
+subscribe_after(void)
+{
+	if (!RecoveryInProgress() || kyber_subscribe_after == NULL || kyber_subscribe_after[0] == '\0')
+		return InvalidXLogRecPtr;
+	return DatumGetLSN(DirectFunctionCall1(pg_lsn_in, CStringGetDatum(kyber_subscribe_after)));
+}
+
+/* Why a live query that waited SUBSCRIBE_AFTER_MS for replay to reach `after` is refused. */
+static char *
+replay_refusal(XLogRecPtr after)
+{
+	XLogRecPtr	at = GetXLogReplayRecPtr(NULL);
+
+	return psprintf("this standby has replayed the WAL to %X/%X, short of %X/%X, where the primary was when the live query was asked for, and got no further in %d ms", LSN_FORMAT_ARGS(at), LSN_FORMAT_ARGS(after), SUBSCRIBE_AFTER_MS);
+}
+
+
 PG_FUNCTION_INFO_V1(kyber_subscribe);
 Datum
 kyber_subscribe(PG_FUNCTION_ARGS)
@@ -1371,6 +1400,7 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	TupleDesc	tupdesc;
 	Datum		out[3];
 	bool		outnulls[3] = {false, false, false};
+	XLogRecPtr	after;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.subscribe takes a channel and a query")));
@@ -1405,13 +1435,14 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission to subscribe as role \"%s\" denied", GetUserNameFromId(role, false))));
+	after = subscribe_after();
 	refuse_waiting_on_self();
 	db = ensure_worker();
 	id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	SpinLockAcquire(&shared->mutex);
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
-	request(db, epoch, id, channel, role, GetUserId(), false, text_to_cstring(query), params, PG_ARGISNULL(2), settings, PG_ARGISNULL(3));
+	request(db, epoch, id, channel, role, GetUserId(), false, text_to_cstring(query), params, PG_ARGISNULL(2), settings, PG_ARGISNULL(3), after);
 	/*
 	 * The lease it joins, for the client: the worker takes the request when this transaction
 	 * commits, under the channel's lease then, which is this one or a later one. A later one, and a
@@ -1442,7 +1473,7 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 	SpinLockAcquire(&shared->mutex);
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
-	request(db, epoch, PG_GETARG_INT64(0), 0, GetUserId(), GetUserId(), true, NULL, (Datum) 0, true, (Datum) 0, true);
+	request(db, epoch, PG_GETARG_INT64(0), 0, GetUserId(), GetUserId(), true, NULL, (Datum) 0, true, (Datum) 0, true, InvalidXLogRecPtr);
 	PG_RETURN_VOID();
 }
 
@@ -6908,25 +6939,39 @@ zone_refusal(int nsettings, char **settings)
 }
 
 /*
+ * On a standby, the new subscriptions held until replay reaches where the primary was when their clients
+ * asked (KyberRequest.after), in the order they were committed. Taken before, a subscription's first run
+ * could miss a write its client made just before asking, or not find a table it had just made.
+ */
+static List *held_requests = NIL;
+
+/*
  * The requests clients committed, in the order they did: a new subscription joins the query it
  * shares with others, or starts one, and the query runs again so that its first result is as new as
- * the subscription; a dropped one leaves. Says whether there were any.
+ * the subscription; a dropped one leaves. On a standby a new one that names a position replay has not
+ * reached waits for it, SUBSCRIBE_AFTER_MS at most, and is refused with the reason after that. Says
+ * whether any was taken.
  */
 static bool
 read_requests(void)
 {
 	dsa_pointer p;
 	List	   *newest_first = NIL;
+	List	   *ordered;
 	List	   *refused = NIL;
 	MemoryContext cxt;
 	MemoryContext old;
+	XLogRecPtr	replayed = in_recovery ? GetXLogReplayRecPtr(NULL) : InvalidXLogRecPtr;
+	TimestampTz now = GetCurrentTimestamp();
+	bool		took = false;
+	ListCell   *lc;
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
 	p = my_db->requests;
 	my_db->requests = InvalidDsaPointer;
 	SpinLockRelease(&shared->mutex);
-	if (!DsaPointerIsValid(p))
+	if (!DsaPointerIsValid(p) && held_requests == NIL)
 		return false;
 	cxt = AllocSetContextCreate(worker_cxt, "kyber requests", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(cxt);
@@ -6937,16 +6982,61 @@ read_requests(void)
 		newest_first = lappend(newest_first, r);
 		p = r->next;
 	}
+	ordered = list_copy(held_requests);
 	for (i = list_length(newest_first) - 1; i >= 0; i--)
+		ordered = lappend(ordered, list_nth(newest_first, i));
+	MemoryContextSwitchTo(worker_cxt);
+	list_free(held_requests);
+	held_requests = NIL;
+	MemoryContextSwitchTo(cxt);
+	foreach(lc, ordered)
 	{
-		KyberRequest *r = list_nth(newest_first, i);
+		KyberRequest *r = lfirst(lc);
 
+		if (!r->drop && in_recovery && r->after != InvalidXLogRecPtr && replayed < r->after)
+		{
+			if (TimestampDifferenceExceeds(r->asked, now, SUBSCRIBE_AFTER_MS))
+			{
+				Sub		   *s = palloc0(sizeof(Sub));
+
+				s->id = r->id;
+				s->channel = r->channel;
+				s->owner = r->owner;
+				s->lease = kyber_channel_lease(r->channel, r->owner);
+				deliver_error(list_make1(s), replay_refusal(r->after), ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
+				wake_clients();
+				free_request(my_db, r);
+				took = true;
+			}
+			else
+			{
+				MemoryContextSwitchTo(worker_cxt);
+				held_requests = lappend(held_requests, r);
+				MemoryContextSwitchTo(cxt);
+			}
+			continue;
+		}
+		took = true;
 		if (r->drop)
 		{
 			Sub		   *s = get_sub(r->id);
+			ListCell   *h;
 
 			if (s && s->owner == r->owner)
 				drop_sub(s);
+			/* Dropped before replay let it start: it never does. */
+			foreach(h, held_requests)
+			{
+				KyberRequest *held = lfirst(h);
+
+				if (held->id == r->id && held->owner == r->owner)
+				{
+					MemoryContextSwitchTo(worker_cxt);
+					held_requests = foreach_delete_current(held_requests, h);
+					MemoryContextSwitchTo(cxt);
+					free_request(my_db, held);
+				}
+			}
 		}
 		/* Past the budget, a new subscription is refused with the reason: what it would cost cannot be known until it has run. */
 		else if (budget_limit() > 0 && budget_used() >= budget_limit())
@@ -7023,7 +7113,7 @@ read_requests(void)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(cxt);
 	budget_walk_if_due();
-	return true;
+	return took;
 }
 
 static int
@@ -18738,7 +18828,13 @@ worker_exit(int code, Datum arg)
 #endif
 	/* Nothing queued outlives the worker, whose clients subscribe again; a worker that gave its slot up has nothing left. */
 	if (mine)
+	{
+		ListCell   *lc;
+
 		free_requests(db, requests);
+		foreach(lc, held_requests)
+			free_request(db, lfirst(lc));
+	}
 	if (overran_key != 0)
 		ereport(LOG,
 				(errmsg("kyber's worker ended because a live query took no notice of kyber.rerun_timeout or took its replication slot"),

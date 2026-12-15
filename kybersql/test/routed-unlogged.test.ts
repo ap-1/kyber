@@ -135,3 +135,25 @@ test("a live query on an ordinary table still works beside one on main", { skip 
   }
 });
 
+test("through the host, a live query's first result on the standby shows a table and a row made just before it was asked for", { skip }, async () => {
+  // A made standby lags on purpose; a host's lags as it does.
+  const delay = (value: string) =>
+    host && run("psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", String(base + 1), "-U", "postgres", "-d", "postgres", "-c", `alter system set recovery_min_apply_delay = '${value}'`, "-c", "select pg_reload_conf()");
+  const sql = postgres(url, { onnotice: () => {} });
+  const fresh = `${table}_fresh`;
+  // With the standby's worker up, a first run comes as soon as the request does.
+  const warm = await sql.unsafe<{ id: number }[]>(`select id from ${table}_logged`).watch();
+  delay("500ms");
+  try {
+    await sql.unsafe(`create table ${fresh} (id int primary key)`);
+    await sql.unsafe(`insert into ${fresh} values (1)`);
+    const live = await sql.unsafe<{ id: number }[]>(`select id from ${fresh} order by id`).watch({ key: (r) => r.id });
+    assert.deepEqual(live.data.map((r) => r.id), [1]);
+    await live.close();
+    await warm.close();
+  } finally {
+    delay("0");
+    await sql.unsafe(`drop table if exists ${fresh}`);
+    await sql.end();
+  }
+});

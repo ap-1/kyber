@@ -31,6 +31,8 @@ export interface Opening {
   settings: [string, string][];
   identity: [string, string][];
   role: string | null;
+  /** Where the primary is, read while the request connects: on a standby the first result waits for replay to reach it. */
+  after?: Promise<string> | undefined;
 }
 
 export interface Batch {
@@ -64,7 +66,11 @@ export function endpoint(o: Options): Endpoint | undefined {
     try {
       const response = once(req, "response");
       req.on("error", () => {});
-      req.write(JSON.stringify({ ...opening, startup }) + "\n");
+      req.flushHeaders();
+      // A setting of the session, since the endpoint calls kyber.subscribe itself.
+      const { after, ...rest } = opening;
+      const position = await after;
+      req.write(JSON.stringify({ ...rest, startup: position === undefined ? startup : [...startup, ["kyber.subscribe_after", position]] }) + "\n");
       const [res] = await response as [IncomingMessage];
       if (res.statusCode !== 200 || res.headers["content-type"] !== "application/x-ndjson") throw new Error("No live endpoint");
       const stream = new Stream(req, res);

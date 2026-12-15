@@ -942,6 +942,24 @@ describe("one rerun per shared query", { skip }, () => {
     await assert.rejects(async () => await sql.query("select * from kyber.next(1, null, 10, 1)"), /takes a channel, a seq, a wait and an epoch/);
   });
 
+  test("on a primary, kyber.subscribe_after waits for nothing", async () => {
+    const channel = "4242424243";
+    const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>(
+      "with ready as materialized (select pg_catalog.set_config('kyber.subscribe_after', 'FFFFFFFF/0', true) as after) select id::text, epoch::text from ready, lateral kyber.subscribe($1, 'select 1 as one')",
+      [channel],
+    )) as [{ id: string; epoch: string }];
+    const t0 = Date.now();
+    let first: { sub: string; body: string } | undefined;
+    for (let after = "0"; !first && Date.now() - t0 < 5000; ) {
+      const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 1000, $3)", [channel, after, epoch]);
+      if (rows.length) after = rows.at(-1)!.seq;
+      first = rows.find((r) => r.sub === id);
+    }
+    assert.ok(first, "a first result within 5 s");
+    assert.equal((JSON.parse(first.body) as { error?: string }).error, undefined);
+    await sql.query("select kyber.unsubscribe($1)", [id]);
+  });
+
   test("a channel whose lease lapsed is told so, once, to make its subscriptions again", async () => {
     const live = await sql.watch("select id from messages where room = 2");
     await live.sync();

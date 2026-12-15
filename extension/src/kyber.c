@@ -66,6 +66,7 @@ int			kyber_delta_scrub_share = 2;
 int			kyber_pass_gap_ms = -1;
 char	   *kyber_core_mode = "auto";
 bool		kyber_qual_capture = true;
+char	   *kyber_subscribe_after = "";
 
 #ifdef KYBER_FAULTS
 /* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
@@ -205,6 +206,11 @@ _PG_init(void)
 							   "Change capture mode: auto (use patched Postgres commit ring + SSI WatchLocks when available), ring, or logical.",
 							   NULL,
 							   &kyber_core_mode, "auto", PGC_SUSET, 0, NULL, NULL, NULL);
+	/* Set by a client in the statement that calls kyber.subscribe (docs/protocol.md). */
+	DefineCustomStringVariable("kyber.subscribe_after",
+							   "On a standby, where the primary's WAL was when a client asked for a live query: kyber.subscribe holds the query until replay reaches it.",
+							   "Set in the statement that calls kyber.subscribe, so that the first result has every commit the primary had then. Ignored on a primary.",
+							   &kyber_subscribe_after, "", PGC_USERSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.qual_capture",
 							 "Whether to extract SeqScan WHERE predicates (qpqual) and ORDER BY ... LIMIT N watermarks into read sets.",
 							 "Eliminates false wakeups on unindexed filters and historical writes outside top-N ordered windows.",

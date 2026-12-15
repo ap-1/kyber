@@ -241,6 +241,17 @@ From Postgres 16, a standby can run the worker ([design](design.md#on-a-standby)
 
 A server in front of Postgres can route instead, with one URL. It adds the ParameterStatus `kyber.live = routed` to each connection to the primary. A client that sees it opens its `kyber.next` connection with the startup setting `kyber.live = on`, which that server sends to the standby.
 
+Before each `kyber.subscribe`, the client reads `kyber.position()` on the primary. It sets that position as `kyber.subscribe_after` in the statement that subscribes:
+
+```sql
+with ready as materialized (
+  select pg_catalog.set_config('kyber.subscribe_after', '0/3000060', true)
+)
+select id, epoch, lease from ready, lateral kyber.subscribe(42, 'select id, title from todos order by id')
+```
+
+The worker holds the new live query until the standby has replayed that far, so its first result shows every commit made before the client asked. One the standby doesn't reach within 10 seconds is refused, in a first body with SQLSTATE `55000` that says how far replay got. A primary ignores the setting, so a client whose `kyber.next` connection reports `in_hot_standby = off` skips the read.
+
 ## Proofs
 
 Proofs are optional: a client can leave them out and still deliver every result correctly.

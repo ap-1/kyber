@@ -77,6 +77,7 @@ extern int	kyber_delta_aggregates;
 extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
 extern char *kyber_core_mode;
+extern char *kyber_subscribe_after;
 extern bool kyber_qual_capture;
 extern bool kyber_deliver_together;
 extern bool kyber_core_hooks_available(void);

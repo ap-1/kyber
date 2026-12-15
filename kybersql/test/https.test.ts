@@ -1,11 +1,58 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:https";
 import { test } from "node:test";
 import tls from "node:tls";
 import postgres from "../src/index.ts";
 import { endpoint, HTTPS_ROUTE } from "../src/https.ts";
-import { certificates, error } from "./fake-server.ts";
+import { auth, certificates, error, int32, message, ready } from "./fake-server.ts";
+
+/** Where the fake primary's WAL is. */
+const POSITION = "0/3000000";
+
+const int16 = (n: number) => {
+  const b = Buffer.alloc(2);
+  b.writeInt16BE(n);
+  return b;
+};
+
+/**
+ * A primary as far as a client with a routed live route asks one: it logs anyone in, and answers
+ * every statement with one text column, where its WAL is. `first` is what it has read already.
+ */
+function primary(socket: tls.TLSSocket, first: Buffer): void {
+  let buffer = first;
+  let started = false;
+  const columns = message("T", Buffer.concat([int16(1), Buffer.from("position\0"), int32(0), int16(0), int32(25), int16(-1), int32(-1), int16(0)]));
+  const row = message("D", Buffer.concat([int16(1), int32(POSITION.length), Buffer.from(POSITION)]));
+  const take = () => {
+    for (;;) {
+      if (!started) {
+        if (buffer.length < 4 || buffer.length < buffer.readInt32BE(0)) return;
+        buffer = buffer.subarray(buffer.readInt32BE(0));
+        started = true;
+        socket.write(Buffer.concat([auth(0), message("K", Buffer.concat([int32(1), int32(2)])), ready()]));
+        continue;
+      }
+      if (buffer.length < 5 || buffer.length < 1 + buffer.readInt32BE(1)) return;
+      const type = String.fromCharCode(buffer[0]!);
+      const body = buffer.subarray(5, 1 + buffer.readInt32BE(1));
+      buffer = buffer.subarray(1 + buffer.readInt32BE(1));
+      if (type === "P") socket.write(message("1"));
+      else if (type === "B") socket.write(message("2"));
+      else if (type === "D") socket.write(body[0] === "S".charCodeAt(0) ? Buffer.concat([message("t", int16(0)), columns]) : columns);
+      else if (type === "E") socket.write(Buffer.concat([row, message("C", Buffer.from("SELECT 1\0"))]));
+      else if (type === "S") socket.write(ready());
+      else if (type === "X") socket.end();
+    }
+  };
+  socket.on("data", (d: Buffer) => {
+    buffer = Buffer.concat([buffer, d]);
+    take();
+  });
+  take();
+}
 
 test("an advertised listener sends nothing before it verifies both the chain and the name", async (t) => {
   const certs = certificates();
@@ -45,9 +92,11 @@ test("a host without the endpoint falls back to the routed Postgres listener", {
   const server = tls.createServer({ ...certs.ip, ALPNProtocols: ["postgresql"] }, (socket) => {
     socket.on("error", () => {});
     socket.once("data", (packet: Buffer) => {
-      if (socket.alpnProtocol === "postgresql") {
-        assert.ok(packet.includes("kyber.live\0on\0"));
-        seen.push("postgres");
+      if (socket.alpnProtocol === "postgresql" && !packet.includes("kyber.live\0on\0")) {
+        seen.push("primary");
+        primary(socket, packet);
+      } else if (socket.alpnProtocol === "postgresql") {
+        seen.push("live");
         socket.end(error("FATAL", "28000", "wire refusal"));
       } else {
         seen.push("https");
@@ -62,7 +111,9 @@ test("a host without the endpoint falls back to the routed Postgres listener", {
   const sql = postgres("postgres://app:test@127.0.0.1:" + port + "/db?sslmode=require&options=" + encodeURIComponent(HTTPS_ROUTE));
   try {
     await assert.rejects(sql.watch("select 1"), /wire refusal/);
-    assert.deepEqual(seen, ["https", "postgres"]);
+    // The primary's position, for a standby's first result, is read while the HTTPS request connects.
+    assert.deepEqual(seen.filter((s) => s !== "primary"), ["https", "live"]);
+    assert.ok(seen.includes("primary"));
   } finally {
     await sql.end({ timeout: 0 });
   }
@@ -76,7 +127,7 @@ test("one HTTPS request carries the session and identity, then acknowledges appl
   t.after(() => tls.setDefaultCACertificates(original));
   const acks: string[] = [];
   let requests = 0;
-  const server = createServer(certs.ip, async (req, res) => {
+  const web = createHttpServer(async (req, res) => {
     requests++;
     assert.equal(req.method, "POST");
     assert.equal(req.url, "/watch");
@@ -96,6 +147,8 @@ test("one HTTPS request carries the session and identity, then acknowledges appl
         assert.deepEqual(body.identity, requests === 1 ? [["app.id", "123"]] : [["app.id", "123"], ["kyber.deliver_together", "off"]]);
         assert.deepEqual(body.settings, [["TimeZone", "Europe/Paris"]]);
         assert.equal(Object.fromEntries(body.startup).TimeZone, "Europe/Paris");
+        assert.equal(Object.fromEntries(body.startup)["kyber.subscribe_after"], POSITION);
+        assert.equal(body.after, undefined);
         const row = { cols: [["title", 25]], rows: [["first"]], n: 1 };
         const first = { subscription: ["7", "8", "0"], TimeZone: "Europe/Paris", DateStyle: "ISO, DMY", rows: [["1", "7", JSON.stringify(row)]] };
         const text = JSON.stringify(first);
@@ -110,9 +163,20 @@ test("one HTTPS request carries the session and identity, then acknowledges appl
       }
     });
   });
+  const sockets = new Set<tls.TLSSocket>();
+  const server = tls.createServer({ ...certs.ip, ALPNProtocols: ["postgresql"] }, (socket) => {
+    socket.on("error", () => {});
+    if (socket.alpnProtocol !== "postgresql") return void web.emit("connection", socket);
+    sockets.add(socket);
+    primary(socket, Buffer.alloc(0));
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  t.after(() => {
+    web.closeAllConnections();
+    for (const s of sockets) s.destroy();
+    server.close();
+  });
   const port = (server.address() as { port: number }).port;
   const sql = postgres("postgres://app:test@127.0.0.1:" + port + "/db?sslmode=require&options=" + encodeURIComponent(HTTPS_ROUTE), { connection: { TimeZone: "Europe/Paris" } });
   try {

@@ -462,7 +462,11 @@ From Postgres 16, live queries can run on a physical standby, with kyber's files
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-Every other statement stays on the primary. A live query's `sync()` takes its position from the primary, then waits for the standby to get there, and so does an `awaitTxId()` the standby has not already answered, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
+Every other statement stays on the primary. On the standby:
+
+- A live query's first result waits for the standby to replay every commit the primary had when the query was asked for, so it shows a write made just before it, and finds a table made just before it. A standby that doesn't get there within 10 seconds refuses the live query, saying how far it got.
+- A live query's `sync()` takes its position from the primary, then waits for the standby to get there, and so does an `awaitTxId()` the standby has not already answered. A standby that falls behind makes them wait, and time out, while the result stays one Postgres returned.
+- A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
 
 A server in front of Postgres can route live queries to a standby itself, so the app keeps one URL. When no `watchUrl` is given and the startup reply of this client's connection carries the parameter `kyber.live = routed`, the client runs live queries as if given `{ watchUrl: <the same URL> }`, on connections whose startup packet adds the setting `kyber.live = on`, for that server to route. The setting goes only to a server that announced it, since a pooler such as PgBouncer refuses startup settings it does not know.
 

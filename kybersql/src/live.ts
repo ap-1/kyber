@@ -788,6 +788,8 @@ class Subscription<T> {
   readonly joining = new Set<LiveHandle<T>>();
   /** Catches its result up for the handles joining it. */
   catching: Promise<void> | undefined;
+  /** On a standby, where the primary was when it was asked for, which its first result follows (kyber.subscribe_after). */
+  after: string | undefined;
   /** The handles it delivers to, by their `key`. */
   readonly groups = new Map<unknown, Group>();
   /** The first decode can start one handle, or every handle if freezing made it safe to share. */
@@ -1158,11 +1160,27 @@ export class LiveManager {
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
-    void this.#start(sub).then(
-      (server) => (sub.closed ? undefined : server.subscribe(sub)),
-      (e) => this.#fail(sub, e),
-    );
+    void this.#start(sub)
+      .then(
+        async (server) => {
+          if (sub.closed) return;
+          if (this.#elsewhere && !this.#onMain && sub.after === undefined && server.standby) sub.after = await this.#after(sub);
+          if (sub.closed) return;
+          await server.subscribe(sub);
+        },
+        (e) => this.#fail(sub, e),
+      )
+      .catch((e) => this.#fail(sub, e));
     return sub;
+  }
+
+  /**
+   * Where the primary is now, for a live query asked for on a standby: its first run waits for
+   * replay to reach it, so that it shows every commit made before it was asked for, a write its
+   * client made just before or a table it had just made among them.
+   */
+  async #after(sub: Subscription<any>): Promise<string> {
+    return formatLsn(await this.#persist(sub, () => this.#position(), Date.now() + NUDGE_MS));
   }
 
   /**
@@ -1219,8 +1237,12 @@ export class LiveManager {
           this.#request = new AbortController();
           sub.sent = true;
           void nudgePrimary(this.#routed, nudge, () => !this.#request || sub.closed);
+          // Without it, the subscription made over SQL instead reads it again.
+          const after = this.#onMain ? undefined : this.#after(sub).then((lsn) => (sub.after = lsn));
+          after?.catch(() => {});
           stream = await this.#endpoint({
             ...subscription(sub, channel),
+            after,
             settings: Object.entries(this.#routed.session?.() ?? {}),
             identity: Object.entries(sub.settings ?? {}),
           }, this.#request.signal).catch(() => undefined);
@@ -1744,11 +1766,14 @@ async function check(conn: PgClient): Promise<void> {
 }
 
 const SUBSCRIBE = "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
+// On a standby: where the primary was, set before kyber.subscribe reads it.
+const SUBSCRIBE_AFTER = `with ready as materialized (select pg_catalog.set_config('kyber.subscribe_after', $6, true) as after)
+  select id::text, epoch::text, lease::text from ready, lateral kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
 // The argument depends on the check, so even a function named kyber.subscribe in a database
 // without the extension cannot run. At replica, Postgres 19 turns logical WAL on for the slot.
-function checkedSubscribe(epoch: string): string {
+function checkedSubscribe(epoch: string, after = false): string {
   return `with ready as materialized (
-    select $1::bigint as channel from pg_catalog.pg_extension where extname = 'kyber'
+    select $1::bigint as channel${after ? ", pg_catalog.set_config('kyber.subscribe_after', $6, true) as after" : ""} from pg_catalog.pg_extension where extname = 'kyber'
       and (current_setting('wal_level') = 'logical' or
            (current_setting('wal_level') = 'replica' and current_setting('server_version_num')::int >= 190000))
   )
@@ -1757,10 +1782,12 @@ function checkedSubscribe(epoch: string): string {
 }
 
 const CHECKED = checkedSubscribe("epoch::text");
+const CHECKED_AFTER = checkedSubscribe("epoch::text", true);
 // Only on the routed listener's private session. The two statements have separate Syncs in one
 // flight: the worker takes the request at commit, and the read needs that exact worker's epoch.
 // Without the setting (a refusal, or a new session), do not call next. The normal read follows.
 const PIPELINED = checkedSubscribe("pg_catalog.set_config('kybersql.first_epoch', epoch::text, false)");
+const PIPELINED_AFTER = checkedSubscribe("pg_catalog.set_config('kybersql.first_epoch', epoch::text, false)", true);
 const FIRST_READ = `with ready as materialized (
   select nullif(current_setting('kybersql.first_epoch', true), '')::bigint as epoch
   from pg_catalog.pg_extension where extname = 'kyber'
@@ -1881,6 +1908,11 @@ class Server {
     this.#deliver = deliver;
     this.#publish = publish;
     this.#wake = wake;
+  }
+
+  /** Whether its live queries may run on a standby: unless its listener's server says it is none, as Postgres does from 14 (`in_hot_standby`). */
+  get standby(): boolean {
+    return this.#reported.in_hot_standby !== "off";
   }
 
   /**
@@ -2185,10 +2217,11 @@ class Server {
       const first = this.#first && !!this.#conn;
       this.#first = false;
       const h = first && this.#conn ? this.#conn : this.#link.sql;
-      const params = [args.channel, args.query, args.params, encode(settings), args.role];
+      const after = sub.after !== undefined;
+      const params = [args.channel, args.query, args.params, encode(settings), args.role, ...(after ? [sub.after!] : [])];
       const stream = first ? this.#stream : undefined;
       const pipeline = first && this.#routed && !faults.listen && !stream;
-      const statement = pipeline ? PIPELINED : this.#checked ? SUBSCRIBE : CHECKED;
+      const statement = pipeline ? (after ? PIPELINED_AFTER : PIPELINED) : this.#checked ? (after ? SUBSCRIBE_AFTER : SUBSCRIBE) : after ? CHECKED_AFTER : CHECKED;
       const making = stream ? Promise.resolve({ rows: [stream.first.subscription] }) : execute(h, statement, params);
       const read = pipeline ? execute(h, FIRST_READ, [this.channel]) : undefined;
       read?.catch(() => {});
@@ -2201,7 +2234,7 @@ class Server {
       }
       if (!r.rows.length) {
         await check(h);
-        r = await execute(h, SUBSCRIBE, params);
+        r = await execute(h, after ? SUBSCRIBE_AFTER : SUBSCRIBE, params);
       }
       this.#checked = true;
       const [id, epoch, lease] = r.rows[0] as [string, string, string];

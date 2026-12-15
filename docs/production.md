@@ -288,12 +288,13 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-The driver's `sync()` takes its position from the primary, then waits for the standby to reach it. So does `awaitTxId()`, unless the standby has already shown that commit in a delivery or a [proof](design.md#catching-up). Families and the delta path run on the standby as on a primary. What else to know:
+A live query's first result waits for the standby to replay every commit the primary had when the query was asked for, so a write or a `CREATE TABLE` that came just before it is in it. The driver's `sync()` takes its position from the primary, then waits for the standby to reach it. So does `awaitTxId()`, unless the standby has already shown that commit in a delivery or a [proof](design.md#catching-up). Families and the delta path run on the standby as on a primary. What else to know:
 
 - **Conflicts:** one past `max_standby_streaming_delay` cancels the worker's transaction, never the worker, and its queries run again.
 - **Vacuum:** with `hot_standby_feedback`, a slow run holds it back on the primary. The primary's `pg_replication_slots` shows the standby's `xmin` and `catalog_xmin`, which the worker holds until it exits, a minute after the last subscription.
 - **Disk:** on the standby, `max_slot_wal_keep_size` bounds the WAL the worker's slot keeps.
 - **Restarts:** a restart, a promotion or a lost slot on the standby makes each live query subscribe again.
+- **Replay stalled:** a new live query that the standby can't catch up to within 10 seconds is refused, with how far replay got. So is every new live query on a standby kept behind by a `recovery_min_apply_delay` above 10 seconds.
 - **Latency:** with the standby on the primary's machine, the median delivery came under 1 ms after the commit in every shape measured, against under 0.3 ms on the primary ([measured](design.md#on-a-standby)). Across machines, add the replication lag.
 
 [The design](design.md#on-a-standby) has the details.
