@@ -69,7 +69,7 @@ jobs:
         working-directory: kybersql
       - name: Tools to build Postgres
         run: |
-          sudo apt-get update -qq -o Acquire::Retries=5
+          .github/scripts/apt-update.sh
           sudo apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends bison flex pkg-config libicu-dev libxml2-dev > /dev/null
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache

@@ -16,7 +16,7 @@ echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] h
 # Only the clusters the tests make: the package would start one of its own.
 sudo install -d /etc/postgresql-common
 echo "create_main_cluster = false" | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
-sudo apt-get update -qq -o Acquire::Retries=5
+"$(dirname "$0")/apt-update.sh"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends "postgresql-$major" "postgresql-client-$major" libpq-dev gdb > /dev/null
 # The headers and PGXS, without the clang and LLVM the package asks for to build bitcode, which the build turns off (with_llvm=no): they are a minute of every job.
 cd "$(mktemp -d)"

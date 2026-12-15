@@ -99,7 +99,7 @@ jobs:
       # ICU and libxml, as servers are built: the delta fuzz makes ICU collations, and a test reads a table through table_to_xml.
       - name: Tools to build Postgres
         run: |
-          sudo apt-get update -qq -o Acquire::Retries=5
+          .github/scripts/apt-update.sh
           sudo apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends bison flex clang pkg-config libicu-dev libxml2-dev > /dev/null
           echo "KYBER_HUNT_CONFIGURE=--with-icu --with-libxml" >> "$GITHUB_ENV"
       - name: Find the sanitized Postgres's cache key

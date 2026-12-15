@@ -117,7 +117,8 @@ jobs:
           persist-credentials: false
       - name: The PGXN validator
         run: |
-          sudo apt-get update -qq
+          # A commit from before apt-update.sh takes the plain update.
+          if [ -x .github/scripts/apt-update.sh ]; then .github/scripts/apt-update.sh; else sudo apt-get update -qq; fi
           sudo apt-get install -y -qq --no-install-recommends cpanminus > /dev/null
           cpanm --quiet --notest --local-lib "$HOME/perl5" PGXN::Meta::Validator
       - name: Postgres 18's headers and PGXS
