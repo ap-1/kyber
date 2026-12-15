@@ -94,13 +94,30 @@ npm install kybersql
 
 ### Watch a query
 
-Set `DATABASE_URL` to your Postgres connection string and run `live.ts` (from the example above) against any existing table. Filter through an index so unrelated writes don't rerun the query.
+Save a watcher as `live.ts` against any existing table (filter through an index so unrelated writes don't rerun the query):
+
+```ts twoslash title="live.ts"
+// @hover: live, event
+import { postgres } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!);
+
+await using live = await sql.watch`
+  select id, title from todos where owner = ${"ada"} order by id
+`;
+
+for await (const event of live) {
+  console.log(event);
+}
+```
+
+Set `DATABASE_URL` and start the watcher:
 
 ```sh
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres node live.ts
 ```
 
-Commit a write in `psql` (or any other client):
+In another terminal, commit a write in `psql`:
 
 ```sql
 insert into todos (id, owner, title) values (2, 'ada', 'Ship it');
