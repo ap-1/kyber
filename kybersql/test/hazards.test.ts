@@ -42,6 +42,10 @@ describe("the delta path's hazards", { skip }, () => {
   /** Runs each write, a statement or a transaction of several, and holds the live result against a fresh run after each. `path` says whether some write must be probed, or none may be. */
   const scenario = async (setup: string[], text: string, writes: (string | string[])[], path: boolean, as?: As) => {
     for (const s of setup) await sql.query(s);
+    // No autovacuum on any table here: a batch waits for decoding to catch up with each invalidation it takes in, autovacuum's too, and after four passes sends its writes to runs.
+    await sql.query(
+      "do $$ declare r regclass; begin for r in select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = 'r' and n.nspname not in ('pg_catalog', 'information_schema', 'kyber') and n.nspname !~ '^pg_toast' and not coalesce(c.reloptions, '{}') @> '{autovacuum_enabled=false}' loop execute format('alter table %s set (autovacuum_enabled = false, toast.autovacuum_enabled = false)', r); end loop; end $$",
+    );
     const fresh = () =>
       as
         ? sql.transaction(async (tx) => {
