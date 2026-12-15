@@ -907,10 +907,10 @@ export function HomeLanding() {
     },
     {
       id: 'demo',
-      heading: 'Try a live query against Postgres right now.',
+      heading: 'Fast enough for realtime collaboration.',
       note: (
         <>
-          Draw above; <code>node tail-prod.ts</code> streams live commits from <code>events</code>.
+          Shared drawing canvas with 60Hz cursor playback. Every stroke and cursor is stored in Postgres 19 (<code>us-west2</code>).
         </>
       ),
       width: 'wide',

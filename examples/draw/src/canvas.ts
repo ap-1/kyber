@@ -5,7 +5,7 @@
  * centre, so a wide window shows more of the drawing than a phone. A stroke fades out over the last 15 s of its 60.
  * Other visitors' pens play back a little behind, on the clock their own pages sampled them by.
  */
-import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, isWidth, type ColorName, type DrawEventType, type EventData } from './world.ts';
+import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, WIDTHS, isWidth, type ColorName, type DrawEventType, type EventData } from './world.ts';
 
 export * from './world.ts';
 
@@ -460,9 +460,10 @@ export class SharedCanvas {
   /** Whether the strokes already on the canvas have arrived and been painted. */
   loaded = false;
   log: LogRow[] = [];
-  color: ColorName = 'purple';
-  width = 8;
+  color: ColorName = COLOR_NAMES[Math.floor(Math.random() * COLOR_NAMES.length)]!;
+  width: number = WIDTHS[Math.floor(Math.random() * WIDTHS.length)]!;
   empty = true;
+  #announced = false;
 
   #canvas: HTMLCanvasElement;
   #opts: SharedCanvasOptions;
@@ -884,6 +885,11 @@ export class SharedCanvas {
   }
 
   #send(type: string, data: EventData) {
+    if (!this.#announced && type !== 'color_changed' && type !== 'width_changed') {
+      this.#announced = true;
+      if (this.color !== 'purple') this.#out.queue.push({ type: 'color_changed', data: { color: this.color } });
+      if (this.width !== 8) this.#out.queue.push({ type: 'width_changed', data: { width: this.width } });
+    }
     this.#out.queue.push({ type, data });
     void this.#flush();
   }
