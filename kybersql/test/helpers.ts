@@ -354,14 +354,16 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
     ).finally(() => {
       done = true;
     });
-    // While the clients start it, and a while after: a worker that should not run would by then, as it starts in milliseconds.
+    // While the clients start it, and 1.5 s after: a worker that should not run would by then, as it starts in milliseconds. A
+    // time, not a count of looks: each look takes longer on a loaded machine, and 30 of them a round took the 80 rounds past
+    // the test's five minutes there, where they take two on a quiet one.
     let after = 0;
-    while (!done || after < 30) {
+    while (!done || Date.now() - after < 1500) {
       const now = await workers();
       race.most = Math.max(race.most, now.length);
       for (const pid of now) seen.add(pid);
       if (now.length > 1) for (const pid of now) crowded.add(pid);
-      if (done) after++;
+      if (done && after === 0) after = Date.now();
       await sleep(done ? 50 : 10);
     }
     await clients;
