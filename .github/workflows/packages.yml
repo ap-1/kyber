@@ -23,6 +23,7 @@ concurrency:
 env:
   SOURCE_SHA: ${{ inputs.commit || github.sha }}
   MAJORS: "14 15 16 17 18 19"
+  CNPG_MAJORS: "18 19"
   # The official postgres image's tag for Postgres 19: its major since 19.0, a candidate's (19rc2) before.
   PG19_TAG: "19"
 
@@ -276,6 +277,87 @@ jobs:
           path: images/
           retention-days: 3
           compression-level: 0
+
+  cnpg-images:
+    name: CNPG ImageVolume, ${{ matrix.arch }}
+    needs: kybersql
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql
+          path: pkg
+      - name: Build each CNPG ImageVolume extension image and verify it mounted read-only into Postgres
+        run: |
+          mkdir -p cnpg-images
+          failed=0
+          version="$(sed -n "s/^default_version = '\(.*\)'/\1/p" extension/kyber.control)"
+          echo "### CNPG ImageVolume, ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          for major in $CNPG_MAJORS; do
+            tag="$major"; [ "$major" = 19 ] && tag="$PG19_TAG"
+            echo "::group::CNPG Postgres $major (postgres:$tag)"
+            docker build -q -f packaging/cnpg/Dockerfile --build-arg PG_MAJOR="$major" \
+              --label org.opencontainers.image.version="$version" --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+              --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "kyber-cnpg:$major" .
+            if out="$(packaging/test/cnpg-check.sh "kyber-cnpg:$major" "postgres:$tag" pkg/kybersql-*.tgz 2>&1)"; then :; else failed=1; fi
+            echo "$out"
+            echo "::endgroup::"
+            echo "- \`kyber-cnpg:$major\` on \`postgres:$tag\`: $(echo "$out" | grep -E '^(ok:|PASS|FAIL)' | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
+            docker save "kyber-cnpg:$major" | gzip -1 > "cnpg-images/kyber-cnpg-$major-${{ matrix.arch }}.tar.gz"
+          done
+          ls -l cnpg-images
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cnpg-images-${{ matrix.arch }}
+          path: cnpg-images/
+          retention-days: 3
+          compression-level: 0
+
+  pgdg-source:
+    name: PGDG Debian source package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Build standard Debian source and binary packages with pg_buildext, run installcheck, and check with lintian
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work debian:13 bash -euo pipefail -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends build-essential debhelper dpkg-dev devscripts lintian git postgresql-server-dev-all postgresql-all > /dev/null
+            git config --global --add safe.directory /work
+            git config --global --add safe.directory /work/extension
+            packaging/pgdg/build-source.sh /work/dist/pgdg --binary --lintian
+            chown -R '"$(id -u):$(id -g)"' /work/dist'
+          ls -lh dist/pgdg
+          { echo '### PGDG Debian source package'; echo '```'; ls -lh dist/pgdg; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgdg-source
+          path: |
+            dist/pgdg/kyber_*.dsc
+            dist/pgdg/kyber_*.orig.tar.gz
+            dist/pgdg/kyber_*.debian.tar.xz
+          retention-days: 7
 
   node-floor:
     name: kybersql on Node ${{ matrix.node }}

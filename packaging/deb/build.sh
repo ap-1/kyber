@@ -27,7 +27,7 @@ strip --strip-unneeded "$lib"
 # The newest C library version the library calls into, which the package then asks for.
 glibc="$(objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
 install -d "$stage/usr/share/doc/$package" "$stage/DEBIAN"
-cp "$root/extension/LICENSE" "$stage/usr/share/doc/$package/copyright"
+cp "$root/packaging/pgdg/debian/copyright" "$stage/usr/share/doc/$package/copyright"
 cp "$root/extension/README.md" "$stage/usr/share/doc/$package/README.md"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: $package

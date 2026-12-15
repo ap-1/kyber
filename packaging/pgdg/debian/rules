@@ -1,0 +1,9 @@
+#!/usr/bin/make -f
+
+export PG_VIRTUALENV_ARGS = -o wal_level=logical
+
+%:
+	dh $@ --with pgxs_loop
+
+override_dh_installdocs:
+	dh_installdocs --all README.md

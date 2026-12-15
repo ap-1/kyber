@@ -1,0 +1,5 @@
+kyber (0.1.1-1) unstable; urgency=medium
+
+  * Initial Debian packaging for PGDG (PostgreSQL 14-19).
+
+ -- Colin McDonnell <3084745+colinhacks@users.noreply.github.com>  Tue, 15 Dec 2026 04:33:27 +0000

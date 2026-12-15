@@ -220,5 +220,5 @@ jobs:
             echo
             echo "\`kybersql@$VERSION\` is not installable until it is approved with two-factor authentication: \`npm stage list kybersql\`, then \`npm stage approve <id>\`, or the Staged Packages tab on npmjs.com."
             echo
-            echo "A first push to ghcr.io makes a private package: make \`kyber\` public in its package settings."
+            echo "A first push to ghcr.io makes a private package: make \`kyber\` and \`kyber-cnpg\` public in their package settings."
           } >> "$GITHUB_STEP_SUMMARY"

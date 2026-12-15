@@ -9,25 +9,34 @@ from="${1:?the downloaded artifacts}"
 image="${2:?the image repository}"
 version="${3:?the version}"
 majors="${MAJORS:-14 15 16 17 18 19}"
+cnpg_majors="${CNPG_MAJORS:-18 19}"
 pg19="$(sed -n 's/^  PG19_TAG: //p' "$(dirname "$0")/../workflows/packages.yml")"
 
-for major in $majors; do
-  tag="$major"
-  if [ "$major" = 19 ]; then case "$pg19" in *rc* | *beta*) tag="$pg19" ;; esac; fi
-  sources=()
-  for arch in amd64 arm64; do
-    archive="$from/images-$arch/kyber-postgres-$major-$arch.tar.gz"
-    [ -f "$archive" ] || { echo "::error::no $archive"; exit 1; }
-    docker load -q -i "$archive" > /dev/null
-    got="$(docker image inspect -f '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "kyber-postgres:$major")"
-    [ "$got" = "$arch $version $RELEASE_SHA" ] || { echo "::error::kyber-postgres:$major from $archive is $got, not $arch $version $RELEASE_SHA"; exit 1; }
-    docker tag "kyber-postgres:$major" "$image:$tag-$version-$arch"
-    docker push -q "$image:$tag-$version-$arch"
-    docker rmi -f "kyber-postgres:$major" > /dev/null
-    sources+=("$image:$tag-$version-$arch")
+push_multiarch() {
+  local artifact_prefix="$1" local_repo="$2" target_image="$3" major_list="$4"
+  for major in $major_list; do
+    local tag="$major"
+    if [ "$major" = 19 ]; then case "$pg19" in *rc* | *beta*) tag="$pg19" ;; esac; fi
+    local sources=()
+    for arch in amd64 arm64; do
+      local archive="$from/${artifact_prefix}-${arch}/${local_repo}-${major}-${arch}.tar.gz"
+      [ -f "$archive" ] || { echo "::error::no $archive"; exit 1; }
+      docker load -q -i "$archive" > /dev/null
+      local got
+      got="$(docker image inspect -f '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "${local_repo}:${major}")"
+      [ "$got" = "$arch $version $RELEASE_SHA" ] || { echo "::error::${local_repo}:${major} from $archive is $got, not $arch $version $RELEASE_SHA"; exit 1; }
+      docker tag "${local_repo}:${major}" "${target_image}:${tag}-${version}-${arch}"
+      docker push -q "${target_image}:${tag}-${version}-${arch}"
+      docker rmi -f "${local_repo}:${major}" > /dev/null
+      sources+=("${target_image}:${tag}-${version}-${arch}")
+    done
+    docker buildx imagetools create -t "${target_image}:${tag}" -t "${target_image}:${tag}-${version}" "${sources[@]}"
+    local platforms
+    platforms="$(docker buildx imagetools inspect --raw "${target_image}:${tag}-${version}" | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(" ")')"
+    [ "$platforms" = "linux/amd64 linux/arm64" ] || { echo "::error::${target_image}:${tag}-${version} holds $platforms"; exit 1; }
+    echo "${target_image}:${tag} and ${target_image}:${tag}-${version}: $platforms"
   done
-  docker buildx imagetools create -t "$image:$tag" -t "$image:$tag-$version" "${sources[@]}"
-  platforms="$(docker buildx imagetools inspect --raw "$image:$tag-$version" | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(" ")')"
-  [ "$platforms" = "linux/amd64 linux/arm64" ] || { echo "::error::$image:$tag-$version holds $platforms"; exit 1; }
-  echo "$image:$tag and $image:$tag-$version: $platforms"
-done
+}
+
+push_multiarch "images" "kyber-postgres" "$image" "$majors"
+push_multiarch "cnpg-images" "kyber-cnpg" "${image}-cnpg" "$cnpg_majors"

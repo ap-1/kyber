@@ -24,9 +24,10 @@ control="$(source_file extension/kyber.control | sed -n "s/^default_version = '\
 meta="$(source_file extension/META.json | jq -r .version)"
 provides="$(source_file extension/META.json | jq -r .provides.kyber.version)"
 npm="$(source_file kybersql/package.json | jq -r .version)"
-echo "kyber.control $control, META.json $meta (provides $provides), kybersql $npm"
+deb_ver="$(source_file packaging/pgdg/debian/changelog | sed -n '1s/^kyber (\([^)-]*\)-[^)]*).*/\1/p')"
+echo "kyber.control $control, META.json $meta (provides $provides), kybersql $npm, debian/changelog $deb_ver"
 # The version has to agree everywhere, and a version is never published twice: these refuse in a dry run too.
-[ "$control" = "$meta" ] && [ "$meta" = "$provides" ] && [ "$provides" = "$npm" ] || { echo "::error::the versions disagree"; exit 1; }
+[ "$control" = "$meta" ] && [ "$meta" = "$provides" ] && [ "$provides" = "$npm" ] && [ "$npm" = "$deb_ver" ] || { echo "::error::the versions disagree"; exit 1; }
 version="$control"
 git -C "$root" cat-file -e "$sha:extension/sql/kyber--$version.sql" || { echo "::error::no extension/sql/kyber--$version.sql"; exit 1; }
 [ "$(source_file kybersql/package.json | jq -r .private)" != true ] || { echo "::error::kybersql/package.json is private"; exit 1; }

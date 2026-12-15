@@ -1,0 +1,6 @@
+Depends:
+ @,
+ make,
+ postgresql-server-dev-all,
+Tests: installcheck
+Restrictions: allow-stderr

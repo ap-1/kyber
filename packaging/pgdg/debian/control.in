@@ -1,0 +1,25 @@
+Source: kyber
+Section: database
+Priority: optional
+Maintainer: Colin McDonnell <3084745+colinhacks@users.noreply.github.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ postgresql-all (>= 217~) <!nocheck>,
+ postgresql-server-dev-all (>= 217~),
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/reylosql/kyber
+Vcs-Browser: https://github.com/reylosql/kyber
+Vcs-Git: https://github.com/reylosql/kyber.git
+
+Package: postgresql-PGVERSION-kyber
+Architecture: any
+Depends:
+ ${misc:Depends},
+ ${postgresql:Depends},
+ ${shlibs:Depends},
+Description: live queries for PostgreSQL PGVERSION
+ Kyber makes PostgreSQL SELECT queries live inside the server. A background
+ worker decodes the write-ahead log, tracks the rows and index ranges each
+ live query read, reruns only affected queries as each subscriber's role, and
+ streams row-level edits back over plain SQL.

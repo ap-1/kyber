@@ -1,0 +1,10 @@
+# The CNPG extension image build reads extension/, packaging/pgdg.sh, and the DEP-5 copyright file alone.
+*
+!extension
+!packaging/pgdg.sh
+!packaging/pgdg/debian/copyright
+extension/**/*.o
+extension/**/*.so
+extension/**/*.dylib
+extension/**/*.bc
+extension/test
