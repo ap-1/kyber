@@ -46,7 +46,11 @@ from message m join author a on m.author = a.id
 where m.room = $1 order by m.id
 ```
 
-The writer renames an author outside all the rooms, then runs five warmups and the requested number of measured renames. It waits for the write reply and the three results, then pauses 20 ms. This measures light traffic, not throughput or many independent connections.
+Postgres indexes messages by room and ID, and by author and room. The writer reuses a prepared update:
+
+1. Rename an author outside all the rooms.
+2. Run five warmups, then the requested number of measured renames.
+3. For each visible rename, wait for the write reply and the three results, then pause 20 ms.
 
 The runner checks every ordered result against the fixture at startup, on each change and at the end. Repeating the previous result doesn't stop the clock. A wrong room, an incorrect edit or a missing delivery fails the run.
 
@@ -110,3 +114,54 @@ The runner prints one JSON object per trial:
 | `received` | Bytes read on the observer's Node sockets after five warmups, including protocol messages and refetches. The initial result, writer connection, outbound traffic and packet headers don't count. |
 | `bytesPerChange` | Total bytes received divided by measured writes. This reflects each transport's compression, not billed egress. |
 | `neonEvents` | Rows from full replacements and counts of each kind of incremental edit for Neon Realtime. |
+
+## Single-row latency and refresh rate
+
+One client writes an increasing counter. Another watches that row:
+
+```sh
+node --test refresh.test.mjs
+node speed.mjs kyber 100 4 30,60,120,240,480,960 > speed.jsonl
+node speed-summary.mjs < speed.jsonl
+```
+
+After eight warmups, each run measures three workloads:
+
+| Load | What the writer does |
+| --- | --- |
+| Isolated | Waits for acknowledgement and delivery, then pauses 20 ms before the next write. The first argument after the mode sets the sample count. |
+| Serial | Starts the next write as soon as both arrive. The second argument sets the duration in seconds for this trial and each paced trial. |
+| Paced | Schedules writes at each rate in the final argument, without waiting for delivery. The next rate starts after the final value and every acknowledgement arrive. |
+
+The summary pools samples across runs. Keep local and remote runs in separate files:
+
+| Column | Measurement |
+| --- | --- |
+| `offered`, `writes`, `seen` | Scheduled writes, writes issued and distinct versions observed. The writer skips a slot if a whole interval has passed or 64 writes still await replies. |
+| `seen/s` | Distinct versions per second, including time to drain outstanding work. Serial measures completed round trips with one write in flight, not maximum throughput. |
+| `p50`, `p95`, `p99` | Milliseconds from submission to observation for delivered versions only. |
+| `ackP50` | Median milliseconds from the writer's reply to observation. This is not a server commit timestamp. |
+| Deadline percentages | Fraction of all offered writes visible within 1/60 second or 50 ms of their scheduled time. Unsent and skipped versions miss the deadline. |
+
+The observer ignores duplicates and rejects regressions and unissued values. A skipped intermediate value counts against delivery even when a live query legitimately coalesces writes. The runner fails if the final value never arrives.
+
+### Backend setup
+
+Use an isolated database per backend. Postgres writers use one connection and a prepared update:
+
+| Mode | Listener |
+| --- | --- |
+| `kyber`, `neon` | The same live SQL query for the counter by primary key, using the room settings above. |
+| `notify` | Postgres LISTEN with a trigger that sends the new value. Only `KYBER_BENCH_PG` is required. |
+| `broadcast` | Supabase Broadcast with a trigger that sends the new value directly. Check the project's event quotas before choosing rates. |
+| `convex` | Deploy [the counter functions](convex/ticks.js) with the other functions. Separate WebSocket clients read and mutate one document. |
+| `electric` | Set `ELECTRIC_SHAPE_URL` to the [Electric](https://electric.ax/docs/sync/) shape endpoint, e.g. `http://127.0.0.1:58746/v1/shape`. A TanStack DB live query reads the collection over SSE. |
+| `zero` | Set `ZERO_CACHE_URL` to [zero-cache](https://zero.rocicorp.dev/docs/self-host), e.g. `http://127.0.0.1:58747`. The listener uses an in-memory store. |
+
+For Zero, create the table before starting the cache:
+
+```sql
+create table speed_ticks(id text primary key, v int not null);
+```
+
+Point the cache's `ZERO_QUERY_URL` at the runner's loopback query handler on port 58748, path `/query`. Override the port with `ZERO_QUERY_PORT`. The cache must reach that address from its network. The runner deletes its own row and leaves the table in place.

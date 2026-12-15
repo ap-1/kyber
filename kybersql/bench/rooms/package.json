@@ -3,9 +3,12 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@google-cloud/firestore": "9.4.1",
     "@neon/realtime": "0.2.3",
+    "@rocicorp/zero": "1.13.0",
     "@supabase/realtime-js": "2.119.0",
-    "convex": "1.51.2",
-    "@google-cloud/firestore": "9.4.1"
+    "@tanstack/db": "1.0.0-rc.1.8",
+    "@tanstack/electric-db-collection": "1.0.0-rc.1.8",
+    "convex": "1.51.2"
   }
 }

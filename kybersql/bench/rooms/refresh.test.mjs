@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { measureTicks, summarize } from "./refresh.mjs";
+
+test("only distinct delivered versions count, and the clock includes drain time", () => {
+  const trial = summarize([
+    { sent: 0, due: 0, ack: 3, seen: 2 },
+    { sent: 10, due: 10, ack: 12, seen: null },
+    { sent: 24, due: 20, ack: 26, seen: 38 },
+    { sent: 32, due: 30, ack: 44, seen: 100 },
+  ], 100);
+  assert.equal(trial.delivered, 3);
+  assert.equal(trial.perSecond, 30);
+  assert.equal(trial.withinFrame, 1);
+  assert.equal(trial.within50ms, 2);
+  assert.equal(trial.fromSend.p50, 14);
+  assert.equal(trial.fromAck.p50, 12);
+  assert.equal(trial.gap.max, 62);
+  assert.equal(trial.finalMs, 68);
+});
+
+function run(write, timeout = 1000) {
+  let emit;
+  return measureTicks({
+    listen(cb) {
+      emit = cb;
+      emit(0);
+    },
+    write(v) {
+      write(emit, v);
+    },
+  }, { count: 1, seconds: 0, rates: [], timeout });
+}
+
+test("a repeated counter does not complete a missing delivery", async () => {
+  await assert.rejects(run((emit, v) => emit(v - 1), 200), /Last seen 0, sent 1/);
+});
+
+test("a listener cannot invent a write or go backwards", async () => {
+  await assert.rejects(run((emit, v) => emit(v + 1)), /Invalid counter/);
+  await assert.rejects(run((emit, v) => { emit(v); emit(v - 1); }), /Invalid counter/);
+});
+
+test("an update can beat the acknowledgement but not count twice", async () => {
+  const { trials, repeated } = await run((emit, v) => { emit(v); emit(v); });
+  assert.equal(repeated, 10);
+  assert.equal(trials[0].delivered, 1);
+  assert.ok(trials[0].fromAck.max <= 0);
+});

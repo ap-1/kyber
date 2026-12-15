@@ -55,6 +55,7 @@ export async function open(mode, id) {
         await tx.unsafe(`create table public.${author}(id int primary key, name text not null)`);
         await tx.unsafe(`create table public.${message}(id int primary key, room int not null, author int references public.${author}, body text not null)`);
         await tx.unsafe(`create index on public.${message}(room, id)`);
+        await tx.unsafe(`create index on public.${message}(author, room)`);
         for (const [table, rows] of [[author, authors], [message, messages]]) {
           await tx.unsafe(`insert into public.${table} select * from jsonb_populate_recordset(null::public.${table}, $1::text::jsonb)`, [JSON.stringify(rows)]);
           await tx.unsafe(`analyze public.${table}`);
@@ -111,7 +112,7 @@ export async function open(mode, id) {
       }
     },
     async rename(key, name) {
-      await writer.unsafe(`update public.${author} set name = $1 where id = $2`, [name, key]);
+      await writer.unsafe(`update public.${author} set name = $1 where id = $2`, [name, key], { prepare: true });
     },
     async close() {
       try {

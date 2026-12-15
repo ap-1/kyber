@@ -1,0 +1,125 @@
+import { setTimeout as sleep, setImmediate as yieldNow } from "node:timers/promises";
+import { percentiles } from "./workload.mjs";
+
+// One writer, one row, a different listening client. A newer result can
+// supersede any number of intermediate versions, but never the final one.
+export async function measureTicks(adapter, { count, seconds, rates, timeout = 30000 }) {
+  let latest = -1;
+  let sent = 0;
+  let repeated = 0;
+  const observed = new Map();
+  const failure = Promise.withResolvers();
+  let stopped = false;
+  failure.promise.catch(() => { stopped = true; });
+  let target;
+  let ready;
+  function emit(v) {
+    const at = performance.now();
+    if (!Number.isSafeInteger(v) || v < latest || v > sent || (latest === -1 && v !== 0)) {
+      failure.reject(new Error(`Invalid counter: saw ${v}, previously ${latest}, sent ${sent}`));
+    } else if (v === latest) {
+      repeated++;
+    } else {
+      latest = v;
+      observed.set(v, at);
+      if (v === target) ready.resolve();
+    }
+  }
+  function waitFor(v) {
+    if (latest === v) return Promise.resolve();
+    target = v;
+    ready = Promise.withResolvers();
+    return ready.promise;
+  }
+  async function timed(task, ms = timeout) {
+    const timer = setTimeout(() => failure.reject(new Error(`Last seen ${latest}, sent ${sent}`)), ms);
+    try {
+      return await Promise.race([failure.promise, task()]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const start = performance.now();
+  await timed(async () => {
+    await adapter.listen(emit, failure.reject);
+    await waitFor(0);
+  });
+  const initialMs = performance.now() - start;
+  const write = async (samples, due) => {
+    const v = ++sent;
+    const s = { v, sent: performance.now(), due };
+    samples.push(s);
+    await adapter.write(v);
+    s.ack = performance.now();
+  };
+  async function roundTrip(samples) {
+    await timed(async () => {
+      await write(samples);
+      await waitFor(sent);
+    });
+  }
+  for (let i = 0; i < 8; i++) await roundTrip([]);
+  const trials = [];
+  function finish(kind, samples, duration, rate) {
+    for (const s of samples) s.seen = observed.get(s.v) ?? null;
+    const offered = rate ? rate * seconds : samples.length;
+    trials.push({ kind, rate, offered, duration, samples, ...summarize(samples, duration) });
+  }
+  const isolated = [];
+  for (let i = 0; i < count; i++) {
+    await sleep(20);
+    await roundTrip(isolated);
+  }
+  finish("isolated", isolated, performance.now() - isolated[0].sent);
+  const serial = [];
+  const begin = performance.now();
+  do {
+    await roundTrip(serial);
+  } while (performance.now() < begin + seconds * 1000);
+  finish("serial", serial, performance.now() - begin);
+  for (const rate of rates) {
+    await sleep(200);
+    const samples = [];
+    const pending = new Set();
+    const start = performance.now();
+    await timed(async () => {
+      for (let i = 0; i < rate * seconds; i++) {
+        const due = start + i * 1000 / rate;
+        while (performance.now() < due) {
+          const left = due - performance.now();
+          if (left > 2) await sleep(left - 1);
+          else await yieldNow();
+        }
+        // Don't replay an overdue burst or let the client queue grow unbounded.
+        // Unsent slots still count against the offered workload.
+        if (stopped) return;
+        if (pending.size >= 64 || performance.now() >= due + 1000 / rate) continue;
+        const p = write(samples, due).catch(failure.reject).finally(() => pending.delete(p));
+        pending.add(p);
+      }
+      if (!samples.length) throw new Error("No write fit the requested interval");
+      await Promise.all(pending);
+      await waitFor(sent);
+    }, timeout + seconds * 1000);
+    finish("paced", samples, Math.max(seconds * 1000, performance.now() - start), rate);
+  }
+  await timed(() => sleep(200));
+  return { initialMs, repeated, trials };
+}
+
+export function summarize(samples, duration) {
+  const delivered = samples.filter((s) => s.seen !== null);
+  const gaps = delivered.slice(1).map((s, i) => s.seen - delivered[i].seen);
+  return {
+    writes: samples.length,
+    delivered: delivered.length,
+    withinFrame: delivered.filter((s) => s.seen - (s.due ?? s.sent) <= 1000 / 60).length,
+    within50ms: delivered.filter((s) => s.seen - (s.due ?? s.sent) <= 50).length,
+    perSecond: delivered.length * 1000 / duration,
+    fromSend: percentiles(delivered.map((s) => s.seen - s.sent)),
+    fromAck: percentiles(delivered.map((s) => s.seen - s.ack)),
+    write: percentiles(samples.map((s) => s.ack - s.sent)),
+    gap: gaps.length ? percentiles(gaps) : null,
+    finalMs: samples.at(-1).seen - samples.at(-1).sent,
+  };
+}
