@@ -9,7 +9,7 @@ import { dropWithWorker, liveSkip, restartWorker, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { reruns: number; deltas: number; run_ms: number; run_wait_ms: number; probe_ms: number; probe_wait_ms: number };
+type Server = { preloaded: boolean; reruns: number; deltas: number; run_ms: number; run_wait_ms: number; probe_ms: number; probe_wait_ms: number };
 
 describe("kyber.rerun_max_share", { skip }, () => {
   const name = "kyber_test_rerun_share";
@@ -97,6 +97,11 @@ describe("kyber.rerun_max_share", { skip }, () => {
   };
 
   test("a cheap query's wait is the size it was charged, never rounded up to a millisecond", { timeout: 180_000 }, async (t) => {
+    // The second write's commit must wake the worker, which marks the query dirty and waits for its time. Not preloaded, no
+    // backend wakes it: from Postgres 16 a flush does, through the condition variable a logical walsender waits on, which only
+    // max_wal_senders above 0 broadcasts; otherwise the worker finds the commit at its next look, every 10 ms.
+    const [{ v, senders }] = (await sql.query<{ v: number; senders: number }>("select current_setting('server_version_num')::int as v, current_setting('max_wal_senders')::int as senders")) as [{ v: number; senders: number }];
+    if (!(await server()).preloaded && (v < 160000 || senders === 0)) return t.skip("not preloaded, the worker finds a commit by looking every 10 ms, not when it lands");
     // At 5 percent a run of some 25 µs puts its query off by some 500 µs, which the next write often lands inside. WaitLatch
     // counts whole milliseconds: waiting in them, rounded up, the worker slept to the next millisecond, and a delivery the wait
     // held came 0.5 to 1 ms after the wait was over (1.05 ms at the median). The timer ends it on time, but for its own
