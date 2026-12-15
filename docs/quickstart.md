@@ -11,7 +11,7 @@ Pick Docker for the quickest local setup, or install the extension into an exist
 
 ### Docker
 
-The published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.0`) extend the official `postgres` image with Kyber installed, `CREATE EXTENSION kyber` run in `POSTGRES_DB` at first start, and `wal_level = logical` set on Postgres 14–18:
+The published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.1`) extend the official `postgres` image with Kyber installed, `CREATE EXTENSION kyber` run in `POSTGRES_DB` at first start, and `wal_level = logical` set on Postgres 14–18:
 
 ```sh
 docker run -d --name kyber -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/reylosql/kyber:18
@@ -21,7 +21,7 @@ docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_leve
 ```
  version 
 ---------
- 0.1.0
+ 0.1.1
 (1 row)
 
  wal_level 
@@ -34,14 +34,14 @@ Its URL is `postgres://postgres:postgres@localhost:5432/postgres`. In the steps 
 
 ### PGXN or `.deb` package
 
-On an existing Postgres 14–19 server, install from PGXN (0.1.0 is published with `testing` status) or download the `.deb` package for PGDG's `postgresql-<major>` (Debian 12 and 13, Ubuntu 22.04 and 24.04, `amd64` and `arm64`) from the [v0.1.0 release](https://github.com/reylosql/kyber/releases/tag/v0.1.0):
+On an existing Postgres 14–19 server, install from PGXN (0.1.1 is published with `testing` status) or download the `.deb` package for PGDG's `postgresql-<major>` (Debian 12 and 13, Ubuntu 22.04 and 24.04, `amd64` and `arm64`) from the [v0.1.1 release](https://github.com/reylosql/kyber/releases/tag/v0.1.1):
 
 ```sh
 # PGXN
 pgxn install --testing kyber
 
 # Or Debian / Ubuntu (.deb from GitHub Releases)
-sudo apt install ./postgresql-18-kyber_0.1.0-1_amd64.deb
+sudo apt install ./postgresql-18-kyber_0.1.1-1_amd64.deb
 ```
 
 Then enable logical WAL (on Postgres 14–18) and run `CREATE EXTENSION kyber` as shown below.
@@ -85,11 +85,11 @@ sudo -u postgres psql -c "SELECT kyber.version()"
 CREATE EXTENSION
  version 
 ---------
- 0.1.0
+ 0.1.1
 (1 row)
 ```
 
-No preload and no further restart are needed. A database with no live queries runs no worker and holds no slot.
+No preload and no further restart are needed. A database with no live queries runs no worker and holds no slot. To upgrade an existing installation, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`.
 
 ## A table to watch
 

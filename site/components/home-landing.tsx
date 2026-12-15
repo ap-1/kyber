@@ -461,7 +461,7 @@ function OverviewCards() {
             <Kw>create extension</Kw> kyber;
           </span>
           <span className="kh-ov-line">
-            <Kw>select</Kw> kyber.<Fn>version</Fn>(); <Cm>-- 0.1.0</Cm>
+            <Kw>select</Kw> kyber.<Fn>version</Fn>(); <Cm>-- 0.1.1</Cm>
           </span>
           <span className="kh-ov-line">
             <Cm>-- worker starts on first watch</Cm>

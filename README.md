@@ -52,14 +52,14 @@ Multi-arch images (`amd64` and `arm64`) cover Postgres 14 through 19 (`ghcr.io/r
 
 ### Existing Postgres 14–19 server
 
-Install the extension with PGXN, a `.deb` package from the [v0.1.0 release](https://github.com/reylosql/kyber/releases/tag/v0.1.0), or a source build:
+Install the extension with PGXN, a `.deb` package from the [v0.1.1 release](https://github.com/reylosql/kyber/releases/tag/v0.1.1), or a source build:
 
 ```sh
-# PGXN (0.1.0 is published with testing status)
+# PGXN (0.1.1 is published with testing status)
 pgxn install --testing kyber
 
 # Or Debian / Ubuntu (PGDG Postgres 14–19, amd64 and arm64)
-sudo apt install ./postgresql-18-kyber_0.1.0-1_amd64.deb
+sudo apt install ./postgresql-18-kyber_0.1.1-1_amd64.deb
 
 # Or build from a checkout of this repository
 make -C extension && sudo make -C extension install
@@ -71,6 +71,8 @@ On Postgres 14–18, enable logical WAL and restart Postgres; Postgres 19 enable
 ALTER SYSTEM SET wal_level = logical; -- Postgres 14–18 only, then restart Postgres
 CREATE EXTENSION kyber;
 ```
+
+To upgrade an existing installation, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`.
 
 ## TypeScript driver
 
