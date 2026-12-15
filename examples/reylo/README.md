@@ -1,6 +1,6 @@
 # Kyber example: Reylo's `.sql` imports, live
 
-A Node project whose queries are `.sql` files typed by Reylo, run on `kybersql` once and then live. `kybersql` runs an import through its Standard Query member, `~standard.query`, and imports nothing of Reylo's: the import's input goes in, its output comes back, the same values `.run()` returns. A live query resolves with that output, then delivers every commit that changes it as events whose rows have the import's row type.
+Run Reylo's typed `.sql` file imports as one-shot or live queries with `kybersql`. The driver calls each import's Standard Query interface (`~standard.query`) without importing Reylo itself, preserving the exact input and output types of `.run()` across live events:
 
 ```ts
 const todos = await sql.query(listTodos, { owner: "ada" });                       // { id: string; title: string; done: boolean; created_at: string }[]
@@ -14,7 +14,7 @@ live.data;                                                                      
 
 ## Run it
 
-This example links a build of Reylo's `main`, whose imports carry `~standard.query` with each column's decoder and an `output`, so kybersql decodes each value once. Reylo 0.7.0 predates these members. Clone Reylo beside this repository, at `../reylo` from its root, and build it there as Reylo's `AGENTS.md` describes: `nub run build` writes `dist/reylo` and the engine binary's package beside it. Then run `nub install` here.
+This example links against Reylo's `main` branch, whose imports expose `~standard.query` with per-column decoders and `output` (Reylo 0.7.0 predates this). Clone Reylo beside this repo at `../reylo`, build it with `nub run build` per Reylo's `AGENTS.md`, then run `nub install` here:
 
 ```sh
 make -C ../../extension install                                # the extension live queries need, for the pg_config on PATH
@@ -38,11 +38,9 @@ removed at 2: Write the engine
 open: 2
 ```
 
-A list comes in the order Postgres returns it, as SQL written by hand does. `list_recent.sql` orders by `created_at desc`, which can tie, and is live like any other list. So is an import's `.extend()`.
-
-With `kyber` created, the live queries rerun inside Postgres and only the rows that change reach the client. Without it, `sql.watch` refuses to start, saying what to do, and `sql.query` runs as before.
+Lists arrive in Postgres's own order, including ties (`list_recent.sql` orders by `created_at desc`) and `.extend()` variants. With `kyber` installed, live queries rerun inside Postgres and send only changed rows. Without it, `sql.watch` refuses to start with a clear message while `sql.query` keeps working.
 
 ## What is checked
 
-- `src/types.ts`, by `nub run typecheck`: an import's output on `sql.query`, by its cardinality (`get_todo.sql`, the row or null), its row type on every live handler and event, an input of the wrong type or missing a key refused, a list whose ORDER BY can tie (`list_recent.sql`) live like any other, and a query with exactly one row (`count_open.sql`) live as a value, with no row handlers.
-- `src/live.test.ts`, by `nub run test`: the output equals `.run()`'s, plain SQL once and live with its row typed by hand, the first result, an `added` and a `removed` event keyed by id with the writer's transaction id on its batch, a list whose ORDER BY can tie held to `.run()`, an import's `.extend()` with a filter and a sort, and a value that changes.
+- **`src/types.ts` (`nub run typecheck`):** verifies `sql.query` return types by cardinality (`get_todo.sql` returns a row or `null`), row types on every live event handler, rejection of invalid or missing inputs, lists with tying `ORDER BY` (`list_recent.sql`), and single-row value queries (`count_open.sql`, which disallow row handlers).
+- **`src/live.test.ts` (`nub run test`):** verifies parity with `.run()`, hand-typed plain SQL (one-shot and live), initial results, `added`/`removed` events keyed by `id` with writer `txids`, tie ordering against `.run()`, `.extend()` filters and sorts, and live single-value updates.

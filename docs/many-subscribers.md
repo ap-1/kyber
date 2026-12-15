@@ -1,10 +1,6 @@
 # Many subscribers and games
 
-A live query that many clients watch costs one rerun per commit, whatever the number of clients. The app carries each change on to its sockets.
-
-## One watch per query
-
-Watch each distinct query once per app process, and send each change to every socket that wants it. A `watch()` per socket does the first for you: the `watch()`es of one client with the same query, parameters and identity share one subscription.
+A live query watched by thousands of clients still costs one rerun per commit, and calling `watch()` per socket shares one subscription whenever the query, parameters, and identity match:
 
 ```ts
 import { postgres } from "kybersql";
@@ -23,7 +19,7 @@ wss.on("connection", async (socket, request) => {
 });
 ```
 
-Each handle has its own `data` and events, so each socket's change is serialized on its own. One watch per room, fanned out by the app, serializes each change once:
+Each handle still keeps its own `data` and callbacks, so each socket serializes the change separately. Holding one watch per room and fanning out in your app serializes each change once:
 
 ```ts
 const sockets = new Set<WebSocket>(); // the room's sockets, added as they join
@@ -35,7 +31,7 @@ await sql<{ id: number; body: string }[]>`select id, body from messages where ro
 });
 ```
 
-One room's last 20 messages watched by 10,000 subscribers in one process, then one insert at a time (`kybersql/bench/fanout.ts`, Postgres 18.6 on an M1 Max at load averages of 13 to 16):
+Measured with 10,000 subscribers watching one room's last 20 messages in one process, inserting one row at a time (`kybersql/bench/fanout.ts`, Postgres 18.6 on an M1 Max at load averages of 13 to 16):
 
 | How the app watches | Last subscriber saw it, median | App CPU per message |
 | --- | --- | --- |
@@ -45,11 +41,11 @@ One room's last 20 messages watched by 10,000 subscribers in one process, then o
 
 ## A room on one app process
 
-Route a room's clients to one app process, for example by hashing the room's id at the load balancer. Then one room is one subscription. Without it, each app process that holds a client of the room holds a subscription of its own, which costs the worker one more delivery per change.
+Route all clients of a room to the same app process, for example by hashing the room ID at the load balancer. That keeps one room to one subscription. Without sticky routing, every app process with a client in that room holds its own subscription, adding one extra worker delivery per change.
 
 ## Access at join
 
-Check that a client may read a room when it joins, then watch the room once as a role that may read all of it:
+Check room membership once when a client connects, then watch the room under a shared role that can read all messages:
 
 ```ts
 const [member] = await sql`select 1 from members where room = ${room} and user_id = ${userId}`;
@@ -57,18 +53,18 @@ if (!member) return socket.close(4403, "not a member");
 const live = await sql`select id, body from messages where room = ${room} order by id desc limit 50`.watch();
 ```
 
-Row-level security per viewer, through `sql.as()`, makes one query per viewer. Each identity's rerun costs about 18 µs of worker CPU per message ([measured](design.md#matching-at-scale)), so a room of 100,000 viewers would take about 1.8 s of the worker's time for every message.
+Using `sql.as()` for per-viewer row-level security creates a separate live query per viewer. Each identity's rerun takes about 18 µs of worker CPU per message ([measured](design.md#matching-at-scale)), so 100,000 viewers in one room would burn ~1.8 s of worker time on every message.
 
 ## Per-tick state
 
-Positions, cursors, presence and typing status can be rows that a live query carries, written as one commit per tick:
+Positions, cursors, presence, and typing status can live in tables watched by live queries, written as one commit per tick:
 
 ```ts
 // every 50 ms: every player's position in one statement
 await sql`update players p set x = u.x, y = u.y from unnest(${ids}::int[], ${xs}::real[], ${ys}::real[]) u(id, x, y) where p.id = u.id`;
 ```
 
-One transaction per tick moving every player, one live query per zone (`kybersql/bench/ticks.ts`, the same machine):
+Measured with one transaction per tick moving every player and one live query per zone (`kybersql/bench/ticks.ts`, same machine):
 
 | Players, zones | Ticks a second, aiming at 20 | Commit per tick | Commit to event, median | Worker |
 | --- | --- | --- | --- | --- |
@@ -76,13 +72,14 @@ One transaction per tick moving every player, one live query per zone (`kybersql
 | 10,000, 500 | 20.0 | 46 ms | 34 ms | 54% of a core |
 | 50,000, 500 | 3.1 | 328 ms | 162 ms | 54% of a core |
 
-Past ten thousand players at 20 Hz the write gives out before Kyber does. At that size, keep positions in the room process's memory, send them on its own channel at its tick, and write Postgres at checkpoints: every few seconds, and on the events that matter. Live queries carry the checkpoints to scoreboards, lobbies and everything else that reads them.
+When to keep high-frequency state outside Postgres:
 
-Events stay outside Kyber: reactions, pings, per-frame input and anything that must arrive faster than a tick go through the app's room process or a pub/sub of its own, such as Redis or NATS. Kyber carries no message that is not a commit.
+- **Past ~10,000 players at 20 Hz:** The write saturates Postgres before Kyber does. Keep positions in the room process's memory, broadcast them directly on its tick, and flush checkpoints to Postgres every few seconds (plus on important game events). Live queries then feed scoreboards, lobbies, and dashboards from those checkpoints.
+- **Transient fire-and-forget events:** Reactions, pings, and per-frame input that need sub-tick latency belong in the room process or a dedicated pub/sub like Redis or NATS. Kyber only delivers committed transactions.
 
 ## Queues and `LISTEN`/`NOTIFY`
 
-Fan-out needs no queue. A work queue such as [pgmq](https://github.com/pgmq/pgmq) gives each message to one reader, and `LISTEN`/`NOTIFY` serializes every notifying commit in the cluster on one lock ([`async.c`](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/commands/async.c#L1295)). A live query's change already reaches every subscriber, through shared memory to the app process.
+Fan-out does not need a queue. Work queues like [pgmq](https://github.com/pgmq/pgmq) deliver each message to a single consumer, and `LISTEN`/`NOTIFY` serializes every notifying commit in the cluster on one lock ([`async.c`](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/commands/async.c#L1295)). A live query already delivers changes to every subscriber via shared memory into your app process.
 
 ## Where the milliseconds go
 
@@ -92,4 +89,4 @@ Fan-out needs no queue. A work queue such as [pgmq](https://github.com/pgmq/pgmq
 | App process to a player | Half the player's round trip |
 | The browser draws it | Up to a frame, 16.7 ms at 60 Hz |
 
-The worker is one process per database, which reruns every live query of that database in turn. A bigger server speeds up writes, not live-query work.
+Each database has one worker process that reruns its live queries sequentially. Adding cores speeds up database writes, not a single worker's live-query loop.

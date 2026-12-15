@@ -1,6 +1,6 @@
 # Draw
 
-A canvas everyone draws on at once, live at [draw.kybersql.com](https://draw.kybersql.com). Tail the live query every page reads:
+A shared canvas everyone draws on at once, live at [draw.kybersql.com](https://draw.kybersql.com). Tail the live query powering every browser:
 
 ```sh
 curl -N https://draw.kybersql.com/api/demo/stream
@@ -8,7 +8,7 @@ curl -N https://draw.kybersql.com/api/demo/stream
 
 ## Running it
 
-Point it at a Postgres database with Kyber, then start the server and the page:
+Point the app at a Postgres database with Kyber installed, then start the server and Vite dev server:
 
 ```sh
 nub install
@@ -17,7 +17,13 @@ nub run server
 nub run dev
 ```
 
-The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor, with the stroke they're drawing; and `events`, a log of what visitors did, the newest 5,000 kept. `tail-prod.ts` prints each event as Postgres commits it, and skips the old ones leaving:
+On startup, the server creates three tables:
+
+- `strokes` — one row per finished stroke.
+- `cursors` — one unlogged row per visitor, holding their cursor and active stroke.
+- `events` — a rolling log of visitor actions (newest 5,000 rows kept).
+
+The `tail-prod.ts` script prints each new event as Postgres commits it and ignores pruned rows:
 
 ```ts title="tail-prod.ts"
 import { postgres } from "kybersql"; // augmented postgres.js
@@ -38,13 +44,13 @@ for await (const e of await events.watch()) { // live change stream!
 }
 ```
 
-Run it beside the page:
+Run it alongside the page:
 
 ```sh
 node --env-file=.env.local tail-prod.ts
 ```
 
-To clear the canvas on every page, delete its strokes with the database's own URL, which visitors don't have:
+To clear the canvas for every visitor, delete all strokes using the database URL (which visitors do not have):
 
 ```sh
 nub run clear
@@ -54,18 +60,23 @@ nub run clear
 
 | File | What it does |
 | --- | --- |
-| `server.ts` | Writes every visitor's cursor and the stroke they're drawing to `cursors`, and finished strokes to `strokes`, in one statement every 50 ms. Follows both tables with live queries, and streams each commit to every page |
-| `src/canvas.ts` | Turns events into strokes on a `<canvas>`, and sends this page's own |
-| `src/main.ts` | The page: colors, widths, other visitors' cursors, and <kbd>D</kbd> to draw |
-| `src/world.ts` | The rules both sides check: how far out a point can be, the colors and widths |
+| `server.ts` | Flushes visitor cursors to `cursors` and finished strokes to `strokes` in one statement every 50 ms. Watches both tables with live queries and streams every commit to connected pages. |
+| `src/canvas.ts` | Renders incoming events onto a `<canvas>` and streams this visitor's own pointer samples. |
+| `src/main.ts` | Page UI: color palette, stroke widths, peer cursors, and <kbd>D</kbd> to draw. |
+| `src/world.ts` | Shared validation rules for bounds, colors, and stroke widths. |
 
-Points are pixels from the centre of the canvas, so a wide window sees more of the drawing than a phone. A new page fetches the last 60 seconds from `/api/demo/replay`, then streams from its last event. Strokes fade after 60 seconds, and the server deletes their rows a few seconds later. Each commit to `cursors` goes to every page as it lands, with every position the pointer went through and when its page sampled it. Pages play other visitors' cursors back on that clock, a little behind, so they move as the hand did. `cursors` is an unlogged table, so it writes no WAL, and `kyber.track` lets live queries read it.
+Key implementation details:
 
-To deploy, build the page and a server with kybersql bundled into it, and run it under a supervisor that restarts it:
+- **Centered coordinates.** Points are stored as pixel offsets from the canvas center, so wider screens simply reveal more of the canvas.
+- **Replay then stream.** New visitors fetch the last 60 seconds from `/api/demo/replay`, then stream live updates from the last event onward. Strokes fade out after 60 seconds and are deleted a few seconds later.
+- **Smooth cursor playback.** Each `cursors` commit carries every sampled pointer point and its client timestamp. Other browsers play strokes back on that clock, slightly behind real time, so lines animate smoothly.
+- **Unlogged cursor state.** The `cursors` table is unlogged to skip WAL writes; `kyber.track` lets live queries watch it anyway.
+
+To deploy, build the frontend and bundled server, then run the server under a restarting supervisor:
 
 ```sh
 nub run build
 node dist-server/server.js
 ```
 
-The server exits on any error it can't recover from. Pages reconnect by themselves and get the last 60 seconds again.
+The server exits on unrecoverable errors. Connected browsers reconnect automatically and replay the last 60 seconds.

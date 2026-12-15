@@ -1,23 +1,21 @@
 # Running Kyber in production
 
-Kyber is a preview, and runs inside your Postgres. This page covers what to set, who may start live queries, post-quantum TLS, where the worker runs, what it holds, how to watch it, and what happens when it fails.
+Kyber is a preview that runs inside Postgres. This guide covers settings, role access, post-quantum TLS, standbys, memory sizing, monitoring, and crash recovery.
 
 ## The settings to know
 
-Most of Kyber's settings can stay at their defaults. These seven are the ones to look at before live queries see real traffic:
-
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
-| `kyber.rerun_timeout` | 10 s | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Lower it to what the slowest live query needs. Each database's worker runs one query at a time, so one slow query holds back every other live query in its database for as long as it runs. At 0 there is no limit. It can also be set per role ([per-role limits](#per-role-limits)) |
-| `kyber.max_worker_memory` | A sixteenth of the server's memory | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Lower it when several databases run live queries, since each database's worker takes a sixteenth ([sizing](#sizing-and-memory)) |
-| `kyber.max_result_rows` and `kyber.max_result_bytes` | 100,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | [Page with `LIMIT`](../kybersql/README.md#paging), or raise them for larger results. Each run holds its rows' text while it runs, and a whole result goes to each new subscriber |
-| `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
-| `kyber.rerun_max_share` | 10% | How much of the worker's time one live query may take. At 10, a run of 100 ms runs again no sooner than 900 ms later, however many commits reach it. A query whose runs take under 1 ms waits only while another live query waits for the worker. | Lower it to keep one busy query from crowding out the rest; raise it to let a query stay closer to its commits |
-| `kyber.delta_path` | on | Whether a query whose rows each come from one table's row is answered by running it for the changed rows alone ([below](#delivered-states)) | Turn it off to have every change run the whole query |
-| `kyber.delta_aggregates` | maintain | How a change reaches an aggregate query: `maintain` keeps each group's aggregates, `probe` reads the changed groups through the statement, and `off` runs the query | Set `probe` or `off` to rule the kept aggregates out while looking into a result |
-| `kyber.delta_members` | 100,000 rows | For an aggregate query on a table whose replica identity is neither `FULL` nor holds the grouping columns, how many rows the worker remembers the group of, so that an update or a delete changes its group alone. For a query whose sublink equates a column outside its table's replica identity, or an aggregate query whose joins read one, how many of that table's rows it remembers the values of. A map that is quick to read is made right after the query's first run; a larger one after the first update or delete that needs it, which runs | Raise it for larger tables, or set `REPLICA IDENTITY FULL` on the table, which needs no memory and lets an update move the kept aggregates without reading the group |
+| `kyber.rerun_timeout` | 10 s | Maximum time for one rerun. Exceeding it ends that live query with an error naming the setting. | Lower to what your slowest live query needs. Because each database's worker runs one query at a time, one slow query stalls the rest. `0` disables the limit; also configurable [per role](#per-role-limits). |
+| `kyber.max_worker_memory` | 1/16 of server RAM | Memory one database's worker may hold (read sets, row hashes, plans, caches). Past it, new queries are refused and growing ones end. | Lower if several databases run live queries, since each worker takes its own sixteenth ([sizing](#sizing-and-memory)). |
+| `kyber.max_result_rows`, `kyber.max_result_bytes` | 100,000 rows, 8 MB | Maximum size of a single live query's result. Exceeding either ends the query. | [Page with `LIMIT`](../kybersql/README.md#paging), or raise for larger results. Each rerun buffers its rows' text and sends full results to new subscribers. |
+| `kyber.delivery_memory` | 64 MB | Shared memory across the server for results awaiting delivery. Clients falling more than a quarter behind reconnect and resync. | Raise if `evictions` in `kyber.server()` climbs. |
+| `kyber.rerun_max_share` | 10% | Share of worker time one live query may consume. At 10%, a 100 ms rerun waits at least 900 ms before running again. Sub-millisecond queries wait only when another query is queued. | Lower to stop a busy query from starving others; raise to keep a query closer to commits. |
+| `kyber.delta_path` | on | Enables incremental per-key probing for queries whose rows map 1:1 to a single table ([below](#delivered-states)). | Turn off to force full reruns on every change. |
+| `kyber.delta_aggregates` | `maintain` | Controls aggregate updates: `maintain` updates kept group states, `probe` re-reads changed groups via SQL, `off` reruns the whole query. | Set to `probe` or `off` when troubleshooting aggregate results. |
+| `kyber.delta_members` | 100,000 rows | Caps how many row-to-group (or join/sublink column) mappings the worker caches when a table's replica identity is neither `FULL` nor covers those columns. Small maps build right after the first run; larger ones build on the first update or delete. | Raise for larger tables, or set `REPLICA IDENTITY FULL` on the table to avoid the map and update aggregates directly. |
 
-Only a superuser may change them. Set one for the server with `ALTER SYSTEM` and a reload, which reaches a running worker:
+Most other settings can stay at their defaults (see [the extension's README](../extension/README.md) for warnings, lock timeouts, delta checks, and pass gap). Only a superuser may change Kyber settings. Apply server-wide changes with `ALTER SYSTEM` and reload so running workers pick them up:
 
 ```sh
 sudo -u postgres psql -c "ALTER SYSTEM SET kyber.rerun_timeout = '5s'" -c "SELECT pg_reload_conf()"
@@ -31,25 +29,26 @@ ALTER SYSTEM
 (1 row)
 ```
 
-A session knows Kyber's settings only once it has loaded the library, so `SHOW kyber.rerun_timeout` fails with `unrecognized configuration parameter` until the session has called one of Kyber's functions, such as `SELECT kyber.version()`. Before Postgres 17, `ALTER SYSTEM SET kyber.…` needs `LOAD 'kyber'` first in that session.
+A few notes on applying settings:
 
-For a single database, `ALTER DATABASE … SET` sets one, which takes effect when that database's worker next starts. The remaining settings, warnings about slow or delayed queries, the lock timeout, the delta path's checks and the pass gap, are in [the extension's README](../extension/README.md).
+- **Loading parameters in a session:** `SHOW kyber.rerun_timeout` returns `unrecognized configuration parameter` until the session loads the library (for example, by calling `SELECT kyber.version()`). Before Postgres 17, run `LOAD 'kyber'` before `ALTER SYSTEM SET kyber.…`.
+- **Per-database overrides:** Use `ALTER DATABASE … SET`. Changes take effect when that database's worker next starts.
 
 Postgres's own settings matter too:
 
 | Setting | Why |
 | --- | --- |
-| `wal_level = logical` | Needed before Postgres 19. Postgres 19 switches logical WAL on at the first live query |
-| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server, and [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) one for the server and one for each database with something to expire or write |
-| `max_slot_wal_keep_size` | Bounds the WAL the worker's slot may hold back. Without it, a worker that falls far behind holds WAL until the disk is full. Past it, the worker ends, and every live query in its database subscribes again |
+| `wal_level = logical` | Required before Postgres 19. Postgres 19 turns logical WAL on automatically at the first live query. |
+| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per database with live queries, on top of existing usage. [Loss windows](#loss-windows) add one server-wide worker; [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) add one server-wide launcher plus one sweeper per active database. |
+| `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk. Past the limit, the worker exits and live queries resubscribe. |
 
 ## Access to live queries
 
-By default, any role that can log in may start a live query. A lock-down limits that to the roles you grant, and per-role settings bound what one role's live queries can cost the others.
+By default, any role that can log in may start live queries. You can restrict access to specific roles and apply per-role limits so one role cannot starve others.
 
 ### The default
 
-Every role that can log in may start a live query: the install grants kyber's functions to `PUBLIC`, as Postgres does for any function. Each of those functions shows no ACL until one is set:
+On install, Postgres grants `EXECUTE` on Kyber's functions to `PUBLIC`, so their ACLs start empty:
 
 ```text
 =# select p.oid::regprocedure as function, p.proacl from pg_proc p where p.pronamespace = 'kyber'::regnamespace order by 1;
@@ -67,7 +66,7 @@ Every role that can log in may start a live query: the install grants kyber's fu
 
 ### Live queries for some roles only
 
-Revoke the functions from `PUBLIC` and grant them to the roles that may, in each database that has the extension:
+Revoke `EXECUTE` from `PUBLIC` and grant it only to approved roles in each database that has the extension:
 
 ```sql
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC;
@@ -89,7 +88,7 @@ GRANT
 (7 rows)
 ```
 
-A role left out gets Postgres's own error from SQL:
+Unapproved roles get standard Postgres permission errors from SQL:
 
 ```text
 shop=> select * from kyber.subscribe(1, 'select id, total from orders order by id');
@@ -98,34 +97,34 @@ shop=> select kyber.server();
 ERROR:  permission denied for function server
 ```
 
-In kybersql, its `watch()` rejects with what to grant, and its ordinary queries go on:
+In `kybersql`, `.watch()` rejects with the exact `GRANT` needed while ordinary queries keep working:
 
 ```text
 LiveError: This client's role may not use live queries: permission denied for kyber.subscribe(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO reporting allows it.
 ```
 
-What the grant covers:
+How the grant behaves:
 
-- **The role that calls `kyber.subscribe` needs it**, directly or through a role it inherits from. With `sql.as({ role })`, that is the client's own login role. The role a query runs as needs no grant of its own, and a role that may only `SET ROLE` to a granted role, without inheriting from it, is refused.
-- **A role that loses it loses its live queries.** A `REVOKE`, or a membership revoked that the grant came through, ends each live query that role started at the worker's next pass, with the reason; other roles' live queries go on:
+- **Checked on the calling role.** The role calling `kyber.subscribe` must hold the grant (directly or by inheritance). With `sql.as({ role })`, that is the client's login role — the impersonated role needs no grant, and a role that can only `SET ROLE` without inheriting is refused.
+- **Revocation ends active queries.** Revoking `EXECUTE` (or the inherited role membership) terminates that role's live queries on the worker's next pass, leaving other roles untouched:
 
   ```text
   LiveError: permission denied for function subscribe: role "app" may no longer start live queries, so the ones it started end. GRANT EXECUTE ON FUNCTION kyber.subscribe TO app allows it again
   ```
 
-- **The driver calls the other functions too**, so grant them all. Without `kyber.next` no result arrives, and without `kyber.position` the driver's `sync()` fails. Without `kyber.unsubscribe`, `kyber.server` or `kyber.log_standby_snapshot` a live query goes on: the worker drops a subscription its client stops reading, and the last two only help a standby's first worker start on a quiet primary.
+- **Grant the full schema.** The driver also calls `kyber.next` (to read results) and `kyber.position` (for `sync()`). Without `kyber.unsubscribe`, `kyber.server`, or `kyber.log_standby_snapshot`, queries still run, though the last two help a standby's first worker start on a quiet primary.
 
 ### Dumps, updates and reinstalls
 
 | What happens | The lock-down |
 | --- | --- |
-| `pg_dump`, then `pg_restore` into another database | Kept: the dump carries the `REVOKE` and `GRANT` |
-| `ALTER EXTENSION kyber UPDATE` | Kept, as long as the update script replaces these functions in place, which keeps their grants |
-| `DROP EXTENSION kyber`, then `CREATE EXTENSION kyber` | Lost: the functions are granted to `PUBLIC` again, so apply the lock-down again in the same migration |
+| `pg_dump`, then `pg_restore` into another database | Kept: the dump carries the `REVOKE` and `GRANT` statements. |
+| `ALTER EXTENSION kyber UPDATE` | Kept, as long as the update script replaces functions in place. |
+| `DROP EXTENSION kyber`, then `CREATE EXTENSION kyber` | Lost: functions default back to `PUBLIC`, so re-apply the lock-down in the same migration. |
 
 ### Per-role limits
 
-All of a database's live queries rerun in one worker, one at a time, so one slow query holds every other's while it runs. A superuser can bound a role's reruns with settings set for it:
+Because one worker reruns a database's live queries sequentially, a single slow query holds back every other live query in that database. A superuser can cap a role's reruns:
 
 ```sql
 ALTER ROLE app SET kyber.rerun_timeout = '5s';     -- a rerun past it ends that live query, saying so
@@ -141,27 +140,27 @@ ALTER ROLE
 (1 row)
 ```
 
-- **Whose settings count:** the role that calls `kyber.subscribe`, taken as it subscribes, and the role a query runs as, through `sql.as({ role })`. Settings made with `ALTER ROLE … IN DATABASE` work as for any setting.
-- **They only tighten.** A query is held to the tightest of the server's, the database's and both roles' values, so a looser one set for a role changes nothing.
-- **A role cannot lift them.** Only a superuser sets either, in a session or through `as.settings`:
+- **Whose settings apply:** both the role calling `kyber.subscribe` (read at subscribe time) and the role running the query via `sql.as({ role })`. `ALTER ROLE … IN DATABASE` works as usual.
+- **Tightest value wins.** A query obeys the strictest setting across the server, database, and both roles; looser role overrides are ignored.
+- **Roles cannot raise their own limits.** Only a superuser may set either parameter in a session or via `as.settings`:
 
   ```text
   shop=> set kyber.rerun_timeout = 0;
   ERROR:  permission denied to set parameter "kyber.rerun_timeout"
   ```
 
-  Where kyber is not preloaded, the same `SET` succeeds in a new session as a placeholder, and loading kyber in that session refuses it with `WARNING:  permission denied to set parameter "kyber.rerun_timeout"`, keeping the role's value.
+  If Kyber is not preloaded, `SET` succeeds as a placeholder until the library loads, at which point Postgres logs `WARNING:  permission denied to set parameter "kyber.rerun_timeout"` and keeps the role's value.
 
-- **A statement timeout is no bound.** A `statement_timeout` set for a role also limits that role's reruns, but a subscriber can set it back to 0, as in any session.
-- **The share is per query.** It bounds each of a role's queries, not the role's queries together.
+- **`statement_timeout` is not a ceiling.** It also applies to reruns, but a subscriber can reset it to `0` inside its session.
+- **Share is per query.** `kyber.rerun_max_share` bounds each individual query, not the role's combined queries.
 
-A rerun past the timeout ends its live query:
+A rerun that exceeds its timeout terminates that live query:
 
 ```text
 LiveError: The live query ran past kyber.rerun_timeout (300 ms)
 ```
 
-Measured on Postgres 18.6: one role's live query counting 200 million rows, beside another role's live query on a one-row table. The time from the other role's write to its live query's result, while the count ran, over three runs of each setup and four with no timeout:
+Measured on Postgres 18.6: one role's live query counting 200 million rows alongside another role's live query on a one-row table (write-to-delivery latency for the second role while the count ran, across 3–4 runs per setup):
 
 | Setup | While the count ran |
 | --- | --- |
@@ -169,23 +168,23 @@ Measured on Postgres 18.6: one role's live query counting 200 million rows, besi
 | Lock-down, counting role not granted | 2 to 12 ms; the count is refused |
 | `kyber.rerun_timeout = '200ms'` for the counting role | 3 to 17 ms; the count ended at 200 ms, before the write |
 
-With the timeout, the stall a role can cause is at most its timeout, since the worker runs nothing else meanwhile and a rerun past it ends.
+With a timeout in place, a role can stall the worker for at most its timeout before its query is terminated.
 
 ## Post-quantum TLS
 
-Traffic recorded today can be read once a quantum computer breaks the key exchange that protected it. All of Kyber's traffic runs on the client's own connections, so TLS that agrees keys with ML-KEM covers it.
+Traffic recorded today could be decrypted once a quantum computer breaks classical key exchange. Because Kyber runs over your client's regular Postgres connections, enabling ML-KEM TLS covers all live-query traffic too.
 
 ### The server
 
-Postgres 18 and later offer ML-KEM once `ssl_groups` lists it, when built with OpenSSL 3.5 or later:
+Postgres 18 and later support ML-KEM when built against OpenSSL 3.5+ and configured in `ssl_groups`:
 
 ```sh
 sudo -u postgres psql -c "ALTER SYSTEM SET ssl_groups = 'X25519MLKEM768:X25519:prime256v1'" -c "SELECT pg_reload_conf()"
 ```
 
-The hybrid `X25519MLKEM768` pairs ML-KEM with X25519, so a session is never weaker than with X25519 alone. A client without it agrees keys with X25519, as before. Postgres's default lists only `X25519:prime256v1`, and Postgres 14 to 17 take a single curve in `ssl_ecdh_curve`, so they cannot offer ML-KEM. The `kyber-postgres` image sets it from 18.
+The hybrid `X25519MLKEM768` pairs ML-KEM with X25519, so connections are never weaker than X25519 alone, and older clients fall back to X25519. Postgres's default is `X25519:prime256v1`; Postgres 14–17 accept only one curve via `ssl_ecdh_curve` and cannot offer ML-KEM. The `kyber-postgres` image enables it from Postgres 18 onward.
 
-To see what a server agrees, with OpenSSL 3.5 or later:
+Verify the negotiated group with OpenSSL 3.5+:
 
 ```sh
 openssl s_client -starttls postgres -connect db.example.com:5432 -brief < /dev/null 2>&1 | grep group
@@ -197,111 +196,113 @@ Negotiated TLS1.3 group: X25519MLKEM768
 
 ### The client
 
-On Node 22.20, 24.5 or later, whose OpenSSL is 3.5, kybersql offers ML-KEM over TLS. To refuse a server that does not agree keys with it:
+On Node 22.20+, 24.5+, or newer (which ship OpenSSL 3.5), `kybersql` offers ML-KEM automatically over TLS. To reject servers that do not negotiate it:
 
 ```ts
 const sql = postgres(url, { ssl: { ecdhCurve: "X25519MLKEM768" } });
 ```
 
-An `ssl` object also verifies the server's certificate, against Node's CAs or its own `ca`. A live query's connections take the same options. Against a server without ML-KEM, connecting fails with TLS's `handshake failure` alert.
+Passing an `ssl` object also verifies the server certificate against Node's CAs (or your custom `ca`), and applies to live-query connections too. Connecting to a server without ML-KEM fails with a TLS `handshake failure` alert.
 
 ### The certificate
 
-A certificate signed with ML-DSA keeps a quantum computer from posing as the server, and kybersql verifies one like any other. SCRAM's channel binding hashes the certificate with its signature's hash function, and ML-DSA names none. So kybersql logs in without the binding under the default `channel_binding=prefer`, and refuses under `require`. Through Postgres 19, psql and other libpq clients fail that login with `could not find digest for NID UNDEF` unless given `channel_binding=disable`.
+An ML-DSA certificate prevents a quantum computer from impersonating the server, and `kybersql` verifies it normally. Because SCRAM channel binding hashes the certificate using its signature hash — and ML-DSA has none — `kybersql` skips channel binding under the default `channel_binding=prefer` and refuses under `require`. Through Postgres 19, `psql` and other libpq clients fail unless given `channel_binding=disable` (`could not find digest for NID UNDEF`).
 
 ## Delivered states
 
-Each state a live query delivers comes from Postgres in one of two ways:
+Every state a live query delivers is produced by Postgres in one of three ways:
 
-- **A run.** The worker ran the whole statement, as the subscriber's role and settings, and the state is the result Postgres returned.
-- **A probe, on the delta path.** For a statement whose rows each come from one row of one table, the worker runs the statement for the keys of the rows a commit changed, and merges the rows Postgres returned for those keys into the last state. Rows no commit changed are carried over.
-- **A group, for an aggregate.** For a statement that groups one table's rows by its columns, a commit names the groups its rows left and joined, and only those groups' rows are replaced. The worker keeps each group's `count`, `sum`, `avg`, `min`, and `max` as Postgres's own aggregate states, moved by Postgres's own functions, and reads a group's rows again where those cannot say what is left. Other aggregates are read through the statement, one group at a time ([the design](design.md#the-delta-path)).
+- **A full run.** The worker reruns the entire statement under the subscriber's role and settings and delivers Postgres's exact output.
+- **A delta probe.** For statements whose rows map 1:1 to a single table's rows, the worker runs the statement only for the keys a commit changed and merges the returned rows into the previous state. Unchanged rows carry over.
+- **A group update (aggregates).** For queries grouping one table's rows by its columns, a commit identifies the groups its rows left or joined, and only those groups update. The worker maintains `count`, `sum`, `avg`, `min`, and `max` using Postgres's own aggregate functions and re-reads a group's rows when an inverse is unavailable. Other aggregates probe one group at a time ([the design](design.md#the-delta-path)).
 
-Probed and kept states are checked against runs. A query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed. One whose run takes under 50 ms is checked sooner, while the worker has nothing else to do (`kyber.delta_scrub_share`): within milliseconds on a quiet server. Until its check, a client holds the state as the path built it. Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
+Delta-maintained states are continuously verified against full runs. A modified query is checked once `kyber.delta_check_seconds` (60 s) elapses; queries under 50 ms are also checked in idle worker time (`kyber.delta_scrub_share`), often within milliseconds on a quiet server. Until checked, clients see the delta-built state. Any mismatch logs a `WARNING` naming the statement, increments the `kyber.server()` counter, repairs clients with a full run, and disables the delta path for that statement until restart.
 
 ## Loss windows
 
-A table can trade durability for commit speed, by a bound its owner names ([the rules](../extension/README.md#loss-windows)). A transaction that writes only such tables commits without waiting for the disk.
+A table can trade bounded durability for faster commits ([the rules](../extension/README.md#loss-windows)). Transactions writing only loss-window tables commit without waiting for disk flush:
 
 ```sql
 SELECT kyber.loss_window('cursors', '50 ms');
 ```
 
-- **What a crash takes back:** at most the last window of commits, and only of transactions that wrote nothing else. The WAL writer flushes on its own too, within three times `wal_writer_delay` (600 ms by default), so a longer window changes nothing.
-- **What live queries see:** a commit once it is flushed, so within its window. Every state they show is flushed before they show it.
-- **What it takes:** the preload, and one of `max_worker_processes` for the flusher from the first such commit on.
-- **Failover:** a synchronous standby is not waited for either, so a failover can lose up to a window of commits.
+- **Crash loss:** at most one window of commits, and only for transactions that wrote nothing else. Postgres's WAL writer flushes on its own within `3 × wal_writer_delay` (600 ms by default), so larger windows have no effect.
+- **Live query visibility:** live queries see a commit only after it flushes (within its window). Every delivered state is already durable.
+- **Requirements:** Kyber preloaded, plus one `max_worker_processes` slot for the flusher starting at the first loss-window commit.
+- **Failover:** commits do not wait for synchronous standbys either, so a failover can also lose up to one window.
 
 ## Coalesced writes
 
-A table written many times a second by key, such as cursors or presence, can hold its writes for its loss window and write only the newest row for each key ([the rules](../extension/README.md#coalesced-writes)).
+Tables updated many times per second by key (cursors, presence) can buffer writes for their loss window and flush only the newest row per key ([the rules](../extension/README.md#coalesced-writes)):
 
 ```sql
 SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
 ```
 
-- **What it saves:** one row version for each key a window, in one commit, which live queries see as one change.
-- **What a crash takes back:** the writes still held, at most a window of them while the sweeper keeps up. A clean shutdown writes them first.
-- **What it takes:** the preload; the database's sweeper, one of `max_worker_processes`; and shared memory for what is held, up to `kyber.coalesce_memory` (64 MB) across the server.
-- **What the writer sees:** `INSERT 0 1` at once, and its row once the sweeper has written it. A write the table refuses then, by a policy or a constraint, is dropped, counted and logged.
+- **Savings:** one row version per key per window, written in a single commit and seen by live queries as one change.
+- **Crash loss:** buffered writes (at most one window while the sweeper keeps up). Clean shutdown flushes them first.
+- **Requirements:** Kyber preloaded, one `max_worker_processes` slot for the database's sweeper, and shared memory up to `kyber.coalesce_memory` (64 MB server-wide).
+- **Writer visibility:** writes immediately return `INSERT 0 1` and become readable once the sweeper commits them. Writes rejected at flush time by a policy or constraint are dropped, counted, and logged.
 
 ## Expiry and connections
 
-A table's rows can be deleted at the time in one of their columns, and rows that belong to one of the app's clients can end with it ([the rules](../extension/README.md#expiry-and-connections)).
+Rows can automatically expire at a timestamp column, and per-client rows can disappear when their client disconnects ([the rules](../extension/README.md#expiry-and-connections)):
 
 ```sql
 SELECT kyber.expiry('sessions', 'expires_at');
 ```
 
-- **How soon:** within `kyber.sweep_interval` (100 ms) of a row's time, while the sweeper keeps up. A connection's rows go within its proxy's lapse and a sweep of the process dying.
-- **What it takes:** the preload; a launcher, one of `max_worker_processes` for the server; and a sweeper, one more, in each database with something to expire. With none free, the server's log says so once a minute, and rows stay until one is.
-- **What it costs:** one delete a sweep for each table, each in its own transaction, through the index on the column. Live queries see each delete as a commit.
-- **Locks and refusals:** a table locked for more than a second is passed over until the next sweep. In a deadlock with a client's statement, the sweeper gives way. A row a foreign key or a trigger holds stays while the others go. Either is in the server's log, once a minute per table. DDL that needs the database to itself, such as `DROP DATABASE`, stops its sweeper first.
-- **A standby:** its rows go as the primary deletes them. Expiry is set on the primary.
+- **Timing:** expired rows delete within `kyber.sweep_interval` (100 ms) while the sweeper keeps up. Connection-owned rows delete within the proxy lapse plus one sweep after the process dies.
+- **Requirements:** Kyber preloaded, one server-wide launcher worker, and one sweeper worker per database with active expirations (all counted against `max_worker_processes`). If no worker slot is free, Postgres logs a message once a minute and rows wait.
+- **Cost:** one indexed `DELETE` transaction per table per sweep. Live queries observe each delete as an ordinary commit.
+- **Locks and blockers:** tables locked over 1 second wait until the next sweep; on deadlocks the sweeper yields. Rows blocked by a foreign key or trigger remain while others delete. Failures log at most once a minute per table. Database-exclusive DDL (`DROP DATABASE`) stops the sweeper first.
+- **Standbys:** configure expiry on the primary; deletes replicate normally.
 
 ## Unlogged tables
 
-A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows. Where kyber is preloaded, a transaction that writes only such tables commits without waiting for the disk.
+Rows that do not need to survive a crash (such as presence) can live in unlogged tables and still power live queries ([the rules](../extension/README.md#unlogged-tables)). They write no row WAL, and when Kyber is preloaded, transactions touching only tracked unlogged tables commit without waiting for disk flush:
 
 ```sql
 CREATE UNLOGGED TABLE presence (user_id int PRIMARY KEY, room int NOT NULL);
 SELECT kyber.track('presence');
 ```
 
-- **What a crash takes back:** every row, as Postgres empties the table at recovery. Clients subscribe again and read it empty.
-- **What it writes to the WAL:** 136 bytes for a transaction that upserts one row, its commit and a message naming the table, against 190 bytes for the same row in a logged table, on Postgres 18.
-- **What the worker spends:** the matching of a logged table, and a flush of each commit's WAL, as the writer did not wait for it. At 1,000 one-row commits a second on Postgres 18, that came to 86 to 104 µs a row, against 71 to 76 µs for a logged table. Ticks of 1,000 rows cost 3.7 to 4.0 µs a row either way.
-- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table. Without the preload, each commit also waits for its flush, as a commit to a logged table does.
-- **A file in the data directory:** `kyber_track.key`, the key that signs each transaction's message, made by the first write to a tracked table.
-- **A standby:** Postgres reads no unlogged table there, so a live query that reads one can run only on the primary.
+- **Crash recovery:** Postgres truncates unlogged tables on crash recovery; clients resubscribe and see the empty table.
+- **WAL overhead:** 136 bytes for a single-row upsert (commit + table marker) versus 190 bytes on a logged table (Postgres 18).
+- **Worker cost:** normal matching plus flushing each commit's WAL (since writers didn't wait). At 1,000 single-row commits/s on Postgres 18, that took 86–104 µs/row versus 71–76 µs logged; 1,000-row ticks took 3.7–4.0 µs/row either way.
+- **Requirements:** preloading for row-level matching and flushless commits, plus shared memory up to `kyber.tracked_memory` (64 MB server-wide). Without preloading — or past the memory cap — writes wake every live query on the table and commits wait for WAL flush.
+- **Signing key:** the first write creates `kyber_track.key` in the data directory to sign each transaction's marker message.
+- **Standbys:** Postgres cannot read unlogged tables during recovery, so live queries over tracked unlogged tables run only on the primary.
 
 ## On a standby
 
-From Postgres 16, live queries can run on a physical standby instead of the primary. The worker, its slot and its memory then live on the standby, and a crash of the worker restarts the standby rather than the primary.
+From Postgres 16 onward, live queries can run on a physical standby instead of the primary. The worker, slot, and memory move off the primary, and a worker crash only restarts the standby.
 
-1. Install the extension's files on both servers, and run `CREATE EXTENSION kyber` on the primary. Its catalogs replicate.
-2. On the primary, set `wal_level = logical`, and `kyber.worker = off` to keep live queries off it.
-3. On the standby, set `wal_level = logical` and `hot_standby_feedback = on`, and stream from a physical slot on the primary. These are the standby's own settings: `ALTER SYSTEM` on the primary does not reach it.
-4. Point the driver's live queries at the standby. Every other statement stays on the primary:
+1. Install Kyber's extension files on both servers and run `CREATE EXTENSION kyber` on the primary (its catalogs replicate).
+2. On the primary, set `wal_level = logical` and `kyber.worker = off` to keep live queries off it.
+3. On the standby, set `wal_level = logical` and `hot_standby_feedback = on`, streaming from a physical slot on the primary. Set these directly on the standby (`ALTER SYSTEM` on the primary does not replicate).
+4. Point the driver's live queries at the standby; all other queries stay on the primary:
 
 ```ts
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-A live query's first result waits for the standby to replay every commit the primary had when the query was asked for, so a write or a `CREATE TABLE` that came just before it is in it. The driver's `sync()` takes its position from the primary, then waits for the standby to reach it. So does `awaitTxId()`, unless the standby has already shown that commit in a delivery or a [proof](design.md#catching-up). Families and the delta path run on the standby as on a primary. What else to know:
+A new live query waits for the standby to replay everything committed on the primary when `.watch()` was called, so recent writes and `CREATE TABLE` statements are visible immediately. Both `sync()` and `awaitTxId()` anchor to the primary's position and wait for standby replay (unless a delivery or [proof](design.md#catching-up) already confirmed the commit). Families and the delta path work identically on a standby.
 
-- **Conflicts:** one past `max_standby_streaming_delay` cancels the worker's transaction, never the worker, and its queries run again.
-- **Vacuum:** with `hot_standby_feedback`, a slow run holds it back on the primary. The primary's `pg_replication_slots` shows the standby's `xmin` and `catalog_xmin`, which the worker holds until it exits, a minute after the last subscription.
-- **Disk:** on the standby, `max_slot_wal_keep_size` bounds the WAL the worker's slot keeps.
-- **Restarts:** a restart, a promotion or a lost slot on the standby makes each live query subscribe again.
-- **Replay stalled:** a new live query that the standby can't catch up to within 10 seconds is refused, with how far replay got. So is every new live query on a standby kept behind by a `recovery_min_apply_delay` above 10 seconds.
-- **Latency:** with the standby on the primary's machine, the median delivery came under 1 ms after the commit in every shape measured, against under 0.3 ms on the primary ([measured](design.md#on-a-standby)). Across machines, add the replication lag.
+Operational notes for standbys:
 
-[The design](design.md#on-a-standby) has the details.
+- **Recovery conflicts:** conflicts past `max_standby_streaming_delay` cancel only the worker's transaction, not the worker itself; queries rerun automatically.
+- **Vacuum:** `hot_standby_feedback` lets a slow rerun hold back vacuum on the primary. Check the primary's `pg_replication_slots` for `xmin` and `catalog_xmin`, held until the worker exits (one minute after the last subscription ends).
+- **Disk:** set `max_slot_wal_keep_size` on the standby to cap WAL retained by the worker's slot.
+- **Restarts and promotion:** a standby restart, promotion, or lost slot causes live queries to resubscribe cleanly.
+- **Stalled replay:** new live queries time out after 10 seconds if standby replay cannot catch up (including when `recovery_min_apply_delay` exceeds 10 s), reporting how far replay reached.
+- **Latency:** colocated on the primary's machine, median delivery stays under 1 ms versus under 0.3 ms on the primary ([measured](design.md#on-a-standby)). Across hosts, add replication lag.
+
+See [the design](design.md#on-a-standby) for full details.
 
 ## Sizing and memory
 
-Each database with live queries has one worker, which runs on one core. A live query's memory in the worker grows with its result's rows. Measured on Postgres 18.7, for a query over rows of about 100 bytes:
+Each database with live queries runs one single-core worker. Per-query worker memory scales with result size (measured on Postgres 18.7 with ~100-byte rows):
 
 | Rows in each result | Per live query, delta path off | On it, after a change | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
@@ -310,15 +311,16 @@ Each database with live queries has one worker, which runs on one core. A live q
 | 100 | 12.7 KB | 23.3 KB | 5,100, 2,800 |
 | 10,000 | 201 KB | 630 KB | 325, 104 |
 
-Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. Queries that read the same rows, such as one per user under row-level security, share the worker's index of those rows' keys: 24 queries of the same 10,000 rows hold 223 KB each. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
+How memory adds up in practice:
 
-By default the limit is a sixteenth of the server's memory, and at least 16 MB: 256 MB on a machine with 4 GB. The server's memory is the machine's, or a container's or systemd unit's limit below it, read when the worker starts and at each reload. `max_memory` in `kyber.server()` shows the limit in force. The limit is per database, so three databases with live queries can hold three times it. [The design](design.md#what-the-worker-holds) has the measurements, and what Postgres keeps in a worker for good, which the worker gives back by ending and starting again.
-
-A live query whose scan cannot use an index reads its table whole, and every write to that table runs it again. The `coarse` field of `kyber.server()` counts those queries, and `coarse_queries` names the commonest.
+- **Shared queries and RLS:** subscriptions with identical SQL, parameters, role, and settings share one query in the worker (1,000 clients = 1 query). Separate queries reading the same rows (such as per-user RLS queries) share the worker's row-key index: 24 queries over the same 10,000 rows use 223 KB each.
+- **Resident overhead and in-flight runs:** actual worker RSS is roughly `1.5×` what `kyber.max_worker_memory` accounts for, before counting shared buffers. One active rerun sits outside the budget, holding its rows' text (up to `kyber.max_result_bytes`) and output bodies (up to ~4× that).
+- **Default budget:** `kyber.max_worker_memory` defaults to 1/16 of host, container, or systemd RAM (minimum 16 MB; 256 MB on a 4 GB machine), checked at worker start and reload and shown as `max_memory` in `kyber.server()`. Because the limit is per database, three active databases can use 3× as much. See [the design](design.md#what-the-worker-holds) for details on automatic worker recycling.
+- **Coarse scans:** a query without an index scans its whole table and reruns on every write to it. Watch `coarse` and `coarse_queries` in `kyber.server()` to spot them.
 
 ## `kyber.server()`
 
-The function reports the worker of the database it runs in, as JSON. Any role with `EXECUTE` on it may call it, every role until a [lock-down](#live-queries-for-some-roles-only). Statement text is shown only to roles that `pg_stat_activity` would show it to. From the quickstart's database, with its one live query and one update to its row:
+The `kyber.server()` function returns the current database worker's state as JSON. Any role with `EXECUTE` may call it (everyone until [locked down](#live-queries-for-some-roles-only)); statement text is redacted unless `pg_stat_activity` would show it to the caller. Sample output from the quickstart database after one live query and one update:
 
 ```sh
 sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
@@ -366,38 +368,38 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `gap_waits`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `parallel_runs`, `replay_waits`, and `replay_misses` came after this capture.
+Later fields added after this capture include `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `off_path_statements`, `pass_gap_ms`, `gap_waits`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `parallel_runs`, `replay_waits`, and `replay_misses`.
 
-The fields to watch:
+Key fields to monitor:
 
 | Field | What it says |
 | --- | --- |
-| `worker`, `waiting` | The worker's process id, 0 when none runs, and what it waits for while it makes its slot, such as open transactions |
-| `queries`, `subscriptions` | Live queries the worker runs, and the subscriptions sharing them |
-| `memory`, `max_memory` | What the worker holds, against `kyber.max_worker_memory`, in bytes |
-| `coarse`, `coarse_queries` | Queries whose last run read a table whole, so that every write to it runs them, and the commonest of their statements. Without its index on `owner`, the quickstart's query counts here |
-| `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
-| `delta_mismatches`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0. `probation_passes` and `probation_failures` are deprecated, always 0, and gone in 0.2.0 |
-| `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
-| `parallel_runs` | Runs that launched a parallel worker: a run alone plans as a client's would once a run of it read every table whole ([runs in parallel](design.md#runs-in-parallel)). Each takes its workers from `max_parallel_workers` and `max_worker_processes`, which the database's clients share, and with none free runs serial |
-| `batches`, `turns` | Batches the worker ran, and the transactions they ran in: one a batch on a primary, and on a standby one more after each run that calls a function of the database's own |
-| `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; turns that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, where a probe's query runs instead |
-| `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
-| `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
-| `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |
-| `tracked` | When preloaded: the bytes of tracked tables' rows `waiting` across the server, and the transactions since it started whose rows waited in shared memory, `queued`, or reached every live query on their tables, `whole` |
+| `worker`, `waiting` | Worker PID (`0` when stopped) and what it waits on while creating its slot (such as open transactions). |
+| `queries`, `subscriptions` | Distinct live queries running in the worker and total subscriptions sharing them. |
+| `memory`, `max_memory` | Current worker memory vs. `kyber.max_worker_memory`, in bytes. |
+| `coarse`, `coarse_queries` | Count and commonest statements of queries that scanned a whole table (like the quickstart query without an index on `owner`). |
+| `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
+| `delta_mismatches`, `off_path` | Delta results that differed from a full run, and statements removed from the delta path. Both should stay `0`. (`probation_passes` and `probation_failures` are deprecated and removed in 0.2.0.) |
+| `recycles`, `last_recycle` | How often and when the worker restarted itself to reclaim permanent Postgres cache memory. |
+| `parallel_runs` | Full runs that launched parallel workers ([runs in parallel](design.md#runs-in-parallel)), sharing `max_parallel_workers` and `max_worker_processes` with normal clients. |
+| `batches`, `turns` | Batches processed and transactions used (one per batch on a primary; extra turns on a standby after runs calling user-defined functions). |
+| `conflicts`, `replay_waits`, `replay_misses` | On a standby: recovery-cancelled transactions, turns that waited for WAL replay, and timeouts that fell back to full runs. |
+| `loss_windows` | Preloaded: flushless `commits`, flusher `flushes`, and flusher PID (`flusher`, or `null` when idle). |
+| `expiry` | Preloaded: database sweeper PID (`sweeper`, or `null`) and rows deleted since start (`swept`). |
+| `coalesced` | Preloaded: server-wide buffered bytes (`waiting`) and writes `written` or `dropped` since start. |
+| `tracked` | Preloaded: server-wide unlogged bytes `waiting`, plus transactions matched row-by-row (`queued`) vs. waking whole tables (`whole`). |
 
-[The extension's README](../extension/README.md) lists every field. The view `pg_stat_activity` shows the statement the worker is running, under `backend_type = 'kyber worker'`, and `pg_cancel_backend` on the worker ends that run and its live query.
+See [the extension's README](../extension/README.md) for every field. You can inspect the worker's active statement in `pg_stat_activity` (`backend_type = 'kyber worker'`), and cancel a stuck rerun with `pg_cancel_backend(pid)`.
 
 ## Upgrading and uninstalling
 
-The worker's slot is temporary: nothing of it outlives the worker, so a stopped server holds none.
+The worker's logical replication slot is temporary, so a stopped server holds none.
 
-- **A new build of Kyber.** Install its files, then restart Postgres, so that the worker and every session load the same build.
-- **A new Postgres major version, with `pg_upgrade`.** Build and install Kyber for the new version, then run `pg_upgrade` as usual. No slot is in its way.
-- **Uninstalling.** Run `DROP EXTENSION kyber` in each database that has it, and remove `kyber` from `shared_preload_libraries` if you added it. Lower `wal_level` too if nothing else needs it.
+- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`.
+- **Major Postgres upgrades (`pg_upgrade`):** install Kyber for the new Postgres version and run `pg_upgrade` as usual — no slot gets in the way.
+- **Uninstalling:** run `DROP EXTENSION kyber` in each database, remove `kyber` from `shared_preload_libraries` if present, and lower `wal_level` if nothing else needs it.
 
-Dropping a database is refused while its worker runs, even `WITH (FORCE)`, since the worker's slot is active. Running `ALTER DATABASE … ALLOW_CONNECTIONS false` ends the worker, and the drop works once it has ended:
+Dropping a database fails while its worker holds an active slot, even with `WITH (FORCE)`. Disallow connections first so the worker exits, then drop:
 
 ```sh
 sudo -u postgres psql -c "ALTER DATABASE waitdemo ALLOW_CONNECTIONS false"
@@ -409,11 +411,11 @@ ALTER DATABASE
 DROP DATABASE
 ```
 
-With `shared_preload_libraries = 'kyber'` and a restart, `DROP DATABASE` works at once; [the extension's README](../extension/README.md#preloading) lists what else the preload changes.
+With `shared_preload_libraries = 'kyber'` enabled, `DROP DATABASE` works immediately; [the extension's README](../extension/README.md#preloading) lists every preloading difference.
 
 ## Worker crashes
 
-The worker is a process inside Postgres. If it dies abnormally, from a bug or the out-of-memory killer, Postgres treats that as possible shared-memory corruption, as it does for any extension's process: it ends every session on the server and recovers. In a run on Postgres 18, after the worker was killed with `SIGKILL`, the server's log read:
+Because the worker runs inside Postgres, an abnormal exit (a crash or OOM kill) is treated by Postgres as potential shared-memory corruption: Postgres terminates every session and runs crash recovery, just like any other extension crash. After killing the worker with `SIGKILL` on Postgres 18, the server log read:
 
 ```
 LOG:  background worker "kyber worker" (PID 69) was terminated by signal 9: Killed
@@ -421,6 +423,6 @@ LOG:  all server processes terminated; reinitializing
 LOG:  database system was not properly shut down; automatic recovery in progress
 ```
 
-An unrelated session got `the database system is in recovery mode`. The live query in that run connected again by itself, subscribed again, and caught up 1.2 s after the kill, with its result delivered whole as a resync.
+Unrelated sessions saw `the database system is in recovery mode`. The live query reconnected automatically, resubscribed, and caught up 1.2 s later with a full resync.
 
-To keep this risk off your primary, run the worker [on a standby](#on-a-standby). The `kyber.max_worker_memory` limit keeps the worker's own memory from growing until the out-of-memory killer takes it. A query that ignores its timeout is a different case: the worker ends cleanly, without a crash, every client subscribes again, and the next worker refuses that query.
+To isolate your primary from worker crashes, run live queries [on a standby](#on-a-standby). Keep `kyber.max_worker_memory` bounded so the worker stays clear of the OOM killer. A query that ignores its timeout does not crash the server: the worker exits cleanly, clients resubscribe, and the next worker refuses that query.
