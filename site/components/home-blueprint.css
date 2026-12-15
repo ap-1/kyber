@@ -459,16 +459,18 @@
   font: 600 0.8125rem/1rem var(--font-code);
   letter-spacing: 0.08em;
   color: var(--color-fd-primary);
-  text-shadow: 0 0 10px rgb(124 58 237 / 0.28);
+  text-shadow: 0 0 10px color-mix(in oklab, var(--dk-accent) 35%, transparent);
   user-select: none;
 }
 
+/* Neon tube: a near-white core, a tight halo in the accent, then two wide falloffs. */
 .dark .kh-bp-index {
-  color: #cfa0ff;
+  color: color-mix(in oklab, var(--dk-accent) 35%, white);
   text-shadow:
-    0 0 6px rgb(196 144 255 / 0.72),
-    0 0 16px rgb(153 51 255 / 0.54),
-    0 0 28px rgb(153 51 255 / 0.28);
+    0 0 3px var(--dk-accent),
+    0 0 10px var(--dk-accent),
+    0 0 22px var(--dk-accent),
+    0 0 46px color-mix(in oklab, var(--dk-accent) 70%, transparent);
 }
 
 /* Prominent section-wide SQL | Reylo switcher centered above Beat 03's H2. */
