@@ -643,6 +643,23 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
     }
   });
 
+  test("a zone found once is known again in any case, and a name it does not match is still refused", async () => {
+    // The worker keeps the zones it has found by name upper-cased: the same verdicts, without listing the zone directory again.
+    const at = (zone: string) => sql.as({ settings: { TimeZone: zone } }).watch<{ at: string }>("select at::text as at from zoned where id = 1", []);
+    for (const zone of ["Asia/Kathmandu", "ASIA/KATHMANDU", "aSiA/kAtHmAnDu", "Asia/Kathmandu"]) {
+      const live = await at(zone);
+      assert.deepEqual(live.data, [{ at: "2026-01-01 17:45:00+05:45" }], zone);
+      await live.close();
+    }
+    for (const zone of ["Asia/Kathmandux", "Asia/Kathmand", "Asia/Kathmandu ", "Asia//Kathmandu", "Asia/./Kathmandu", "Asia/../Asia/Kathmandu", "Asia/Kathmandu/", "Asıa/Kathmandu"])
+      await assert.rejects(at(zone), (e) => e instanceof LiveError && /TimeZone/.test(e.message), zone);
+    // Refused names are not kept: one refused before is refused again, and the zone it is not still works.
+    await assert.rejects(at("Asia/Kathmandux"), (e) => e instanceof LiveError && /TimeZone/.test(e.message));
+    const live = await at("asia/kathmandu");
+    assert.deepEqual(live.data, [{ at: "2026-01-01 17:45:00+05:45" }]);
+    await live.close();
+  });
+
   test("a worker whose budget fills with what no live query holds ends, and its successor takes new live queries", { timeout: 300_000 }, async () => {
     const kept = await sql.watch<{ at: string }>("select at::text as at from zoned where id = 1", []);
     const before = await server();

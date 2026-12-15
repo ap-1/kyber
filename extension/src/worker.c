@@ -6898,6 +6898,22 @@ parse_offset(const char **p, int *seconds)
 }
 
 /*
+ * The zones zone_refusal found a file for, by name upper-cased. Finding one lists each directory its name passes
+ * through, a few hundred entries, for every subscription that names it: a quarter of what a new subscription cost the
+ * worker. pg_open_tzfile matches each part of a name in its directory without regard to ASCII case, and matches nothing
+ * for an empty part or one that begins with a dot, so an ASCII name upper-cased has the verdict of every name that
+ * differs from it only in case, and the names kept are at most the zone files, a few hundred, whatever subscribers
+ * name. A name with no file is not kept, and is looked up again each time, as is one with a byte past ASCII, which no
+ * zone file's name has and a locale may fold otherwise.
+ */
+typedef struct KnownZone
+{
+	char		name[TZ_STRLEN_MAX + 1];
+} KnownZone;
+
+static HTAB *known_zones = NULL;
+
+/*
  * Why a subscription's TimeZone is refused, or NULL. Postgres keeps every zone a process loads for its life, about 24 kB each, and a POSIX zone is any string, so a subscriber naming a new one each time would fill the worker for good. A zone with a file in the time zone directory is one of a few hundred, whatever its case (Postgres's cache knows a zone by its name upper-cased), and so is a fixed offset in whole quarter hours, as Postgres names one a session sets (`<+05:30>-05:30`): every real zone's offset is one.
  */
 static const char *
@@ -6913,16 +6929,40 @@ zone_refusal(int nsettings, char **settings)
 		if (settings[i] == NULL || value == NULL || pg_strcasecmp(settings[i], "timezone") != 0)
 			continue;
 		known = pg_strcasecmp(value, "UTC") == 0 || pg_strcasecmp(value, "GMT") == 0;
-		/* With a buffer for the canonical name it looks each part up in its directory's listing, which no `..` is in. */
 		if (!known && strlen(value) <= TZ_STRLEN_MAX)
 		{
-			char		canonical[TZ_STRLEN_MAX + 1];
-			int			fd = pg_open_tzfile(value, canonical);
+			char		upper[TZ_STRLEN_MAX + 1];
+			bool		ascii = true;
+			int			k;
 
-			if (fd >= 0)
+			for (k = 0; value[k] != '\0'; k++)
 			{
-				close(fd);
-				known = true;
+				ascii = ascii && !IS_HIGHBIT_SET(value[k]);
+				upper[k] = pg_ascii_toupper((unsigned char) value[k]);
+			}
+			upper[k] = '\0';
+			if (ascii && known_zones == NULL)
+			{
+				HASHCTL		ctl;
+
+				ctl.keysize = sizeof(KnownZone);
+				ctl.entrysize = sizeof(KnownZone);
+				known_zones = hash_create("kyber known zones", 32, &ctl, HASH_ELEM | HASH_STRINGS);
+			}
+			known = ascii && hash_search(known_zones, upper, HASH_FIND, NULL) != NULL;
+			/* With a buffer for the canonical name it looks each part up in its directory's listing, which no `..` is in. */
+			if (!known)
+			{
+				char		canonical[TZ_STRLEN_MAX + 1];
+				int			fd = pg_open_tzfile(value, canonical);
+
+				if (fd >= 0)
+				{
+					close(fd);
+					known = true;
+					if (ascii)
+						(void) hash_search(known_zones, upper, HASH_ENTER, NULL);
+				}
 			}
 		}
 		if (!known && value[0] == '<')
