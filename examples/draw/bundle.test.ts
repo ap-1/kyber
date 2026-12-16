@@ -79,6 +79,13 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     run('pg_basebackup', '-h', '127.0.0.1', '-p', String(base), '-U', 'postgres', '-D', standby, '-R', '-X', 'stream');
     conf(standby, 'hot_standby = on', 'hot_standby_feedback = on');
     start(standby, base + 1);
+    // The server takes a database with the extension, and watches on the standby, which must have replayed its creation by then.
+    const psql = (port: number, text: string) => run('psql', '-XAtq', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', text).trim();
+    psql(base, 'create extension kyber');
+    for (const until = Date.now() + 30_000; psql(base + 1, "select count(*) from pg_extension where extname = 'kyber'") !== '1'; ) {
+      assert.ok(Date.now() < until, 'the standby never replayed the extension');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     host = await proxy(`postgres://postgres@127.0.0.1:${base}/postgres`, true, false, `postgres://postgres@127.0.0.1:${base + 1}/postgres`);
     const started = (server = spawn(process.execPath, [join(root, 'dist-server/server.js')], {
       env: { ...process.env, DATABASE_URL: host.url, HOST: '127.0.0.1', PORT: String(base + 2) },

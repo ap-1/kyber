@@ -711,10 +711,24 @@ describe("a rerun's limits", { skip: server }, () => {
       const other = await new Live().subscribe("select id, v from b where id = 5");
       assert.ok((await cheap.next())?.rows);
       assert.ok((await other.next())?.rows);
-      // A fast run after the first, whose cold start can take a millisecond or more.
-      await sql.query("update a set v = v + 1 where id = 5");
-      assert.ok((await cheap.next())?.edits);
+      // Fast runs until one took under a millisecond: the first few make the statement's plan, which in a build with sanitizers can take longer, and the share forgives a wait only where one of the last two runs took less.
+      const warm = async () => {
+        let ran = Infinity;
+        for (let tries = 0; ran >= 0.8; tries++) {
+          assert.ok(tries < 50, `a run that should take under 1 ms took ${ran} ms`);
+          const before = await state();
+          await sql.query("update a set v = abs(v) + 1 where id = 5");
+          assert.ok((await cheap.next())?.edits);
+          // The worker counts a run once its batch is over, after its result has gone out.
+          let after = await state();
+          for (const until = Date.now() + 5000; after.reruns === before.reruns && Date.now() < until; after = await state()) await sleep(2);
+          assert.equal(after.worker, before.worker, "the worker that counted the run is the one that ran before it");
+          assert.ok(after.reruns > before.reruns, "the worker never counted the run");
+          ran = after.run_ms - before.run_ms;
+        }
+      };
       for (let i = 0; i < 3; i++) {
+        await warm();
         await sleep(200);
         // A slow run after a fast one: charged at most twice the last run's time and 10 ms, which the role's 1 percent makes a wait
         // of up to a second, longer than any client takes to commit again; and the fast run before it still counts it as a query

@@ -3039,6 +3039,59 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  // What a probe read beside the driving table joins its query's read set, and the probe carries on from an error there. The error may cost that query a run, and nothing else: no result delivered before its reads are watched, no later change to them missed, and nothing left in the indexes of memory the read set's end frees. The build fails each allocating call of an addition in turn, until one goes through.
+  faultsTest("an error at any step of adding a probe's reads to a read set sends its query to a run, which a build with -DKYBER_FAULTS plants", { timeout: 120_000 }, async () => {
+    // The commit ring wakes a query by the locks its probes took, and adds nothing to a read set.
+    if (ring) return;
+    await sql.query("create table delta_maker (id int primary key, name text) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_made (id int primary key, owner int not null, maker int) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_made (owner)");
+    await sql.query("insert into delta_maker select g, 'maker' || g from generate_series(1, 2000) g");
+    await sql.query("insert into delta_made select g, g % 3, g from generate_series(1, 300) g");
+    await sql.query("analyze delta_maker, delta_made");
+    await admin.query("alter database kyber_test_delta set kyber.rerun_max_share = 100");
+    await admin.query("alter database kyber_test_delta set kyber.rerun_lock_timeout = 10");
+    try {
+      const text = "select i.id, o.name from delta_made i join delta_maker o on o.id = i.maker where i.owner = $1 order by i.id";
+      const nested = sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
+      // The worker has a query that met a lock's timeout try again, where any other error sends it to a run.
+      for (const [mode, error, from] of [[1, "out of memory", 1000], [2, "a lock's timeout", 1500]] as const) {
+        await admin.query(`alter database kyber_test_delta set kyber.extend_faults = ${mode}`);
+        await restart();
+        // The second is in the same lists of the indexes, so whatever the first leaves there, its changes walk past.
+        const [live, beside] = await Promise.all([1, 2].map((o) => nested.watch<{ id: number }>(text, [o], { key: (r) => r.id })));
+        const check = async (what: string) => {
+          await Promise.all([live!.sync(), beside!.sync()]);
+          await sameAsRun(live!.data, sql, text, [1], `${error}, ${what}`);
+          await sameAsRun(beside!.data, sql, text, [2], `${error}, ${what}, the query beside it`);
+        };
+        await check("at first");
+        const first = await server();
+        let last = first;
+        for (let maker = from; ; maker++) {
+          const a = last;
+          await sql.query("update delta_made set maker = $1 where id = 1", [maker]);
+          await check(`maker ${maker}, which no run read`);
+          const b = await server();
+          await sql.query("update delta_maker set name = name || '!' where id = any($1)", [[maker, 2]]);
+          await check(`maker ${maker}, changed`);
+          last = await server();
+          assert.equal(last.worker, first.worker, `${error}, maker ${maker}: the worker lived through it`);
+          if (b.deltas > a.deltas) break;
+          assert.ok(b.reruns > a.reruns, `${error}, maker ${maker}: it cost a run`);
+        }
+        // An addition here makes 24 allocating calls, each of which failed once and cost a run.
+        assert.ok(last.reruns - first.reruns >= 20, `${error}, every step failed once: ${last.reruns - first.reruns} runs`);
+        await Promise.all([live!.close(), beside!.close()]);
+      }
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.extend_faults");
+      await admin.query("alter database kyber_test_delta reset kyber.rerun_lock_timeout");
+      await admin.query(`alter database kyber_test_delta set kyber.rerun_max_share = ${share}`);
+      await restart();
+    }
+  });
+
   test("a policy's subquery under a family of identities: each probe is its own identity's", async () => {
     await sql.query("create table delta_member (room int, u int, primary key (room, u)) with (autovacuum_enabled = false)");
     await sql.query("create table delta_msg (id int primary key, room int not null, body text) with (autovacuum_enabled = false)");
