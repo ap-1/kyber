@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, Reader, sameAsRun, sleep } from "./helpers.ts";
+import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -17,8 +17,7 @@ test("an await no delivery answers costs one trip cold and none once proofs come
     const write = "insert into progress_holes values ($1) returning pg_current_xact_id()::text as x";
     faults.status = (x) => asked.push(x);
     // Cold: the listener is not woken for proofs, so the first await asks, once, and nudges it.
-    const [first] = await db.query<{ x: string }>(write, [1]);
-    await live.awaitTxId(first!.x);
+    await warmProofs(live, async () => (await db.query<{ x: string }>(write, [1]))[0]!.x);
     assert.ok(asked.length <= 1, `the first await asked ${asked.length} times`);
     asked.length = 0;
     // Woken: commits that reach no query are answered by the worker's proofs, with no request of their own. An await asks
@@ -63,8 +62,7 @@ test("an await of a commit to a table no live query reads is answered by a proof
     const live = await db.watch("select id from progress_read where id = 0");
     const write = "insert into progress_unread values ($1) returning pg_current_xact_id()::text as x";
     faults.status = (x) => asked.push(x);
-    const [first] = await db.query<{ x: string }>(write, [1]);
-    await live.awaitTxId(first!.x);
+    await warmProofs(live, async () => (await db.query<{ x: string }>(write, [1]))[0]!.x);
     assert.ok(asked.length <= 1, `the first await asked ${asked.length} times`);
     asked.length = 0;
     faults.proofWaitMs = 5_000;

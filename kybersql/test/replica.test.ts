@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { faultsTest, probationBuilt, Reader, sameAsRun, sleep } from "./helpers.ts";
+import { faultsTest, probationBuilt, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -247,7 +247,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     faults.status = (x) => asked.push(x);
     try {
       // The first await asks the primary, and nudges the standby's listener to be woken for proofs.
-      await live.awaitTxId(await write(1, "warm"), { timeout: 20_000 });
+      await warmProofs(live, () => write(1, "warm"), { timeout: 20_000 });
       asked.length = 0;
       // An await asks once no proof has come for 20 ms, which a runner that stalls between a commit and its proof meets in a
       // correct run. Waiting longer here, an await that asks is one no proof of the standby's answered.

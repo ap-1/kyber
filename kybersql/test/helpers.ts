@@ -6,6 +6,7 @@ import { test, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
+import { faults, type SyncOptions } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
 
 /** Why the live tests skip on the test database: unless kyber is created in it. */
@@ -247,6 +248,22 @@ export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** The first await can get its status reply before the listener wakes. Count trips only once the listener has brought a proof. */
+export async function warmProofs(live: Pick<LiveQuery<unknown>, "awaitTxId">, write: () => Promise<string>, options?: SyncOptions): Promise<void> {
+  let newest = 0n;
+  faults.progress = (n) => void (newest = n);
+  try {
+    const x = await write();
+    await live.awaitTxId(x, options);
+    const xid = BigInt(x);
+    // A nudge can precede the idle read it would wake. That read returns on its own after 5 s.
+    for (const until = Date.now() + 10_000; newest < xid && Date.now() < until; ) await sleep(5);
+    assert.ok(newest >= xid, `the listener's proofs reached ${newest}, expected at least ${x}`);
+  } finally {
+    faults.progress = undefined;
+  }
+}
 
 /**
  * Where a statement's own ORDER BY starts, outside every parenthesis, or -1. One a window's OVER, an
