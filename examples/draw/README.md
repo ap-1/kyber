@@ -78,6 +78,7 @@ Nobody else sees anything they draw, even after a reload, since the block covers
 Key implementation details:
 
 - **Centered coordinates.** Points are stored as pixel offsets from the canvas center, so wider screens simply reveal more of the canvas.
+- **Moving around.** With `roam: true`, two fingers, the wheel or a held <kbd>Space</kbd> pan the canvas, and a pinch zooms. Arrows at the edge point to visitors out of view.
 - **A feed in files.** Pages read live updates from `/api/demo/live/<n>.bin`, ten seconds each, as the server writes them. Every page gets the same bytes, so a CDN can send one copy to many viewers. New visitors start from `/api/demo/start/<n>.bin`, the 60 seconds of strokes before that file.
 - **Fading strokes.** Strokes fade out after 60 seconds and are deleted a few seconds later.
 - **Smooth cursor playback.** Each `cursors` commit carries the pointer's last 300 ms of samples and their client timestamps. Other browsers play strokes back on that clock, slightly behind real time, so lines animate smoothly.

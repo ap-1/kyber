@@ -53,6 +53,22 @@ function sampled(stamp: number): number {
 }
 const MAX_LOG = 120;
 
+/** The closest and furthest a page that can move around shows the canvas, in CSS pixels to one of the canvas's. */
+const MAX_ZOOM = 2;
+const MIN_ZOOM = 0.25;
+/** A page this big opens at full size; a smaller one opens zoomed out, to half at most, to show about as much. */
+const FULL_VIEW = { w: 1000, h: 700 };
+/** A finger draws once it has been down this long or has moved, so a second finger coming down to pan leaves no dot. */
+const TOUCH_WAIT_MS = 100;
+/** How long after its last move the view has settled, and strokes stretched by a zoom are shaped again. */
+const SETTLE_MS = 120;
+/** How much bigger than the page the sheet laid while it moves is, each way. */
+const SHEET = 1.5;
+/** How long a sheet stands in for its strokes, which go on drying and fading. */
+const SHEET_MS = 1000;
+/** How long one frame may spend shaping strokes again after a zoom, behind the stretched sheet, until all are. */
+const SHAPE_MS = 8;
+
 /** Two stops per pen color, for each theme: a stroke runs from the first to the second. */
 export const COLORS: Array<{ name: ColorName; label: string; dark: [string, string]; light: [string, string] }> = [
   { name: 'ink', label: 'Ink', dark: ['#d4d4d8', '#ffffff'], light: ['#18181b', '#52525b'] },
@@ -94,6 +110,16 @@ export interface Peer {
   size: number;
   color: ColorName;
   drawing: boolean;
+}
+
+/** What a page shows of the canvas: the point at its middle, its zoom, its own size, and whether it's where it opened. */
+export interface View {
+  x: number;
+  y: number;
+  zoom: number;
+  width: number;
+  height: number;
+  home: boolean;
 }
 
 interface Point {
@@ -291,8 +317,26 @@ const KEPT_PAGES = 6;
  * shape never changes as it ages, only its alpha. A stroke not painted in a frame is forgotten after it.
  */
 interface Shaped {
-  strokes: Map<Stroke, { key: string; layers: Layers; x: number; y: number; frame: number }>;
+  strokes: Map<Stroke, Kept>;
   pixels: number;
+  frame: number;
+  /** Whether the page moves around, so strokes are shaped whole, and laid wherever they are now. */
+  roam: boolean;
+  /** Whether a stroke shaped at another zoom is stretched for now, rather than shaped again. */
+  stretch: boolean;
+}
+
+/**
+ * A stroke's layers. `x` and `y` are their corner, in device pixels from the canvas's centre at `scale`. `view` is what
+ * the page showed, if they hold only the part of the stroke on it.
+ */
+interface Kept {
+  key: string;
+  layers: Layers;
+  scale: number;
+  x: number;
+  y: number;
+  view?: string;
   frame: number;
 }
 
@@ -321,35 +365,47 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
   const t = ctx.getTransform();
   const { width, height } = ctx.canvas;
   const last = points[points.length - 1]!;
-  const key = `${points.length} ${last.x} ${last.y} ${dark} ${t.a} ${t.e} ${t.f} ${width} ${height}`;
+  const key = `${points.length} ${last.x} ${last.y} ${dark}`;
+  const view = `${t.a} ${t.e} ${t.f} ${width} ${height}`;
   let kept = shaped.strokes.get(stroke);
-  if (kept?.key === key) {
+  if (kept?.key === key && (kept.view === undefined ? kept.scale === t.a || shaped.stretch : kept.view === view)) {
     kept.frame = shaped.frame;
-    lay(ctx, kept.layers, kept.x, kept.y, dark, tone);
+    const by = t.a / kept.scale;
+    lay(ctx, kept.layers, t.e + kept.x * by, t.f + kept.y * by, by, dark, tone);
     return;
   }
 
   const [color] = swatchStops(stroke.color, dark);
   const strokeW = Math.max(stroke.width, 6);
   const half = strokeW / 2;
-  const pts = smooth(points);
-  const isDot = pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP);
-
   // The stroke's box on the page, in device pixels, with room for the rim's blur: the transform only scales and moves.
   const soften = Math.max(1.5, half * 0.5);
   const reach = half + 2 + soften * 2;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const p of pts) {
+  for (const p of points) {
     x0 = Math.min(x0, p.x - reach);
     y0 = Math.min(y0, p.y - reach);
     x1 = Math.max(x1, p.x + reach);
     y1 = Math.max(y1, p.y + reach);
   }
-  const bx = Math.max(0, Math.floor(t.a * x0 + t.e));
-  const by = Math.max(0, Math.floor(t.d * y0 + t.f));
-  const bw = Math.min(width, Math.ceil(t.a * x1 + t.e)) - bx;
-  const bh = Math.min(height, Math.ceil(t.d * y1 + t.f)) - by;
-  if (bw <= 0 || bh <= 0) return;
+  let bx = Math.floor(t.a * x0 + t.e);
+  let by = Math.floor(t.d * y0 + t.f);
+  let bw = Math.ceil(t.a * x1 + t.e) - bx;
+  let bh = Math.ceil(t.d * y1 + t.f) - by;
+  if (bx >= width || by >= height || bx + bw <= 0 || by + bh <= 0) {
+    if (kept) kept.frame = shaped.frame;
+    return;
+  }
+  // Only the part on the page, unless the page moves around and the whole of it isn't much bigger.
+  const whole = shaped.roam && bw * bh <= 2 * width * height;
+  if (!whole) {
+    bw = Math.min(width, bx + bw) - Math.max(0, bx);
+    bh = Math.min(height, by + bh) - Math.max(0, by);
+    bx = Math.max(0, bx);
+    by = Math.max(0, by);
+  }
+  const pts = smooth(points);
+  const isDot = pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP);
 
   // The stroke's own layers, while the canvas keeps fewer than `KEPT_PAGES` of itself; else the spare pair, shaped every frame.
   let layers: Layers;
@@ -359,10 +415,10 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
   } else if (shaped.pixels + bw * bh * 2 <= KEPT_PAGES * width * height) {
     shaped.pixels += bw * bh * 2;
     layers = layersOf(ctx);
-    kept = { key, layers, x: bx, y: by, frame: shaped.frame };
+    kept = { key, layers, scale: t.a, x: 0, y: 0, frame: shaped.frame };
     shaped.strokes.set(stroke, kept);
   } else layers = spare ??= layersOf(ctx);
-  if (kept) Object.assign(kept, { key, x: bx, y: by, frame: shaped.frame });
+  if (kept) Object.assign(kept, { key, scale: t.a, x: bx - t.e, y: by - t.f, view: whole ? undefined : view, frame: shaped.frame });
 
   // Sized to the stroke's box, not the page: a filter works over the whole canvas it reads.
   const [wash, rim] = layers;
@@ -399,18 +455,20 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
   rim.drawImage(wash.canvas, 0, 0);
   rim.globalCompositeOperation = 'source-over';
   rim.filter = 'none';
-  lay(ctx, layers, bx, by, dark, tone);
+  lay(ctx, layers, bx, by, 1, dark, tone);
 }
 
-/** A stroke's wash and rim, multiplied onto the page at `tone`. */
-function lay(ctx: CanvasRenderingContext2D, [wash, rim]: Layers, x: number, y: number, dark: boolean, tone: number) {
+/** A stroke's wash and rim, `by` times the size they were shaped, multiplied onto the page at `tone`. */
+function lay(ctx: CanvasRenderingContext2D, [wash, rim]: Layers, x: number, y: number, by: number, dark: boolean, tone: number) {
+  const w = wash.canvas.width * by;
+  const h = wash.canvas.height * by;
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
   ctx.globalAlpha = WASH * tone;
-  ctx.drawImage(wash.canvas, x, y);
+  ctx.drawImage(wash.canvas, x, y, w, h);
   ctx.globalAlpha = RIM * tone;
-  ctx.drawImage(rim.canvas, x, y);
+  ctx.drawImage(rim.canvas, x, y, w, h);
   ctx.restore();
 }
 
@@ -484,6 +542,11 @@ export interface SharedCanvasOptions {
   /** The server's API, such as `https://draw.kybersql.com/api/demo`. */
   api: string;
   dark?: boolean;
+  /**
+   * Whether the visitor can move around the canvas: two fingers, a trackpad, the wheel or the middle button pan it, and
+   * a pinch zooms it. A small page then opens zoomed out.
+   */
+  roam?: boolean;
   /** Called after anything `state` reports has changed. */
   onChange?: () => void;
 }
@@ -503,9 +566,30 @@ export class SharedCanvas {
   #opts: SharedCanvasOptions;
   #dark: boolean;
   #scene = new Scene();
-  #shaped: Shaped = { strokes: new Map(), pixels: 0, frame: 0 };
+  #shaped: Shaped = { strokes: new Map(), pixels: 0, frame: 0, roam: false, stretch: false };
   #clientId = `c_${Math.random().toString(36).slice(2, 10)}`;
-  #view = { ox: 0, oy: 0 };
+  /** Where the canvas's centre is on the page, in CSS pixels, and the zoom. */
+  #view = { ox: 0, oy: 0, z: 1 };
+  /** The point at the middle of the page and the zoom, which `#view` is made from with the page's size. */
+  #look = { x: 0, y: 0, zoom: 1 };
+  #home = true;
+  #size = { w: 0, h: 0 };
+  /** The view last painted. */
+  #shown = '';
+  #viewListeners = new Set<(view: View) => void>();
+  /** Whether the view moved in the last SETTLE_MS, and the timer that says it has settled. */
+  #moving = false;
+  #settle = 0;
+  #flight = 0;
+  /** While the view moves: its finished strokes painted at once, at this transform, to be laid as one picture. */
+  #sheet?: { ctx: CanvasRenderingContext2D; strokes: Set<Stroke>; a: number; e: number; f: number; at: number };
+  /** Fingers down, and the two a pinch started from; one that comes up from a pinch draws nothing until all are up. */
+  #touches = new Map<number, { x: number; y: number }>();
+  #pinching = false;
+  #waiting = 0;
+  /** The pointer panning the canvas, by the middle button or with `grab` on. */
+  #panning?: { id: number; x: number; y: number };
+  #grab = false;
   #pen = {
     over: false,
     screen: { x: 0, y: 0 },
@@ -554,12 +638,20 @@ export class SharedCanvas {
     this.#canvas = canvas;
     this.#opts = opts;
     this.#dark = opts.dark ?? false;
+    this.#shaped.roam = opts.roam ?? false;
 
     const on = <K extends keyof HTMLElementEventMap>(type: K, fn: (e: HTMLElementEventMap[K]) => void) => {
       canvas.addEventListener(type, fn);
       this.#cleanup.push(() => canvas.removeEventListener(type, fn));
     };
     on('pointerdown', (e) => {
+      if (opts.roam && e.pointerType === 'touch') return this.#touchDown(e);
+      if (opts.roam && (e.button === 1 || (e.button === 0 && this.#grab)) && !this.#pen.drawing) {
+        e.preventDefault();
+        canvas.setPointerCapture(e.pointerId);
+        this.#panning = { id: e.pointerId, ...this.#at(e) };
+        return;
+      }
       // the main button alone draws, once the strokes already there have arrived
       if (e.button !== 0 || this.#pen.drawing || !this.loaded) return;
       try {
@@ -572,15 +664,30 @@ export class SharedCanvas {
     });
     // Every sample the pointer reported since the last frame, so this page's own stroke follows the hand exactly.
     on('pointermove', (e) => {
+      if (this.#touches.has(e.pointerId) && this.#touchMove(e)) return;
       this.#pen.over = true;
+      const pan = this.#panning;
+      if (pan?.id === e.pointerId) {
+        const at = this.#at(e);
+        this.#panBy(pan.x - at.x, pan.y - at.y);
+        Object.assign(pan, at);
+      }
       for (const s of e.getCoalescedEvents?.() ?? [e]) this.#moveTo(this.#at(s), s.timeStamp);
     });
     on('pointerup', (e) => {
+      if (this.#panning?.id === e.pointerId) this.#panning = undefined;
+      if (this.#touches.has(e.pointerId) && this.#touchUp(e)) return;
       if (this.#pen.drawing !== 'pointer') return;
       this.#moveTo(this.#at(e), e.timeStamp);
       this.#end();
     });
-    on('pointercancel', () => {
+    on('pointercancel', (e) => {
+      if (this.#panning?.id === e.pointerId) this.#panning = undefined;
+      if (this.#touches.has(e.pointerId)) {
+        clearTimeout(this.#waiting);
+        this.#waiting = 0;
+        this.#touchUp(e);
+      }
       if (this.#pen.drawing === 'pointer') this.#end();
     });
     on('pointerenter', () => {
@@ -591,6 +698,37 @@ export class SharedCanvas {
       this.#pen.over = false;
       if (this.#pen.drawing === 'key') this.#end();
     });
+
+    if (opts.roam) {
+      // A page inside another, such as a post on X, leaves the wheel to the page around it: only a pinch is its own.
+      const framed = window !== window.parent;
+      on('wheel', (e) => {
+        const pinch = e.ctrlKey || e.metaKey;
+        if (framed && !pinch) return;
+        e.preventDefault();
+        const unit = e.deltaMode === 0 ? 1 : 16;
+        if (pinch) this.#zoomAt(this.#at(e), this.#look.zoom * Math.exp(-Math.max(-25, Math.min(25, e.deltaY * unit)) * 0.01));
+        else this.#panBy(e.deltaX * unit, e.deltaY * unit);
+      });
+      // Safari reports a trackpad's pinch as gestures of its own, and a screen's too, which the fingers already handle.
+      let from = 1;
+      const gesture = (e: Event) => {
+        e.preventDefault();
+        if (this.#touches.size > 0) return;
+        const { scale, clientX, clientY } = e as MouseEvent & { scale: number };
+        if (e.type === 'gesturestart') from = this.#look.zoom;
+        else this.#zoomAt(this.#at({ clientX, clientY }), from * scale);
+      };
+      for (const type of ['gesturestart', 'gesturechange']) {
+        canvas.addEventListener(type, gesture);
+        this.#cleanup.push(() => canvas.removeEventListener(type, gesture));
+      }
+      this.#cleanup.push(() => {
+        clearTimeout(this.#settle);
+        clearTimeout(this.#waiting);
+        cancelAnimationFrame(this.#flight);
+      });
+    }
 
     const resize = new ResizeObserver(() => this.#repaint());
     resize.observe(canvas);
@@ -797,13 +935,156 @@ export class SharedCanvas {
   /** Other visitors' cursors, where playback has got to. */
   get peers(): Peer[] {
     const v = this.#view;
-    return [...this.#peers].map(([id, p]) => ({ id, x: v.ox + p.x, y: v.oy + p.y, size: p.width, color: p.color, drawing: p.drawing }));
+    return [...this.#peers].map(([id, p]) => ({ id, x: v.ox + p.x * v.z, y: v.oy + p.y * v.z, size: p.width, color: p.color, drawing: p.drawing }));
   }
 
   /** Calls `fn` on every frame other visitors' cursors move, which is more often than `onChange`. */
   onPeers(fn: () => void): () => void {
     this.#peerListeners.add(fn);
     return () => this.#peerListeners.delete(fn);
+  }
+
+  get view(): View {
+    return { ...this.#look, width: this.#size.w, height: this.#size.h, home: this.#home };
+  }
+
+  /** Calls `fn` on every frame the view moves. */
+  onView(fn: (view: View) => void): () => void {
+    this.#viewListeners.add(fn);
+    return () => this.#viewListeners.delete(fn);
+  }
+
+  /** While on, the main button pans instead of drawing. */
+  grab(on: boolean) {
+    this.#grab = on;
+  }
+
+  /** Moves the view smoothly to where it opened, or to the visitor `id`. */
+  goTo(id?: string) {
+    const peer = id === undefined ? undefined : this.#peers.get(id);
+    if (id !== undefined && !peer) return;
+    const a = { ...this.#look };
+    const b = peer ? { x: peer.x, y: peer.y, zoom: a.zoom } : this.#opening();
+    const start = performance.now();
+    const ms = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 350;
+    cancelAnimationFrame(this.#flight);
+    const step = () => {
+      const u = ms ? Math.min(1, (performance.now() - start) / ms) : 1;
+      const e = 1 - (1 - u) ** 3;
+      this.#moveView({ x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, zoom: a.zoom + (b.zoom - a.zoom) * e });
+      if (u < 1) this.#flight = requestAnimationFrame(step);
+      else this.#home = !peer;
+    };
+    step();
+  }
+
+  /** The view a page opens with. */
+  #opening() {
+    const { w, h } = this.#size;
+    return { x: 0, y: 0, zoom: this.#opts.roam ? Math.max(0.5, Math.min(1, w / FULL_VIEW.w, h / FULL_VIEW.h)) : 1 };
+  }
+
+  #setView() {
+    const { w, h } = this.#size;
+    const { x, y, zoom } = this.#look;
+    this.#view = { ox: w / 2 - x * zoom, oy: h / 2 - y * zoom, z: zoom };
+  }
+
+  #moveView(to: { x: number; y: number; zoom: number }) {
+    const within = (n: number) => Math.min(EXTENT, Math.max(-EXTENT, n));
+    this.#moving = true;
+    clearTimeout(this.#settle);
+    this.#settle = window.setTimeout(() => {
+      this.#moving = false;
+      this.#repaint();
+    }, SETTLE_MS);
+    this.#look = { x: within(to.x), y: within(to.y), zoom: to.zoom };
+    this.#home = false;
+    this.#setView();
+    // The pointer is over another point of the canvas now, and a stroke being drawn goes there.
+    if (this.#pen.over && this.#touches.size === 0) this.#moveTo(this.#pen.screen, performance.now());
+    this.#repaint();
+  }
+
+  /** Pans by this many CSS pixels of the page. */
+  #panBy(dx: number, dy: number) {
+    cancelAnimationFrame(this.#flight);
+    const { x, y, zoom } = this.#look;
+    this.#moveView({ x: x + dx / zoom, y: y + dy / zoom, zoom });
+  }
+
+  /** Zooms with the canvas's point at `from` on the page going to `at`, which is the same place unless fingers moved. */
+  #zoomAt(at: { x: number; y: number }, zoom: number, from = at) {
+    cancelAnimationFrame(this.#flight);
+    const v = this.#view;
+    const { w, h } = this.#size;
+    const z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+    const x = (from.x - v.ox) / v.z;
+    const y = (from.y - v.oy) / v.z;
+    this.#moveView({ x: x + (w / 2 - at.x) / z, y: y + (h / 2 - at.y) / z, zoom: z });
+  }
+
+  #touchDown(e: PointerEvent) {
+    const at = this.#at(e);
+    this.#canvas.setPointerCapture(e.pointerId);
+    this.#touches.set(e.pointerId, at);
+    if (this.#touches.size === 1) {
+      if (!this.loaded || this.#pen.drawing) return;
+      this.#moveTo(at, e.timeStamp);
+      this.#waiting = window.setTimeout(() => {
+        this.#waiting = 0;
+        this.#begin('pointer');
+      }, TOUCH_WAIT_MS);
+      return;
+    }
+    clearTimeout(this.#waiting);
+    this.#waiting = 0;
+    if (this.#pen.drawing === 'pointer') this.#end();
+    this.#pinching = true;
+  }
+
+  /** The middle of the first two fingers down, and how far apart they are. */
+  #fingers() {
+    const [a, b] = [...this.#touches.values()];
+    return { x: (a!.x + b!.x) / 2, y: (a!.y + b!.y) / 2, apart: Math.max(1, Math.hypot(a!.x - b!.x, a!.y - b!.y)) };
+  }
+
+  /** Takes a finger's move, unless it is drawing. */
+  #touchMove(e: PointerEvent): boolean {
+    const at = this.#at(e);
+    if (this.#pinching) {
+      const before = this.#touches.size > 1 ? this.#fingers() : undefined;
+      this.#touches.set(e.pointerId, at);
+      if (before) {
+        const now = this.#fingers();
+        this.#zoomAt(now, (this.#look.zoom * now.apart) / before.apart, before);
+      }
+      return true;
+    }
+    this.#touches.set(e.pointerId, at);
+    if (!this.#waiting) return this.#pen.drawing !== 'pointer';
+    const from = this.#pen.screen;
+    if (Math.hypot(at.x - from.x, at.y - from.y) < DRAG_AFTER_PX) return true;
+    clearTimeout(this.#waiting);
+    this.#waiting = 0;
+    this.#begin('pointer');
+    return false;
+  }
+
+  /** Takes a finger coming up, unless it was drawing. A tap is a dot. */
+  #touchUp(e: PointerEvent): boolean {
+    this.#touches.delete(e.pointerId);
+    if (this.#touches.size === 0) this.#pen.over = false;
+    if (this.#pinching) {
+      if (this.#touches.size === 0) this.#pinching = false;
+      return true;
+    }
+    if (!this.#waiting) return this.#pen.drawing !== 'pointer';
+    clearTimeout(this.#waiting);
+    this.#waiting = 0;
+    this.#begin('pointer');
+    this.#end();
+    return true;
   }
 
   /** The server's clock, now. */
@@ -995,16 +1276,33 @@ export class SharedCanvas {
       canvas.width = w;
       canvas.height = h;
     }
-    this.#view = { ox: rect.width / 2, oy: rect.height / 2 };
+    if (this.#size.w !== rect.width || this.#size.h !== rect.height) {
+      this.#size = { w: rect.width, h: rect.height };
+      if (this.#home) this.#look = this.#opening();
+      this.#setView();
+    }
+    const { ox, oy, z } = this.#view;
+    const shown = `${ox} ${oy} ${z}`;
+    if (shown !== this.#shown) {
+      this.#shown = shown;
+      for (const fn of this.#viewListeners) fn(this.view);
+      for (const fn of this.#peerListeners) fn();
+    }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    ctx.setTransform(dpr, 0, 0, dpr, dpr * this.#view.ox, dpr * this.#view.oy);
+    // On whole device pixels, so a stroke's layers are laid as they were shaped wherever the page has moved.
+    const whole = this.#shaped.roam ? Math.round : (n: number) => n;
+    ctx.setTransform(dpr * z, 0, 0, dpr * z, whole(dpr * ox), whole(dpr * oy));
     const now = Date.now();
     const fading = this.#scene.prune(now);
     // Other visitors' pens to this frame, the same frame their cursors are drawn at.
     this.#play(frame === undefined ? clock() : performance.timeOrigin + frame);
+    if (!this.#moving && this.#sheet && this.#sharpen(ctx, now)) this.#sheet = undefined;
+    this.#shaped.stretch = this.#moving;
+    const sheet = this.#moving || this.#sheet ? this.#laySheet(ctx, now) : undefined;
     let playing = false;
     for (const s of this.#scene.strokes) {
+      if (sheet?.has(s)) continue;
       const pen = s.peer === undefined ? undefined : this.#peers.get(s.peer);
       const shown = pen?.s === undefined ? s.points : played(s, pen);
       if (shown === undefined) {
@@ -1015,14 +1313,62 @@ export class SharedCanvas {
       else if (s.ended) s.peer = undefined;
       paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
     }
-    forgetUnpainted(this.#shaped);
+    // What's on the sheet wasn't painted, and will be again.
+    if (!sheet) forgetUnpainted(this.#shaped);
     ctx.globalAlpha = 1;
     const empty = this.#scene.strokes.length === 0;
     if (empty !== this.empty) {
       this.empty = empty;
       this.#changed();
     }
-    if (fading || playing) this.#frame = requestAnimationFrame((frame) => this.#paint(frame));
+    if (fading || playing || (sheet && !this.#moving)) this.#frame = requestAnimationFrame((frame) => this.#paint(frame));
+  }
+
+  /** Shapes the sheet's strokes at the zoom they are shown at now, for up to SHAPE_MS, and says whether all are. */
+  #sharpen(ctx: CanvasRenderingContext2D, now: number): boolean {
+    const until = performance.now() + SHAPE_MS;
+    const { a } = ctx.getTransform();
+    this.#shaped.stretch = false;
+    for (const s of this.#sheet!.strokes) {
+      const kept = this.#shaped.strokes.get(s);
+      if (!kept || kept.view !== undefined || kept.scale === a) continue;
+      if (performance.now() > until) return false;
+      // Laid with nothing to see: shaping it is the point.
+      paintStroke(ctx, this.#shaped, s, s.points, this.#dark, now - s.born, 0);
+    }
+    return true;
+  }
+
+  /**
+   * Lays every finished stroke as one picture, painted once on a sheet bigger than the page and moved and stretched
+   * with the view, and returns them. Painted again when the view goes past its edges, or it has aged.
+   */
+  #laySheet(ctx: CanvasRenderingContext2D, now: number): Set<Stroke> {
+    const { a, e, f } = ctx.getTransform();
+    const { width, height } = ctx.canvas;
+    const w = Math.ceil(width * SHEET);
+    const h = Math.ceil(height * SHEET);
+    let sheet = this.#sheet;
+    const at = (s: NonNullable<typeof sheet>) => ({ by: a / s.a, x: e - (s.e * a) / s.a, y: f - (s.f * a) / s.a });
+    let to = sheet && at(sheet);
+    const covers = to && to.x <= 0 && to.y <= 0 && to.x + w * to.by >= width && to.y + h * to.by >= height;
+    if (!sheet || !to || !covers || to.by > 2 || (this.#moving && now - sheet.at > SHEET_MS) || sheet.ctx.canvas.width !== w || sheet.ctx.canvas.height !== h) {
+      const onto = sheet?.ctx ?? ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!;
+      Object.assign(onto.canvas, { width: w, height: h });
+      sheet = this.#sheet = { ctx: onto, strokes: new Set(), a, e: e + Math.round((w - width) / 2), f: f + Math.round((h - height) / 2), at: now };
+      onto.setTransform(a, 0, 0, a, sheet.e, sheet.f);
+      for (const s of this.#scene.strokes) {
+        if (!s.ended || s.peer !== undefined) continue;
+        paintStroke(onto, this.#shaped, s, s.points, this.#dark, now - s.born, alphaAt(s, now));
+        sheet.strokes.add(s);
+      }
+      to = at(sheet);
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(sheet.ctx.canvas, to.x, to.y, w * to.by, h * to.by);
+    ctx.restore();
+    return sheet.strokes;
   }
 
   async #flush() {
@@ -1069,7 +1415,7 @@ export class SharedCanvas {
     this.#changed();
   }
 
-  #at(e: PointerEvent) {
+  #at(e: { clientX: number; clientY: number }) {
     const r = this.#canvas.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
@@ -1079,7 +1425,7 @@ export class SharedCanvas {
     const v = this.#view;
     const clamp = (n: number) => Math.round(Math.min(EXTENT, Math.max(-EXTENT, n)));
     p.screen = screen;
-    p.world = { x: clamp(screen.x - v.ox), y: clamp(screen.y - v.oy) };
+    p.world = { x: clamp((screen.x - v.ox) / v.z), y: clamp((screen.y - v.oy) / v.z) };
     p.stamp = stamp;
     p.t = sampled(stamp);
     if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {

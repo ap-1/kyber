@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Draw together on Kyber</title>
     <meta name="description" content="Everyone draws on the same canvas. Strokes fade after a minute." />
     <meta property="og:type" content="website" />
@@ -35,6 +35,9 @@
       </div>
       <canvas id="canvas"></canvas>
       <div class="hint" aria-hidden="true">Hold <kbd>D</kbd> to draw</div>
+      <button type="button" id="recenter" title="Back to the middle" aria-label="Back to the middle" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5.25" /><path d="M10 1.75v4M10 14.25v4M1.75 10h4M14.25 10h4" /></svg>
+      </button>
       <div class="loading" aria-hidden="true"></div>
     </main>
     <script type="module" src="/src/main.ts"></script>
