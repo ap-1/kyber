@@ -117,6 +117,8 @@ extern bool kyber_catching_up;
 extern int kyber_probe_faults;
 /* How many secondary probes raise an error while the nested capture frame is pushed (on the commit ring, the primary probe's capture paused), from kyber.sec_probe_faults. */
 extern int kyber_sec_probe_faults;
+/* Whether an addition to a read set fails at each of its allocating calls in turn, from kyber.extend_faults. */
+extern bool kyber_extend_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
 extern int kyber_check_pause;
 /* How long a family probe's pass waits once it has read its rows, from kyber.family_pause, so that a test sees a pass as long as a slow server's. */

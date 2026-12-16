@@ -100,6 +100,38 @@
 #define CHANGE_OLD(c) ((c)->data.tp.oldtuple ? &(c)->data.tp.oldtuple->tuple : NULL)
 #endif
 
+#ifdef KYBER_FAULTS
+/*
+ * A build for tests only: with kyber.extend_faults on, the first extension of a read set fails at its first allocating call, the next at its second, and so on, until one has gone through: what an error partway leaves, at every step it can come at. Every allocating call below this is one, so that a new one is tested too.
+ */
+static bool extending = false;
+static int	extend_calls = 0;		/* allocating calls this extension has made */
+static int	extend_fails_at = 1;	/* which of them fails; 0 once an extension has gone through */
+
+static void
+may_fail(void)
+{
+	if (!extending || ++extend_calls != extend_fails_at)
+		return;
+	extending = false;
+	extend_fails_at++;
+	ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("kyber: a planted fault at allocating call %d of a read set's extension", extend_calls)));
+}
+
+#define palloc(size) (may_fail(), palloc(size))
+#define palloc0(size) (may_fail(), palloc0(size))
+#define pnstrdup(in, len) (may_fail(), pnstrdup(in, len))
+#define repalloc(p, size) (may_fail(), repalloc(p, size))
+#define repalloc_huge(p, size) (may_fail(), repalloc_huge(p, size))
+#define MemoryContextAlloc(cxt, size) (may_fail(), MemoryContextAlloc(cxt, size))
+#define MemoryContextAllocZero(cxt, size) (may_fail(), MemoryContextAllocZero(cxt, size))
+#define MemoryContextAllocHuge(cxt, size) (may_fail(), MemoryContextAllocHuge(cxt, size))
+#define MemoryContextAllocExtended(cxt, size, flags) (may_fail(), MemoryContextAllocExtended(cxt, size, flags))
+#define lappend(list, datum) (may_fail(), lappend(list, datum))
+#define lappend_oid(list, datum) (may_fail(), lappend_oid(list, datum))
+#define hash_search(table, key, action, found) ((action) == HASH_ENTER ? may_fail() : (void) 0, hash_search(table, key, action, found))
+#endif
+
 #include "keys.h"
 
 /* Recent commits kept, and the tables kept for each before it counts as writing every table. */
@@ -170,7 +202,7 @@ typedef struct DSub
 	bool		grouped;		/* on the delta path by group: its result's keys are not its rows' */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
-	List	   *watchers;		/* its entries in the index by relation */
+	struct Watcher *watchers;	/* its entries in the index by relation, by their own links, so that adding one allocates nothing */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
 	bool		calls_bodies;	/* its run called a function whose body no plan shows: a table's shape changing reaches it (changes_a_type) */
 	bool		indexed_bodies;	/* in the list of those */
@@ -204,6 +236,7 @@ typedef struct SubEntry
 /* The columns the index by value has entries for, of the types its read sets compared them as. */
 typedef struct ValueGroup
 {
+	dlist_node	node;			/* in its relation's list */
 	int			natts;
 	AttrNumber	atts[MAX_GROUP_ATTS];	/* in order */
 	Oid			coltypes[MAX_GROUP_ATTS];
@@ -238,15 +271,17 @@ typedef struct Watcher
 	DSub	   *sub;
 	DRel	   *rel;			/* NULL for a relation the sub only depends on */
 	struct Span *spans;
-	List	   *entries;		/* its entries in the indexes */
-	List	   *groups;			/* the value groups it counts in */
+	struct Watcher *next;		/* its read set's next */
+	struct Entry *entries;		/* its entries in the index by value */
 } Watcher;
 
 typedef struct Entry
 {
-	dlist_node	node;
+	dlist_node	node;			/* in its bucket */
 	Watcher    *w;
-	ValueKey	key;
+	Bucket	   *bucket;
+	ValueGroup *group;			/* the columns it was hashed on, which counts it; NULL until it does */
+	struct Entry *next;			/* its watcher's next */
 } Entry;
 
 typedef struct ByRel
@@ -257,7 +292,7 @@ typedef struct ByRel
 	int			nindexed;		/* read sets in the indexes instead */
 	int			nfull;			/* of those, read sets by whole rows, which key nothing */
 	List	   *spans;			/* SpanGroup */
-	List	   *groups;			/* ValueGroup */
+	dlist_head	groups;			/* ValueGroup */
 	struct Dictionary *dict;
 	int			nkeyed;			/* indexed read sets, which all key their rows on: */
 	int			nkeyatts;
@@ -679,7 +714,7 @@ byrel_for(State *st, Oid relid)
 		dlist_init(&br->scan);
 		br->nindexed = 0;
 		br->nfull = 0;
-		br->groups = NIL;
+		dlist_init(&br->groups);
 		br->dict = NULL;
 		br->spans = NIL;
 		br->nkeyed = 0;
@@ -689,22 +724,22 @@ byrel_for(State *st, Oid relid)
 	return br;
 }
 
-static void
+/* Nothing that can fail comes between an entry's place in a list others walk and its place in its watcher's, by which unindex_sub finds it: an error there would leave the index holding memory its read set's end frees. */
+static Entry *
 add_entry(State *st, Watcher *w, const ValueKey *key)
 {
 	bool		found;
-	Bucket	   *b = hash_search(st->by_value, key, HASH_ENTER, &found);
 	Entry	   *e = MemoryContextAllocZero(w->sub->cxt, sizeof(Entry));
-	MemoryContext old;
+	Bucket	   *b = hash_search(st->by_value, key, HASH_ENTER, &found);
 
 	if (!found)
 		dlist_init(&b->entries);
 	e->w = w;
-	e->key = *key;
+	e->bucket = b;
+	e->next = w->entries;
+	w->entries = e;
 	dlist_push_tail(&b->entries, &e->node);
-	old = MemoryContextSwitchTo(w->sub->cxt);
-	w->entries = lappend(w->entries, e);
-	MemoryContextSwitchTo(old);
+	return e;
 }
 
 static bool
@@ -731,7 +766,6 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	uint64	   *hashes;
 	ListCell   *lc;
 	int			i = 0;
-	MemoryContext old;
 
 	if (rel->coarse || !(full || (rel->mode == 'K' && rel->keyed)))
 		return false;
@@ -807,6 +841,8 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	{
 		ValueKey	vk;
 		ValueGroup *g = NULL;
+		Entry	   *entry;
+		dlist_iter	iter;
 
 		if (spans[i])
 		{
@@ -817,10 +853,10 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		vk.relid = br->relid;
 		vk.signature = chosen[i].signature;
 		vk.hash = hashes[i];
-		add_entry(st, w, &vk);
-		foreach(lc, br->groups)
+		entry = add_entry(st, w, &vk);
+		dlist_foreach(iter, &br->groups)
 		{
-			ValueGroup *c = lfirst(lc);
+			ValueGroup *c = dlist_container(ValueGroup, node, iter.cur);
 
 			if (c->natts == chosen[i].natts &&
 				memcmp(c->atts, chosen[i].atts, sizeof(AttrNumber) * c->natts) == 0 &&
@@ -832,14 +868,10 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 			g = MemoryContextAlloc(st->cxt, sizeof(ValueGroup));
 			*g = chosen[i];
 			g->refs = 0;
-			old = MemoryContextSwitchTo(st->cxt);
-			br->groups = lappend(br->groups, g);
-			MemoryContextSwitchTo(old);
+			dlist_push_tail(&br->groups, &g->node);
 		}
+		entry->group = g;
 		g->refs++;
-		old = MemoryContextSwitchTo(w->sub->cxt);
-		w->groups = lappend(w->groups, g);
-		MemoryContextSwitchTo(old);
 	}
 	if (!full)
 		index_keys(st, w);
@@ -854,14 +886,13 @@ add_watcher(State *st, DSub *sub, Oid relid, DRel *rel)
 {
 	Watcher    *w = MemoryContextAllocZero(sub->cxt, sizeof(Watcher));
 	ByRel	   *br = byrel_for(st, relid);
-	MemoryContext old = MemoryContextSwitchTo(sub->cxt);
 
 	w->sub = sub;
 	w->rel = rel;
 	w->br = br;
+	w->next = sub->watchers;
+	sub->watchers = w;
 	dlist_push_tail(&br->watchers, &w->node);
-	sub->watchers = lappend(sub->watchers, w);
-	MemoryContextSwitchTo(old);
 	if (rel == NULL)
 		return;
 	rel->watcher = w;
@@ -902,7 +933,7 @@ index_sub(State *st, DSub *sub)
 static void
 unindex_sub(State *st, DSub *sub)
 {
-	ListCell   *lc;
+	Watcher    *w;
 
 	if (sub->indexed_all)
 		dlist_delete(&sub->all_node);
@@ -910,10 +941,9 @@ unindex_sub(State *st, DSub *sub)
 	if (sub->indexed_bodies)
 		dlist_delete(&sub->bodies_node);
 	sub->indexed_bodies = false;
-	foreach(lc, sub->watchers)
+	for (w = sub->watchers; w; w = w->next)
 	{
-		Watcher    *w = lfirst(lc);
-		ListCell   *ec;
+		Entry	   *e;
 
 		dlist_delete(&w->node);
 		if (w->scanned)
@@ -931,23 +961,17 @@ unindex_sub(State *st, DSub *sub)
 		unlink_spans(st, w);
 		/* Whatever index_keys posted, even where it did not finish. */
 		unindex_keys(st, w);
-		foreach(ec, w->entries)
+		for (e = w->entries; e; e = e->next)
 		{
-			Entry	   *e = lfirst(ec);
-			Bucket	   *b;
+			Bucket	   *b = e->bucket;
+			ValueGroup *g = e->group;
 
 			dlist_delete(&e->node);
-			b = hash_search(st->by_value, &e->key, HASH_FIND, NULL);
-			if (b && dlist_is_empty(&b->entries))
-				hash_search(st->by_value, &e->key, HASH_REMOVE, NULL);
-		}
-		foreach(ec, w->groups)
-		{
-			ValueGroup *g = lfirst(ec);
-
-			if (--g->refs == 0)
+			if (dlist_is_empty(&b->entries))
+				hash_search(st->by_value, &b->key, HASH_REMOVE, NULL);
+			if (g && --g->refs == 0)
 			{
-				w->br->groups = list_delete_ptr(w->br->groups, g);
+				dlist_delete(&g->node);
 				pfree(g);
 			}
 		}
@@ -955,8 +979,54 @@ unindex_sub(State *st, DSub *sub)
 		if (dlist_is_empty(&w->br->watchers))
 			hash_search(st->byrel, &w->br->relid, HASH_REMOVE, NULL);
 	}
-	sub->watchers = NIL;
+	sub->watchers = NULL;
 }
+
+#ifdef KYBER_FAULTS
+static bool
+spans_hold(Branch *b, DSub *sub)
+{
+	return b != NULL && ((b->top != NULL && b->top->watcher->sub == sub) || spans_hold(b->child[0], sub) || spans_hold(b->child[1], sub));
+}
+
+/* With kyber.extend_faults on, a read set about to be freed is in no index, whatever step of an extension of it failed: freed memory left there is often still readable, and a test would see nothing. */
+static void
+check_unindexed(State *st, DSub *sub)
+{
+	HASH_SEQ_STATUS seq;
+	ByRel	   *br;
+	Bucket	   *b;
+	dlist_iter	iter;
+	ListCell   *lc;
+	uint32		i;
+	int			left = 0;
+	int			refs = 0;
+
+	hash_seq_init(&seq, st->byrel);
+	while ((br = hash_seq_search(&seq)) != NULL)
+	{
+		dlist_foreach(iter, &br->watchers)
+			left += dlist_container(Watcher, node, iter.cur)->sub == sub;
+		dlist_foreach(iter, &br->scan)
+			left += dlist_container(Watcher, scan_node, iter.cur)->sub == sub;
+		dlist_foreach(iter, &br->groups)
+			refs += dlist_container(ValueGroup, node, iter.cur)->refs;
+		foreach(lc, br->spans)
+			left += spans_hold(((SpanGroup *) lfirst(lc))->root, sub);
+		for (i = 1; br->dict != NULL && i < br->dict->wroom; i++)
+			left += !IS_FREE_LINK(br->dict->watchers[i]) && br->dict->watchers[i]->sub == sub;
+	}
+	hash_seq_init(&seq, st->by_value);
+	while ((b = hash_seq_search(&seq)) != NULL)
+		dlist_foreach(iter, &b->entries)
+		{
+			left += dlist_container(Entry, node, iter.cur)->w->sub == sub;
+			refs--;
+		}
+	if (left != 0 || refs != 0)
+		elog(ERROR, "kyber: the indexes hold a dropped read set in %d places, and count %d entries more than they have", left, refs);
+}
+#endif
 
 static void
 drop_sub(State *st, int64 id)
@@ -966,6 +1036,10 @@ drop_sub(State *st, int64 id)
 	if (e == NULL)
 		return;
 	unindex_sub(st, e->sub);
+#ifdef KYBER_FAULTS
+	if (kyber_extend_faults)
+		check_unindexed(st, e->sub);
+#endif
 	MemoryContextDelete(e->sub->cxt);
 	hash_search(st->subs, &id, HASH_REMOVE, NULL);
 }
@@ -1576,7 +1650,7 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	const char *p = readset;
 	const char *end = readset + size;
 	Snap		snap = {0};
-	bool		good = read_snapshot(&p, end, &snap);
+	bool		good;
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
 	DSub	   *sub;
 	bool		accept = ctx->accept_writes;
@@ -1589,20 +1663,26 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 		return;
 	sub = e->sub;
 	had = list_length(sub->rels);
+#ifdef KYBER_FAULTS
+	extending = kyber_extend_faults;
+	extend_calls = 0;
+#endif
+	good = read_snapshot(&p, end, &snap);
 	/*
 	 * Every change reaches it until what it adds is watched: an error partway, which the probe catches
-	 * and carries on from, leaves a relation it read with no watcher, or one half in the indexes.
+	 * and carries on from, leaves a relation it read with no watcher, or one half in the indexes. The
+	 * query goes to a run then, which registers its read set anew: it is no longer what its text says.
 	 */
 	if (!sub->indexed_all)
 	{
 		dlist_push_tail(&st->all, &sub->all_node);
 		sub->indexed_all = true;
 	}
+	sub->has_text = false;
 	old = MemoryContextSwitchTo(sub->cxt);
 	if (!good || parse_into(st, sub, p, end))
 		sub->all = true;
 	MemoryContextSwitchTo(old);
-	sub->has_text = false;
 	if (sub->calls_bodies && !sub->indexed_bodies)
 	{
 		dlist_push_tail(&st->bodies, &sub->bodies_node);
@@ -1654,6 +1734,11 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	}
 	report_open(st, sub, &snap);
 	list_free(snap.xip);
+#ifdef KYBER_FAULTS
+	if (extending)
+		extend_fails_at = 0;
+	extending = false;
+#endif
 }
 
 uint64
@@ -3522,6 +3607,7 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 	Datum	   *values;
 	bool	   *nulls;
 	ListCell   *lc;
+	dlist_iter	iter;
 
 	view_row(v, old_row, &values, &nulls);
 	foreach(lc, br->spans)
@@ -3557,15 +3643,16 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 		}
 		stab(st, g->root, point, v);
 	}
-	foreach(lc, br->groups)
+	dlist_foreach(iter, &br->groups)
 	{
+		ValueGroup *g = dlist_container(ValueGroup, node, iter.cur);
 		ValueKey	vk;
 		bool		none = false;
 
 		memset(&vk, 0, sizeof(vk));
 		vk.relid = br->relid;
-		vk.signature = ((ValueGroup *) lfirst(lc))->signature;
-		if (!group_hash(lfirst(lc), v->desc, values, nulls, &vk.hash, &none))
+		vk.signature = g->signature;
+		if (!group_hash(g, v->desc, values, nulls, &vk.hash, &none))
 			return false;
 		/* A NULL satisfies no equality, so no range of this group holds. */
 		if (!none)

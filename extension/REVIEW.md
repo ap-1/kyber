@@ -89,9 +89,13 @@ Mark a structure ready only after every call that fills it has returned. Some of
 - **Taught by:**
   - A term was marked ready before its catalog reads. A rolled-back streamed transaction failed one of those reads, the reorder buffer took the failure for the rollback and carried on, and the next change called a null function pointer (ac6f175).
   - A read set's intervals went into its table's tree before the rest of its indexing, and dropping its query took them out only once that indexing had finished. An error partway through `kyber_decoder_extend`, which the probe's catch carries on from, would have left intervals pointing at a freed read set, and the relations not reached yet with no read set at all. A review caught it before the range index shipped.
+  - The same function's other links had the same gap. A watcher, an index entry and a group's count each went where others walk them, then into a `List` by which a drop finds them, and growing a `List` allocates. An error in between left the index pointing at memory the drop freed.
+  - A probe recorded its outcome before it registered what it had read, and its catch leaves a query with an outcome alone. An error in the registration still delivered the result, and the next change to a row the probe had joined was missed. A performance audit found both, and the fix added these rules.
 - **Check:**
   - Each flag or count that says ready, registered or held is set after the last call that can raise.
   - Before calling through a function pointer, show that it cannot still be NULL.
+  - Nothing that can raise comes between linking something where others walk it and recording it where its owner's drop looks. A link inside the thing itself (`Watcher.next`, `Entry.next`) allocates nothing, where a `List` can.
+  - A result is its query's to deliver only once what it read is watched.
   - A drop finds what a half-finished registration linked by what it holds (`w->spans`, `w->counted`), not by a flag set at the end. Until the registration finishes, its query is reached by every change (`st->all`), never by none.
 
 ### What a catch block reads
@@ -105,7 +109,7 @@ A catch block runs after work that stopped partway, on a path tests seldom reach
   - For each list a `PG_CATCH` walks, name what can have freed or detached its members since the list was made, and read each member through the check the `PG_TRY` uses (`delta_usable`, not a bare `m->delta`).
   - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
   - After `AbortCurrentTransaction`, `TopMemoryContext` is current. Whatever the catch allocates afterward goes in a named context (`MemoryContextStrdup(sweep_cxt, …)`), never with a bare `palloc` or `pstrdup`.
-  - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test.
+  - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test. `kyber.extend_faults` fails every allocating call of a read set's extension in turn, calls added to `decoder.c` later among them.
 
 ### Errors raised in the output plugin
 
