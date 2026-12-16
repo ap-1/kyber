@@ -102,7 +102,7 @@
 
 #ifdef KYBER_FAULTS
 /*
- * A build for tests only: with kyber.extend_faults on, the first extension of a read set fails at its first allocating call, the next at its second, and so on, until one has gone through: what an error partway leaves, at every step it can come at. Every allocating call below this is one, so that a new one is tested too.
+ * A build for tests only: with kyber.extend_faults set, the first extension of a read set fails at its first allocating call, the next at its second, and so on, until one has gone through: what an error partway leaves, at every step it can come at. Every allocating call below this is one, so that a new one is tested too. At 1 the error is memory's, at 2 a lock's timeout, which the worker takes for no failure of the query's.
  */
 static bool extending = false;
 static int	extend_calls = 0;		/* allocating calls this extension has made */
@@ -115,7 +115,10 @@ may_fail(void)
 		return;
 	extending = false;
 	extend_fails_at++;
-	ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("kyber: a planted fault at allocating call %d of a read set's extension", extend_calls)));
+	/* After the wait by which the worker knows such a timeout for its own (met_lock_timeout). */
+	if (kyber_extend_faults == 2)
+		pg_usleep((kyber_rerun_lock_timeout + 2) * 1000L);
+	ereport(ERROR, (errcode(kyber_extend_faults == 2 ? ERRCODE_LOCK_NOT_AVAILABLE : ERRCODE_OUT_OF_MEMORY), errmsg("kyber: a planted fault at allocating call %d of a read set's extension", extend_calls)));
 }
 
 #define palloc(size) (may_fail(), palloc(size))
@@ -989,7 +992,7 @@ spans_hold(Branch *b, DSub *sub)
 	return b != NULL && ((b->top != NULL && b->top->watcher->sub == sub) || spans_hold(b->child[0], sub) || spans_hold(b->child[1], sub));
 }
 
-/* With kyber.extend_faults on, a read set about to be freed is in no index, whatever step of an extension of it failed: freed memory left there is often still readable, and a test would see nothing. */
+/* With kyber.extend_faults set, a read set about to be freed is in no index, whatever step of an extension of it failed: freed memory left there is often still readable, and a test would see nothing. */
 static void
 check_unindexed(State *st, DSub *sub)
 {
@@ -1037,7 +1040,7 @@ drop_sub(State *st, int64 id)
 		return;
 	unindex_sub(st, e->sub);
 #ifdef KYBER_FAULTS
-	if (kyber_extend_faults)
+	if (kyber_extend_faults > 0)
 		check_unindexed(st, e->sub);
 #endif
 	MemoryContextDelete(e->sub->cxt);
@@ -1664,7 +1667,7 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	sub = e->sub;
 	had = list_length(sub->rels);
 #ifdef KYBER_FAULTS
-	extending = kyber_extend_faults;
+	extending = kyber_extend_faults > 0;
 	extend_calls = 0;
 #endif
 	good = read_snapshot(&p, end, &snap);

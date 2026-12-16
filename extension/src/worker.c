@@ -16248,6 +16248,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 	volatile bool whole = true;
 	volatile bool family_running = false;	/* a family probe's executor runs (probe_family) */
 	KyberMembers *volatile seeding = NULL;	/* a map being filled, for the catch to free */
+	LiveQuery  *volatile registering = NULL;	/* the query whose reads are joining its read set */
 	bool		put_off = false;
 	MemoryContext cxt = AllocSetContextCreate(batch, "kyber probes", ALLOCSET_DEFAULT_SIZES);
 
@@ -17578,8 +17579,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. And before the outcome is the query's: an error here leaves what it read watched in part, and the commits its snapshot does not show unasked, so the query runs. */
 				if (!using_core_ring && dctx != NULL)
 				{
+					registering = m;
 					forboth(cc, extend, ec, extend_len)
 						kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
+					registering = NULL;
 					for (j = 0; j < npending; j++)
 						delta_add_other(m->delta, pending_others[j]);
 					m->delta->extended += pending_bytes;
@@ -17778,6 +17781,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		 */
 		if (blocked)
 			lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
+		/* One whose reads are watched in part runs whatever the error was, a lock's timeout too: the next probe would take what was added for watched, and add no more than the rest. */
+		if (registering != NULL)
+			registering->delta->rerun = true;
 		/* A seeding that failed leaves q with no members, and nothing else changed. */
 		foreach(lc, seed ? NIL : members)
 		{

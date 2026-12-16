@@ -105,11 +105,13 @@ A catch block runs after work that stopped partway, on a path tests seldom reach
 - **Taught by:**
   - A probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
   - The sweeper's catch copied a table's error with `pstrdup` after `AbortCurrentTransaction`, which leaves `TopMemoryContext` current. Each sweep that passed a locked table over kept 72 bytes there for good, about one a second for as long as the lock lasted. A soak that held rows locked found it.
+  - The same probe's catch takes a lock's timeout for no failure and has the query probe again. A timeout while the probe's reads joined the read set left them there unwatched, and the next probe took them for watched. A review of the fix for the registration's other errors found it.
 - **Check:**
   - For each list a `PG_CATCH` walks, name what can have freed or detached its members since the list was made, and read each member through the check the `PG_TRY` uses (`delta_usable`, not a bare `m->delta`).
   - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
   - After `AbortCurrentTransaction`, `TopMemoryContext` is current. Whatever the catch allocates afterward goes in a named context (`MemoryContextStrdup(sweep_cxt, …)`), never with a bare `palloc` or `pstrdup`.
-  - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test. `kyber.extend_faults` fails every allocating call of a read set's extension in turn, calls added to `decoder.c` later among them.
+  - Where a catch tells one error from another, what the work left half done is undone on every branch, the retry's too.
+  - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test. `kyber.extend_faults` fails every allocating call of a read set's extension in turn, calls added to `decoder.c` later among them, for want of memory at 1 and by a lock's timeout at 2.
 
 ### Errors raised in the output plugin
 

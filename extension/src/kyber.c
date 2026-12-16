@@ -101,8 +101,8 @@ bool		kyber_catching_up = false;
 int			kyber_probe_faults = 0;
 /* How many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed (on the commit ring, the primary probe's capture paused). */
 int			kyber_sec_probe_faults = 0;
-/* Whether what a probe adds to its query's read set fails at each allocating call in turn, one call further each time, until an addition has gone through. */
-bool		kyber_extend_faults = false;
+/* Whether what a probe adds to its query's read set fails at each allocating call in turn, one call further each time, until an addition has gone through: at 1 for want of memory, at 2 by a lock's timeout. */
+int			kyber_extend_faults = 0;
 /* How long, in ms, a check waits after it counts the invalidations it has taken in, before its run: an invalidation that meets the check, made certain. */
 int			kyber_check_pause = 0;
 /* How long, in ms, a family probe's pass waits once it has read its rows: a pass as long as a slow server's, made certain. */
@@ -293,10 +293,10 @@ _PG_init(void)
 							"A build for tests only: how many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed (on the commit ring, the primary probe's capture paused).",
 							"Exercises nested capture unwinding on secondary-probe error. Never in a release build.",
 							&kyber_sec_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
-	DefineCustomBoolVariable("kyber.extend_faults",
-							 "A build for tests only: whether what a probe adds to its query's read set fails at its first allocating call, the next addition at its second, and so on, until one has gone through.",
-							 "Lets a test see what an error leaves at every step of one. Never in a release build.",
-							 &kyber_extend_faults, false, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.extend_faults",
+							"A build for tests only: 1 or 2 for what a probe adds to its query's read set to fail at its first allocating call, the next addition at its second, and so on, until one has gone through; at 1 for want of memory, at 2 by a lock's timeout.",
+							"Lets a test see what an error leaves at every step of one. Never in a release build.",
+							&kyber_extend_faults, 0, 0, 2, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.check_pause",
 							"A build for tests only: how long, in ms, a check of a result the delta path built waits before its run.",
 							"Lets a test commit something the check's run then takes in, as a busy server can. Never in a release build.",
