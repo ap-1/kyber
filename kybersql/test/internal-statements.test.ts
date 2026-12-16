@@ -122,7 +122,7 @@ describe("the statements a live query repeats", { skip }, () => {
   before(async () => {
     await dropWithWorker(admin, "kyber_test_internal");
     await admin.query("create database kyber_test_internal template template0");
-    // The version before the newest, for an update under a live query.
+    // Start with the first release so the live query spans the full update chain.
     await owner.query("create extension kyber version '0.1.0'");
     await owner.query("create table t (id int primary key, v int not null)");
     await owner.query("insert into t values (1, 0)");
@@ -281,7 +281,7 @@ describe("the statements a live query repeats", { skip }, () => {
     for (let i = 0; i < 3; i++) await write(w.live);
     const prepared = await preparedOn(w.live);
     assert.equal(prepared.length, 1);
-    // No object changed (0.1.0 to 0.1.1), so no plan was refused: every read ran on the one statement.
+    // The update leaves kyber.next in place, so every read used the same prepared statement.
     assert.ok(prepared[0]!.generic_plans + prepared[0]!.custom_plans >= 14, JSON.stringify(prepared));
     assert.equal(w.live.status, "live");
   });

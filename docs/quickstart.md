@@ -48,7 +48,7 @@ Next, enable logical WAL (on Postgres 14–18) and run `CREATE EXTENSION kyber` 
 
 ### From source
 
-On Debian or Ubuntu with [PGDG](https://wiki.postgresql.org/wiki/Apt) Postgres, install the build tools and server headers, then compile and install from a checkout (verified on Debian 13):
+On Debian or Ubuntu with [PGDG](https://wiki.postgresql.org/wiki/Apt) Postgres, build from the [`release` branch](https://github.com/reylosql/kyber/tree/release):
 
 ```sh
 sudo apt-get install -y build-essential postgresql-server-dev-18
