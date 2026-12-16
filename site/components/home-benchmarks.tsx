@@ -12,8 +12,8 @@ type Row = {
   value: number;
   label: string;
   kyber?: boolean;
-  /** Off the chart's scale: drawn full width with a break. */
-  broken?: boolean;
+  /** Off the chart's scale: drawn full width, fading out at its end. */
+  overflow?: boolean;
 };
 
 type Band = {
@@ -54,7 +54,7 @@ const BANDS: readonly Band[] = [
       { name: 'Neon Realtime', value: 11.36, label: '11.36 ms' },
       { name: 'Convex', detail: 'self-hosted', value: 28.65, label: '28.65 ms' },
       { name: 'Convex Cloud', value: 87.08, label: '87.08 ms' },
-      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 491.82, label: '491.82 ms', broken: true },
+      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 491.82, label: '491.82 ms', overflow: true },
     ],
   },
 ];
@@ -70,17 +70,10 @@ function InfoIcon() {
 }
 
 function Bar({ row, max }: { row: Row; max: number }) {
-  const width = row.broken ? 100 : Math.max(0.8, (row.value / max) * 100);
+  const width = row.overflow ? 100 : Math.max(0.8, (row.value / max) * 100);
   return (
     <svg className="kh-bench-bar" viewBox="0 0 100 10" preserveAspectRatio="none" style={{ width: `${width}%` }} aria-hidden="true">
-      {row.broken ? (
-        <>
-          <rect width="86" height="10" />
-          <rect x="89" width="11" height="10" />
-        </>
-      ) : (
-        <rect width="100" height="10" />
-      )}
+      <rect width="100" height="10" />
     </svg>
   );
 }
@@ -101,7 +94,7 @@ export function BenchmarkLedger() {
             </figcaption>
             <div className="kh-bench-rows" role="table" aria-label={band.title}>
               {band.rows.map((row) => (
-                <div key={row.name + (row.detail ?? '')} className="kh-bench-row" data-kyber={row.kyber || undefined} role="row">
+                <div key={row.name + (row.detail ?? '')} className="kh-bench-row" data-kyber={row.kyber || undefined} data-overflow={row.overflow || undefined} role="row">
                   <span className="kh-bench-name" role="rowheader">
                     {row.name}
                     {row.detail && (

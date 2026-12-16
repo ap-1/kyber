@@ -1395,6 +1395,12 @@
   color: var(--color-fd-muted-foreground);
 }
 
+/* Off the chart's scale: the bar fills the track and fades out, so it reads as running on past the edge. */
+.kh-bench-row[data-overflow] .kh-bench-bar {
+  mask-image: linear-gradient(to right, #000 62%, transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 62%, transparent);
+}
+
 .kh-bench-row[data-kyber] .kh-bench-val {
   color: var(--color-fd-headings);
 }
