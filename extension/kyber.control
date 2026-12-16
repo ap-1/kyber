@@ -1,6 +1,6 @@
 # kyber: live queries inside Postgres
 comment = 'Live queries: records what each query read, and matches every committed change against it'
-default_version = '0.1.1'
+default_version = '0.1.2'
 module_pathname = '$libdir/kyber'
 # schema kyber is made by the install script, which refuses one that is there already
 schema = pg_catalog
