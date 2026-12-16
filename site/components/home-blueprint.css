@@ -1214,7 +1214,7 @@
 .kh-bench-band {
   width: 100%;
   display: grid;
-  grid-template-columns: 14rem minmax(0, 1fr);
+  grid-template-columns: 15.5rem minmax(0, 1fr);
   border: 1px solid var(--color-fd-border);
   border-radius: 0.75rem;
   overflow: hidden;

@@ -1,7 +1,7 @@
 /*
  * Homepage benchmark beat: one band per measurement, a large Kyber figure in the left gutter and ranked
  * bars on the right, Kyber purple and every other system gray. Numbers are from benchmarks/README.md
- * (Kyber from the self-hosted run on the VM it shares with self-hosted Convex and Supabase).
+ * (self-hosted systems each on a dedicated VM, the benchmark client on another).
  */
 
 type Row = {
@@ -29,32 +29,47 @@ type Band = {
 const BANDS: readonly Band[] = [
   {
     id: 'sustained',
-    kpi: '927/s',
-    kpiSub: 'live query updates per second',
-    title: 'Sustained live query updates per second',
-    sub: 'Top-10 query kept current on the server, 8 writers at 1,920 writes/sec',
-    max: 926.8,
+    kpi: '1,687',
+    kpiSub: 'updates per second',
+    title: 'Sustained live-query updates',
+    sub: 'Top-10 leaderboard results delivered under 8 concurrent writers at 1,920 writes per second.',
+    max: 1687.4,
     rows: [
-      { name: 'Kyber', value: 926.8, label: '927/s', kyber: true },
+      { name: 'Kyber', value: 1687.4, label: '1,687/s', kyber: true },
       { name: 'Neon Realtime', value: 325.6, label: '326/s' },
-      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 137.7, label: '138/s' },
       { name: 'Convex Cloud', value: 66.2, label: '66/s' },
-      { name: 'Convex', detail: 'self-hosted', value: 47.0, label: '47/s' },
+      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 59.8, label: '60/s' },
+      { name: 'Convex', detail: 'self-hosted', value: 48.4, label: '48/s' },
     ],
   },
   {
     id: 'latency',
-    kpi: '2.1 ms',
-    kpiSub: 'median write to updated query',
-    title: 'Median latency from write to updated live query result (ms)',
-    sub: 'Lower is better. One author rename across 1,000 watched chat rooms',
+    kpi: '2.01 ms',
+    kpiSub: 'median across 1,000 rooms',
+    title: 'Write-to-update latency',
+    sub: 'Time from an author rename until all three affected chat rooms update.',
     max: 100,
     rows: [
-      { name: 'Kyber', value: 2.06, label: '2.06 ms', kyber: true },
+      { name: 'Kyber', value: 2.01, label: '2.01 ms', kyber: true },
       { name: 'Neon Realtime', value: 11.36, label: '11.36 ms' },
-      { name: 'Convex', detail: 'self-hosted', value: 28.65, label: '28.65 ms' },
+      { name: 'Convex', detail: 'self-hosted', value: 26.39, label: '26.39 ms' },
       { name: 'Convex Cloud', value: 87.08, label: '87.08 ms' },
-      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 491.82, label: '491.82 ms', overflow: true },
+      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 491.74, label: '491.74 ms', overflow: true },
+    ],
+  },
+  {
+    id: 'bytes',
+    kpi: '196 B',
+    kpiSub: 'per update',
+    title: 'Network traffic per update',
+    sub: 'Inbound bytes for one demotion in a 1,000-row leaderboard.',
+    max: 10000,
+    rows: [
+      { name: 'Kyber', value: 195.9, label: '196 B', kyber: true },
+      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 510.5, label: '511 B' },
+      { name: 'Convex', detail: 'self-hosted', value: 8128.7, label: '8.1 KB' },
+      { name: 'Convex Cloud', value: 8128.3, label: '8.1 KB' },
+      { name: 'Neon Realtime', value: 116822.2, label: '116.8 KB', overflow: true },
     ],
   },
 ];
