@@ -1,12 +1,12 @@
 // cutover.sh on a stand-in for Draw's host: a container running systemd, with the service set up as the host had it
 // before adoption (the bundle in place, `Restart=always` and no start limit), and a poller beside it that asks the live
 // port for health every 100 ms, so each test says how long visitors would have had no answer. The database is
-// standin.ts's, on this machine, reached through host.docker.internal: a primary, a standby and a proxy that routes
+// routed-db.ts's, on this machine, reached through host.docker.internal: a primary, a standby and a proxy that routes
 // live queries to the standby.
 //
 // DRAW_TEST_DOCKER names the Docker context to run the container in, KYBER_TEST_BIN a Postgres bin directory with
-// kyber installed, KYBER_TEST_PORT the first of two free ports. It runs the checkout's build (`nub run build` in
-// examples/draw), and skips without any of them.
+// kyber installed, KYBER_TEST_PORT the first of five free ports (two for the database, three for the bundle test
+// rollout.sh runs). It runs the checkout's build (`nub run build` in examples/draw), and skips without any of them.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -44,7 +44,7 @@ const ok = (command: string) => {
 const prop = (property: string) => ok(`systemctl show kyber-canvas -p ${property} --value`);
 const live = () => ok('readlink /opt/kyber-canvas/current | sed s#releases/##');
 
-/** standin.ts --hold, a process of its own: its proxy must answer while this one waits on docker. */
+/** routed-db.ts, a process of its own: its proxy must answer while this one waits on docker. */
 let db: ChildProcess | undefined;
 let work = '';
 let goodServer = '';
@@ -52,14 +52,14 @@ let goodServer = '';
 let origin = '';
 
 /** A release from the checkout's build: `server` replaces its server.js, `page` its index.html. */
-function release(id: string, opts: { server?: string; page?: (html: string) => string; asset?: string; record?: object | false } = {}): string {
+function release(id: string, opts: { server?: string | false; page?: (html: string) => string; asset?: string; manifest?: object } = {}): string {
   const dir = path.join(work, id);
   cpSync(path.join(draw, 'dist'), path.join(dir, 'dist'), { recursive: true });
   mkdirSync(path.join(dir, 'dist-server'), { recursive: true });
   mkdirSync(path.join(dir, 'deploy'), { recursive: true });
   const real = readFileSync(path.join(draw, 'dist-server/server.js'), 'utf8');
   if (opts.server === undefined) writeFileSync(path.join(dir, 'dist-server/server.js'), real);
-  else {
+  else if (opts.server !== false) {
     writeFileSync(path.join(dir, 'dist-server/real.js'), real);
     writeFileSync(path.join(dir, 'dist-server/server.js'), opts.server);
   }
@@ -69,11 +69,8 @@ function release(id: string, opts: { server?: string; page?: (html: string) => s
   }
   if (opts.asset) writeFileSync(path.join(dir, 'dist/assets', opts.asset), `/* ${id} */\n`);
   for (const file of ['cutover.sh', 'probe.ts']) cpSync(path.join(draw, 'deploy', file), path.join(dir, 'deploy', file));
-  const server = serverHash(dir);
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ id, server, static: staticHash(dir) }));
-  // standin.ts's own runs are its test's; here the record is written as one that passed, rehearsed against what is live.
-  const live = ok('sha256sum /opt/kyber-canvas/current/dist-server/server.js | cut -d" " -f1');
-  if (opts.record !== false) writeFileSync(path.join(dir, 'standin.json'), JSON.stringify({ passed: true, server, previous: { server: live }, ...opts.record }));
+  const server = opts.server === false ? '' : serverHash(dir);
+  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ id, server, static: staticHash(dir), ...opts.manifest }));
   const tgz = `${dir}.tgz`;
   execFileSync('tar', ['--no-xattrs', '-C', dir, '-czf', tgz, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
   docker('cp', tgz, `${name}:/root/${id}.tgz`);
@@ -105,8 +102,8 @@ const now = () => Number(ok('date +%s%3N'));
 before(async () => {
   if (skip) return;
   work = mkdtempSync(path.join(tmpdir(), 'draw-host-'));
-  db = spawn(process.execPath, [path.join(import.meta.dirname, '../standin.ts'), '--hold', '--bin', bin!, '--port', String(port)], { stdio: ['pipe', 'pipe', 'inherit'] });
-  const [line] = (await Promise.race([once(createInterface({ input: db.stdout! }), 'line'), once(db, 'exit').then(() => assert.fail('the stand-in exited'))])) as [string];
+  db = spawn(process.execPath, [path.join(import.meta.dirname, 'routed-db.ts'), bin!, String(port)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const [line] = (await Promise.race([once(createInterface({ input: db.stdout! }), 'line'), once(db, 'exit').then(() => assert.fail('the database exited'))])) as [string];
   const url = new URL(line);
   url.hostname = 'host.docker.internal';
   docker('build', '-q', '-t', 'draw-rollout-host:test', import.meta.dirname);
@@ -192,20 +189,18 @@ test('adopt makes the bundle running in place the first release, and the same se
   assert.equal(prop('MainPID'), pid);
 });
 
-test('a new server.js with no stand-in record, or one rehearsed against another live release, is refused', { skip }, () => {
+test('a release whose page is not the one its manifest names, or with no server.js, is refused, and nothing changes', { skip }, () => {
   const pid = prop('MainPID');
   const before = live();
-  let r = cutover(`deploy ${release('unproven', { server: "await import('./real.js');\n", record: false })}`);
+  let r = cutover(`deploy ${release('other-page', { manifest: { static: '0'.repeat(64) } })}`);
   assert.notEqual(r.status, 0);
-  assert.match(r.out, /no standin\.json/);
-  r = cutover(`deploy ${release('rehearsed-elsewhere', { server: "await import('./real.js');\n", record: { previous: { server: 'f'.repeat(64) } } })}`);
+  assert.match(r.out, /dist\/ is not the page its manifest names/);
+  r = cutover(`deploy ${release('no-server', { server: false })}`);
   assert.notEqual(r.status, 0);
-  assert.match(r.out, /rehearsed against server ffffffffffff/);
-  r = cutover(`deploy ${release('failed-standin', { server: "await import('./real.js');\n", record: { passed: false, failed: { reason: 'exited 1' } } })}`);
-  assert.notEqual(r.status, 0);
-  assert.match(r.out, /standin\.ts failed it: exited 1/);
+  assert.match(r.out, /holds no dist-server\/server\.js/);
   assert.equal(prop('MainPID'), pid);
   assert.equal(live(), before);
+  assert.equal(ok('ls -A /opt/kyber-canvas/releases | grep -c incoming || true'), '0');
 });
 
 test("a page-only release goes live with no restart, and a page loaded before still gets its old assets", { skip }, () => {
@@ -236,7 +231,7 @@ test('a page-only release whose page the server cannot serve is refused, and `pr
 
 test('--static-only keeps the live server.js even when the release brings another', { skip }, () => {
   const pid = prop('MainPID');
-  const r = cutover(`deploy --static-only ${release('static-only', { server: "await import('./real.js');\n", page: (html) => html.replace('</head>', '<meta name="draw-test" content="static-only" /></head>'), record: false })}`);
+  const r = cutover(`deploy --static-only ${release('static-only', { server: "await import('./real.js');\n", page: (html) => html.replace('</head>', '<meta name="draw-test" content="static-only" /></head>') })}`);
   assert.equal(r.status, 0, r.out);
   assert.match(r.out, /live server\.js is carried over/);
   assert.equal(live(), `static-only-on-${goodServer.slice(0, 8)}`);
@@ -268,6 +263,24 @@ test("a server.js whose driver can't run cursors on a routed host never reaches 
   assert.equal(live(), before);
   assert.equal(outage(from), 0);
   assert.equal(sh('systemctl is-active kyber-canvas-candidate').out.trim(), 'inactive');
+});
+
+test("a server.js whose live feed pages can't read never reaches the live port", { skip }, () => {
+  // The checkout's bundle with the feed's files gone: its health and stream are fine, but a page that follows the feed
+  // finds nothing to start from.
+  const real = readFileSync(path.join(draw, 'dist-server/server.js'), 'utf8');
+  const patched = real.replace(String.raw`/^\/api\/demo\/(live|start)\/(\d{1,12})\.bin$/`, '/^$/');
+  assert.notEqual(patched, real, "the bundle has no route for the feed's files: update this test to the feed");
+  const pid = prop('MainPID');
+  const before = live();
+  const from = now();
+  const r = cutover(`deploy ${release('no-feed', { server: patched })}`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /start\/\d+\.bin answered 404/);
+  assert.match(r.out, /did not start beside the live server/);
+  assert.equal(prop('MainPID'), pid);
+  assert.equal(live(), before);
+  assert.equal(outage(from), 0);
 });
 
 test('a server change goes live once its dark start is ready, and `previous` is what was live', { skip }, () => {
@@ -345,7 +358,7 @@ test('rollback puts `previous` back, checked the same way', { skip }, () => {
   assert.match(cutover('status').out, new RegExp(`current: +${prev}`));
 });
 
-test('rollout.sh builds the checkout, proves it on a stand-in against the release live on the host, and puts it live', { skip }, () => {
+test("rollout.sh builds the checkout, runs Draw's tests on a routed database, and puts it live through a dark start", { skip }, () => {
   // A live server.js that isn't the build's, so that the rollout takes the whole road.
   if (ok('sha256sum /opt/kyber-canvas/current/dist-server/server.js | cut -d" " -f1') === goodServer) assert.equal(cutover('rollback').status, 0);
   const pid = prop('MainPID');
@@ -353,12 +366,11 @@ test('rollout.sh builds the checkout, proves it on a stand-in against the releas
   const r = rollout('--allow-dirty');
   const out = r.out;
   assert.equal(r.status, 0, out);
-  assert.match(out, /proving it on the stand-in/);
-  assert.match(out, /the stand-in passed it/);
+  assert.match(out, /running Draw's tests/);
+  assert.match(out, /Draw's tests passed/);
   assert.match(out, /dark start: /);
   assert.match(live(), new RegExp(`-${goodServer.slice(0, 8)}$`));
   assert.equal(ok('sha256sum /opt/kyber-canvas/current/dist-server/server.js | cut -d" " -f1'), goodServer);
-  assert.equal(ok('/opt/node/bin/node -e \'console.log(JSON.parse(require("fs").readFileSync("/opt/kyber-canvas/current/standin.json", "utf8")).passed)\''), 'true');
   assert.notEqual(prop('MainPID'), pid);
   assert.ok(outage(from) < 5000, `down ${outage(from)} ms`);
   // Old releases are pruned to the newest five, `current` and `previous` among what's left.

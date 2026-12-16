@@ -1,10 +1,10 @@
 #!/bin/bash
-# Builds this checkout's Draw, proves it on a stand-in, and puts it live on the host with cutover.sh. Nothing here
+# Builds this checkout's Draw, tests it, and puts it live on the host with cutover.sh. Nothing here
 # names the host: DRAW_SSH is a command that runs its one argument as a shell command there, with stdin passed through
 # (a wrapper around ssh, kept with the host's other details outside the repository). DRAW_CHECKOUT builds another
 # checkout of this repository with this one's tools.
 #
-#   DRAW_SSH=<command> KYBER_TEST_BIN=<Postgres bin dir with kyber> KYBER_TEST_PORT=<first of two free ports> \
+#   DRAW_SSH=<command> KYBER_TEST_BIN=<Postgres bin dir with kyber> KYBER_TEST_PORT=<first of three free ports> \
 #     examples/draw/deploy/rollout.sh [--static-only] [--allow-dirty] [--dry-run]
 #   DRAW_SSH=<command> examples/draw/deploy/rollout.sh adopt | rollback | status
 #
@@ -14,8 +14,10 @@
 #    `nub run build`, whose exit status counts (a failed build can leave a partial server.js behind). The bundle
 #    must import nothing but Node's builtins.
 # 2. Packs dist/ and dist-server/ as a release, with a manifest naming the commit and the hashes of both.
-# 3. Copies the live release from the host, and, if server.js changes, runs standin.ts on the candidate against
-#    it. A failure stops here. `--static-only` skips this: the host keeps its live server.js.
+# 3. Asks the host for the live server.js's hash. If this one differs, runs Draw's own tests (`nub run test`), which
+#    build the bundle again from the same source and start it on a primary, a standby and a proxy that routes live
+#    queries to it, as the host's database does; none may fail or skip. `--static-only` skips this: the host keeps
+#    its live server.js.
 # 4. Sends the release and runs cutover.sh deploy on it there. `--dry-run` stops before this.
 set -euo pipefail
 
@@ -83,20 +85,22 @@ printf '{"id":"%s","commit":"%s","dirty":%s,"server":"%s","static":"%s","built":
 say "release $id: server $(echo "$server" | cut -c1-12), page $(echo "$static" | cut -c1-12)"
 
 if [ "$static_only" = 0 ]; then
-  say "copying the live release from the host"
-  mkdir -p "$work/live"
-  remote "sudo tar -C $ROOT/current -c dist dist-server manifest.json" | tar -x -C "$work/live" \
-    || die "could not read $ROOT/current on the host (has cutover.sh adopt run there?)"
-  live_server=$(cd "$TOOLS" && node -e 'console.log((await import("./release.ts")).serverHash(process.argv[1]))' "$work/live")
+  live_server=$(remote "sudo sha256sum $ROOT/current/dist-server/server.js" | cut -d' ' -f1) \
+    || die "could not read $ROOT/current on the host (has rollout.sh adopt run there?)"
   if [ "$live_server" = "$server" ]; then
     say "server.js is the live one's: only the page changes, and the host checks it"
   else
-    say "server.js changes: $(echo "$live_server" | cut -c1-12) -> $(echo "$server" | cut -c1-12); proving it on the stand-in"
-    : "${KYBER_TEST_BIN:?names no Postgres bin directory with kyber installed, for the stand-in}"
-    : "${KYBER_TEST_PORT:?names no free ports for the stand-in}"
-    (cd "$TOOLS" && node standin.ts --bin "$KYBER_TEST_BIN" --port "$KYBER_TEST_PORT" --candidate "$stage" --previous "$work/live" > /dev/null) \
-      || die "the stand-in refused it: $(node -e 'const r = require(process.argv[1]); console.log(`${r.failed.step}: ${r.failed.reason}`)' "$stage/standin.json")"
-    say "the stand-in passed it"
+    say "server.js changes: $(echo "$live_server" | cut -c1-12) -> $(echo "$server" | cut -c1-12); running Draw's tests"
+    : "${KYBER_TEST_BIN:?names no Postgres bin directory with kyber installed, for the bundle test}"
+    : "${KYBER_TEST_PORT:?names no free ports for the bundle test}"
+    # Under a test runner's NODE_TEST_CONTEXT, node --test runs no file at all.
+    out=$(cd "$DRAW" && env -u NODE_COMPAT -u NODE_TEST_CONTEXT nub run test 2>&1) || die "Draw's tests failed:
+$(echo "$out" | tail -n 30)"
+    # A test that skipped, or a run with none, proved nothing about the routed host.
+    { echo "$out" | grep -Eq '^(# pass|ℹ pass) [1-9]' && echo "$out" | grep -Eq '^(# skip|ℹ skipped) 0$'; } \
+      || die "Draw's tests did not all run:
+$(echo "$out" | tail -n 30)"
+    say "Draw's tests passed"
   fi
 fi
 

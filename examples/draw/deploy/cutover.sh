@@ -10,11 +10,11 @@
 #
 # A release whose server.js is the live one's changes only the page: `current` moves and the running server serves it
 # at once, with no restart. `--static-only` makes any release one of those, with the live server.js carried over, so a
-# page change can't replace the backend. A new server.js must first have passed standin.ts, rehearsed against the
-# release live now (its standin.json). It then starts beside the live server on another port, as the service's own
-# user, with the service's environment and limits: if it isn't ready, it stops there and the site never notices.
-# Only then does `current` move and the service restart. Ready means probe.ts's answer (health, the stream held open,
-# `/` and its assets the release's own bytes) and the same process still running $SETTLE seconds later. Anything
+# page change can't replace the backend. A new server.js first starts beside the live server on another port, as the
+# service's own user, with the service's environment and limits, against the production database: if it isn't ready,
+# it stops there and the site never notices.
+# Only then does `current` move and the service restart. Ready means probe.ts's answer (health, the stream and the
+# live feed held open, `/` and its assets the release's own bytes) and the same process still running $SETTLE seconds later. Anything
 # less, a restart loop included, moves `current` back and restarts the release that was live, checked the same way.
 #
 # It runs as a transient systemd unit ($SERVICE-rollout), so a dropped SSH connection can't stop it halfway, and holds
@@ -71,7 +71,7 @@ case ${LISTEN:-0.0.0.0} in 0.0.0.0 | :: | '[::]') LISTEN=127.0.0.1 ;; esac
 [[ $LISTEN == *:* && $LISTEN != \[* ]] && LISTEN="[$LISTEN]"
 
 server_hash() { sha256sum "$1/dist-server/server.js" | cut -d' ' -f1; }
-# As standin.ts's staticHash: every file under dist/, AppleDouble files left out, in byte order.
+# As release.ts's staticHash: every file under dist/, AppleDouble files left out, in byte order.
 static_hash() { (cd "$1/dist" && find . -type f ! -name '._*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); }
 release_of() {
   local link
@@ -267,7 +267,7 @@ cmd_deploy() {
   [ "$static_only" = 1 ] || [ -f "$incoming/dist-server/server.js" ] || refuse "$tgz holds no dist-server/server.js"
   [ "$(static_hash "$incoming")" = "$(json "$incoming/manifest.json" static)" ] || { refuse "dist/ is not the page its manifest names"; }
   if [ "$static_only" = 1 ]; then
-    rm -rf "$incoming/dist-server" "$incoming/standin.json"
+    rm -rf "$incoming/dist-server"
     cp -a "$ROOT/releases/$cur/dist-server" "$incoming/dist-server"
     "$NODE" -e 'const fs = require("fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); m.server = process.argv[2]; m.staticOnly = true; fs.writeFileSync(process.argv[1], JSON.stringify(m) + "\n")' \
       "$incoming/manifest.json" "$(server_hash "$incoming")"
@@ -276,13 +276,6 @@ cmd_deploy() {
   server=$(server_hash "$incoming")
   local live_server
   live_server=$(server_hash "$ROOT/releases/$cur")
-  if [ "$server" != "$live_server" ]; then
-    # A new backend: only one standin.ts passed, rehearsed against the release live now.
-    [ -f "$incoming/standin.json" ] || { refuse "server.js changes and there is no standin.json: run standin.ts on it (rollout.sh does)"; }
-    [ "$(json "$incoming/standin.json" passed)" = true ] || { refuse "standin.ts failed it: $(json "$incoming/standin.json" failed.reason)"; }
-    [ "$(json "$incoming/standin.json" server)" = "$server" ] || { refuse "standin.json is for another server.js"; }
-    [ "$(json "$incoming/standin.json" previous.server)" = "$live_server" ] || { refuse "standin.ts rehearsed against server $(json "$incoming/standin.json" previous.server | cut -c1-12), but $(echo "$live_server" | cut -c1-12) is live: run it again"; }
-  fi
   id=$(json "$incoming/manifest.json" id)
   [ "$static_only" = 1 ] && id=$id-on-${live_server:0:8}
   [ -n "$id" ] && [[ $id != */* ]] || { refuse "the manifest names no id"; }
