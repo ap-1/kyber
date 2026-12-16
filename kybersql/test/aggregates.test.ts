@@ -265,6 +265,14 @@ async function joined(db: ReturnType<typeof database>, identity: "full" | "defau
 async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "default", rounds: number, seed: number) {
   const { sql } = db;
   const { u, r, m, statements } = await joined(db, identity);
+  // Three that read the messages of a few users alone, by index once the messages fill more pages.
+  await sql.query(`alter table ${m} set (fillfactor = 10)`);
+  await sql.query(`vacuum (full, analyze) ${m}`);
+  statements.push(
+    [`select m.room, count(*) as c, sum(m.n) as s from ${m} m join ${u} u on u.id = m.user_id where u.name = $1 group by m.room order by m.room`, ["same"]],
+    [`select u.id, (select count(*) from ${m} m where m.user_id = u.id) as c from ${u} u where u.name = $1 order by u.id`, ["same"]],
+    [`select u.id, m.id as message, m.n from ${u} u left join ${m} m on m.user_id = u.id where u.name = $1 order by u.id, m.id`, ["same"]],
+  );
   const random = randomFrom(seed);
   const lives: Live[] = [];
   for (const [text, params] of statements) lives.push(await sql.watch(text, params as never));
@@ -325,18 +333,23 @@ async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "def
       next += 400;
       await agree(`round ${round}, messages back in one commit`);
     }
+    // A message moves while its user is out of the last three results, which hear nothing of it. The user comes into them, and the message moves again or goes.
+    if (random(6) === 0) {
+      const [id, to] = [message(), of(users)];
+      const visit = [`update ${m} set room = ${of(rooms)}, user_id = ${to} where id = ${id}`, `update ${u} set name = 'same' where id = ${to}`, random(2) === 0 ? `delete from ${m} where id = ${id}` : `update ${m} set room = ${of(rooms)}, user_id = ${of(users)} where id = ${id}`];
+      for (const write of visit) {
+        await sql.query(write);
+        await agree(`round ${round}, after ${write}`);
+      }
+      await sql.query(`update ${u} set name = 'user ' || id where id = ${to}`);
+    }
     const writes = Array.from({ length: random(3) === 0 ? 2 + random(4) : 1 }, one);
     if (writes.length === 1) await sql.query(writes[0]!);
     else
       await sql.transaction(async (tx) => {
         for (const w of writes) await tx.query(w);
       });
-    for (const live of lives) await live.sync({ timeout: 30_000 });
-    for (let i = 0; i < lives.length; i++) {
-      const [text, params] = statements[i]!;
-      await sameAsRun(lives[i]!.data, sql, text, params as never, `round ${round} (seed ${seed}), after ${writes.join("; ")}: ${text}`);
-      assert.equal(lives[i]!.repairCount, 0, `round ${round}: no repair of ${text}`);
-    }
+    await agree(`round ${round}, after ${writes.join("; ")}`);
   }
   for (const live of lives) await live.close();
 }

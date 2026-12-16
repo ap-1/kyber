@@ -1570,7 +1570,7 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 /* ---------------------------------------------------------------------------------------------
  * Members: which group each row is in
  *
- * Under a replica identity that is not FULL, an update or a delete says which row but not what the row was, so not which group it left, unless the grouping columns are the identity's. The worker can remember that: each row of the statement's driving table that its WHERE and joins pass, by a keyed hash of its replica identity, with its group's key. They are made whole by one statement right after a run, at the run's snapshot (worker.c, seeding), and follow every change the result takes; a row they do not hold was in no group. They cost memory by the row, so they are made only for a query that met such a change, and up to kyber.delta_members rows.
+ * Under a replica identity that is not FULL, an update or a delete says which row but not what the row was, so not which group it left, unless the grouping columns are the identity's. The worker can remember that: each row of the statement's driving table that its scans returned, by a keyed hash of its replica identity, with its group's key. A run leaves them as it reads (kyber_capture_note), a probe adds the rows it read that another table's change can have brought in, and they follow every change the result takes. So they hold every row the result came of as it was read last, and a row they do not hold was in no group; one they hold that has left the result since names a group to read again for nothing. They cost memory by the row, so they are kept up to kyber.delta_members rows.
  */
 
 typedef struct MemberGroup
@@ -1591,15 +1591,17 @@ struct KyberMembers
 	MemoryContext cxt;
 	HTAB	   *rows;
 	HTAB	   *groups;
+	MemberGroup *last;			/* the group a row went into last: rows read together are often one group's */
 };
 
 KyberMembers *
 kyber_members_make(MemoryContext parent)
 {
-	KyberMembers *m = MemoryContextAllocZero(parent, sizeof(KyberMembers));
+	MemoryContext cxt = AllocSetContextCreate(parent, "kyber members", ALLOCSET_SMALL_SIZES);
+	KyberMembers *m = MemoryContextAllocZero(cxt, sizeof(KyberMembers));
 	HASHCTL		ctl;
 
-	m->cxt = AllocSetContextCreate(parent, "kyber members", ALLOCSET_SMALL_SIZES);
+	m->cxt = cxt;
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(KyberRowHash);
 	ctl.entrysize = sizeof(Member);
@@ -1616,10 +1618,15 @@ kyber_members_make(MemoryContext parent)
 void
 kyber_members_free(KyberMembers *m)
 {
-	if (m == NULL)
-		return;
-	MemoryContextDelete(m->cxt);
-	pfree(m);
+	if (m != NULL)
+		MemoryContextDelete(m->cxt);
+}
+
+/* They live as long as this memory from here on. */
+void
+kyber_members_move(KyberMembers *m, MemoryContext parent)
+{
+	MemoryContextSetParent(m->cxt, parent);
 }
 
 long
@@ -1628,21 +1635,61 @@ kyber_members_count(KyberMembers *m)
 	return m ? hash_get_num_entries(m->rows) : 0;
 }
 
-/* The row leaves whatever group it was in. */
-void
-kyber_members_take(KyberMembers *m, const char *row)
+static void
+take_hashed(KyberMembers *m, const KyberRowHash *h)
 {
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-	Member	   *e = hash_search(m->rows, &h, HASH_FIND, NULL);
+	Member	   *e = hash_search(m->rows, h, HASH_FIND, NULL);
 
 	if (e == NULL)
 		return;
 	if (--e->group->rows == 0)
 	{
+		if (m->last == e->group)
+			m->last = NULL;
 		pfree(e->group->key);
 		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
 	}
-	(void) hash_search(m->rows, &h, HASH_REMOVE, NULL);
+	(void) hash_search(m->rows, h, HASH_REMOVE, NULL);
+}
+
+static bool
+put_hashed(KyberMembers *m, const KyberRowHash *h, const char *group, uint64 gh)
+{
+	MemberGroup *g = m->last;
+	Member	   *e;
+	bool		found;
+
+	if (g == NULL || g->hash != gh || strcmp(g->key, group) != 0)
+	{
+		g = hash_search(m->groups, &gh, HASH_ENTER, &found);
+		if (!found)
+		{
+			g->key = MemoryContextStrdup(m->cxt, group);
+			g->rows = 0;
+		}
+		else if (strcmp(g->key, group) != 0)
+			return false;
+	}
+	/* Held by this row from here on, whatever group it leaves. */
+	m->last = g;
+	g->rows++;
+	e = hash_search(m->rows, h, HASH_ENTER, &found);
+	if (found && --e->group->rows == 0)
+	{
+		pfree(e->group->key);
+		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
+	}
+	e->group = g;
+	return hash_get_num_entries(m->rows) <= kyber_delta_members;
+}
+
+/* The row leaves whatever group it was in. */
+void
+kyber_members_take(KyberMembers *m, const char *row)
+{
+	KyberRowHash h = kyber_row_hash(row, strlen(row));
+
+	take_hashed(m, &h);
 }
 
 /* The row is in this group from here on; false when the members are full, or two groups' keys share a hash. */
@@ -1650,25 +1697,24 @@ bool
 kyber_members_put(KyberMembers *m, const char *row, const char *group)
 {
 	KyberRowHash h = kyber_row_hash(row, strlen(row));
-	uint64		gh = hash_bytes_extended((const unsigned char *) group, strlen(group), 0);
-	MemberGroup *g;
-	Member	   *e;
-	bool		found;
 
-	kyber_members_take(m, row);
-	if (hash_get_num_entries(m->rows) >= kyber_delta_members)
-		return false;
-	g = hash_search(m->groups, &gh, HASH_ENTER, &found);
-	if (!found)
-	{
-		g->key = MemoryContextStrdup(m->cxt, group);
-		g->rows = 0;
-	}
-	else if (strcmp(g->key, group) != 0)
-		return false;
-	e = hash_search(m->rows, &h, HASH_ENTER, &found);
-	e->group = g;
-	g->rows++;
+	return put_hashed(m, &h, group, hash_bytes_extended((const unsigned char *) group, strlen(group), 0));
+}
+
+/* Every row of `from` is in the group it is in there from here on; false as a put's. */
+bool
+kyber_members_merge(KyberMembers *m, KyberMembers *from)
+{
+	HASH_SEQ_STATUS seq;
+	Member	   *e;
+
+	hash_seq_init(&seq, from->rows);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		if (!put_hashed(m, &e->row, e->group->key, e->group->hash))
+		{
+			hash_seq_term(&seq);
+			return false;
+		}
 	return true;
 }
 

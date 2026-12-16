@@ -76,7 +76,7 @@ Worker settings for the delta path and batching (set via `ALTER DATABASE … SET
 | --- | --- | --- |
 | `kyber.delta_path` | `on` | Enables/disables per-key delta probing. |
 | `kyber.delta_aggregates` | `maintain` | `maintain` updates kept group states; `probe` re-reads changed groups via SQL; `off` forces full runs. |
-| `kyber.delta_members` | `100000` (`0` = none) | Max row-to-group (or join/sublink column) entries cached per query when a table's replica identity is neither `FULL` nor covers those columns. Exceeding it falls back to a full run on update/delete. |
+| `kyber.delta_members` | `100000` (`0` = none) | Max rows of a table each query remembers the group (or join/sublink columns) of, out of those it has read, when the table's replica identity is neither `FULL` nor covers those columns. A query that reads more falls back to a full run on update/delete. |
 | `kyber.delta_check_seconds` | `60` (`0` = never) | Interval for verifying modified delta queries against a full run; mismatches log, increment counters, repair clients, and disable delta for that statement until restart. |
 | `kyber.delta_scrub_share` | `2`% (`0` = none) | Idle worker time spent running early verification checks on queries taking under 50 ms. Until checked, clients hold the delta-built state. |
 | `kyber.throttle` | `0` (none) | Max delivery rate of live queries subscribed under it: once per tick of this length, up to `60s`. Any role can set it, for a session or in `kyber.subscribe`'s `settings`. |
@@ -248,7 +248,7 @@ Because the worker's logical slot is temporary, nothing outlives a stopped serve
 | **Memory & delivery** | `memory`, `max_memory`, `decoding`, `undelivered_bytes`, `request_bytes`, `evictions`, `recycles`, `last_recycle` |
 | **Standby & coarse scans** | `conflicts`, `replay_waits`, `replay_misses`, `coarse`, `coarse_queries` (statement + tables, redacted per `pg_stat_activity` rules) |
 | **Delta path** | `deltas`, `probes`, `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `delta_queries`, `delta_breaks`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `delta_revalidations`, `classifications`, `delta_checks`, `delta_mismatches`, `scrubs`, `off_path`, `off_path_statements` (latest 8 with `why`) |
-| **Aggregates** | `maintained` (group rows from kept states), `folds` (groups re-read), `whole_folds` (full-group reads), `member_seeds` (row-to-group maps built) |
+| **Aggregates** | `maintained` (group rows from kept states), `folds` (groups re-read), `whole_folds` (full-group reads), `member_seeds` (maps made of the rows a run read) |
 | **Preloaded subsystems** | `loss_windows` (`commits`, `flushes`, `flusher`), `expiry` (`sweeper`, `swept`), `coalesced` (`waiting`, `written`, `dropped`), `tracked` (`waiting`, `queued`, `whole`) |
 
 Read-set text format is documented in `src/kyber.h`; architecture details live in [the design](https://github.com/reylosql/kyber/blob/main/docs/design.md).

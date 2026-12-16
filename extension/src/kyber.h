@@ -160,6 +160,20 @@ extern List *kyber_capture_depends(MemoryContext cxt, bool *complete);
 extern void kyber_capture_depends_shape(bool *held, bool *bodies);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
+/* Who sees the rows a capture's scans return of some tables (kyber_capture_note). */
+typedef enum KyberNoted
+{
+	KYBER_NOTED_ROW,			/* a row a scan returned, in `slot` */
+	KYBER_NOTED_ALL,			/* a scan that leaves no row out came to its end: every row of the table was handed over */
+	KYBER_NOTED_HIDDEN,			/* a scan returns rows that are not handed over */
+} KyberNoted;
+typedef struct KyberNotes
+{
+	int			nrels;
+	const Oid  *rels;
+	void		(*see) (struct KyberNotes *notes, KyberNoted what, Relation heap, TupleTableSlot *slot);
+} KyberNotes;
+extern void kyber_capture_note(KyberNotes *notes);
 extern void kyber_capture_note_bodies(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
@@ -613,19 +627,19 @@ extern const KyberChangeKeys *kyber_delta_change_keys(DeltaEval *ev, List *chang
 extern void kyber_delta_eval_members(DeltaEval *ev, KyberMembers *members);
 extern bool kyber_delta_eval_missed(DeltaEval *ev);
 extern bool kyber_delta_remembers(DeltaPlan *plan);
-extern struct PlannedStmt *kyber_members_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
 struct TupleTableSlot;
-extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struct TupleTableSlot *slot);
+extern bool kyber_delta_notable(DeltaPlan *plan, int sec_idx);
+extern bool kyber_delta_row_noted(DeltaPlan *plan, int sec_idx, struct TupleTableSlot *slot, StringInfo row, StringInfo value);
 extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
 extern void kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr);
 extern bool kyber_delta_eval_corr_missed(DeltaEval *ev);
 extern bool kyber_delta_eval_image_moved(DeltaEval *ev);
 extern bool kyber_delta_sec_mappable(DeltaPlan *plan, int sec_idx);
-extern struct PlannedStmt *kyber_corr_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
-extern bool kyber_corr_seed_row(DeltaPlan *plan, int sec_idx, KyberMembers *map, struct TupleTableSlot *slot);
 extern bool kyber_corr_change(DeltaPlan *plan, int sec_idx, KyberMembers *map, KyberChange *change);
 extern KyberMembers *kyber_members_make(MemoryContext parent);
 extern void kyber_members_free(KyberMembers *members);
+extern void kyber_members_move(KyberMembers *members, MemoryContext parent);
+extern bool kyber_members_merge(KyberMembers *members, KyberMembers *from);
 extern long kyber_members_count(KyberMembers *members);
 extern void kyber_members_take(KyberMembers *members, const char *row);
 extern bool kyber_members_put(KyberMembers *members, const char *row, const char *group);
@@ -809,6 +823,7 @@ extern bool kyber_delta_captures(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
+extern bool kyber_append_key_datum(StringInfo key, Oid send, Datum value);
 /* Numbers as text, as appendStringInfo's %lld, %llu, %X and %016llx write them, with no format to parse: the worker writes them for every key, commit and edit. */
 extern void kyber_append_int(StringInfo s, int64 value);
 extern void kyber_append_uint(StringInfo s, uint64 value);

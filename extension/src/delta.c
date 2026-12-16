@@ -135,17 +135,12 @@ typedef struct DeltaSecondary
 	 */
 	int			arm;
 	/*
-	 * An arm of a UNION other than the first (classify_union_distinct): its rows give the result's by their values in its targets, each a column of its table, corratts in the order of the driving key's columns. A change to one of its rows names the result rows it was and is by those values, the groups of a grouping by every column, and the probe for each reads every arm. ncorr, corr_in_identity, corr_logged and corrq are as a sublink's.
+	 * An arm of a UNION other than the first (classify_union_distinct): its rows give the result's by their values in its targets, each a column of its table, corratts in the order of the driving key's columns. A change to one of its rows names the result rows it was and is by those values, the groups of a grouping by every column, and the probe for each reads every arm. ncorr, corr_in_identity and corr_logged are as a sublink's.
 	 */
 	bool		union_key;
 	/*
-	 * A sublink's or a UNION arm's table whose old rows the log need not hold (corr_in_identity false): the sublink's query, for the statement that says each of its rows' values on the equalities (kyber_corr_stmt), which a map the worker keeps is made from, and those values' binary forms.
+	 * A sublink's or a UNION arm's table whose old rows the log need not hold (corr_in_identity false): its values on the equalities in their binary forms, as a map the worker keeps holds them of each row the query read (kyber_delta_row_noted).
 	 */
-	Query	   *corrq;
-	MemoryContext corr_cxt;
-	PlannedStmt *corr_stmt;
-	int			corr_generation;
-	int			corr_params;
 	FmgrInfo	corrsend[INDEX_MAX_KEYS];
 	FmgrInfo	corrrecv[INDEX_MAX_KEYS];
 	Oid			corrioparam[INDEX_MAX_KEYS];
@@ -265,10 +260,6 @@ struct DeltaPlan
 	Oid			idtypes[INDEX_MAX_KEYS];
 	FmgrInfo	idsend[INDEX_MAX_KEYS];
 	bool		idsend_ready;
-	MemoryContext members_cxt;	/* the statement that reads every row's identity and group, planned as the probe is */
-	PlannedStmt *members_stmt;
-	int			members_generation;
-	int			members_params;
 	/* The statement a fold reads a group's rows with, planned as the probe is */
 	MemoryContext input_cxt;
 	PlannedStmt *input_stmt;
@@ -1513,42 +1504,12 @@ classify_sublinks(DeltaPlan *p, Query *q)
 				s.corr_in_identity &= in_identity;
 			}
 			s.corr_logged = s.corr_in_identity || logs_whole(rel);
-			if (!s.corr_in_identity)
-				s.corrq = copyObject(sub);
 			p->sec[p->nsec++] = s;
 		}
 		table_close(rel, AccessShareLock);
 	}
 	list_free(links);
 	list_free(positive);
-}
-
-/* A query that reads one table of a statement's FROM alone, as the statement reads it: its entry, with the policies and the permission it is read under, the table's range table index 1. Its targets are the caller's to give. */
-static Query *
-table_alone(Query *q, int rt)
-{
-	RangeTblEntry *rte = rt_fetch(rt, q->rtable);
-	Query	   *alone = makeNode(Query);
-	RangeTblEntry *own = copyObject(rte);
-	RangeTblRef *rtr = makeNode(RangeTblRef);
-
-	ChangeVarNodes((Node *) own->securityQuals, rt, 1, 0);
-#if PG_VERSION_NUM >= 160000
-	if (own->perminfoindex != 0)
-	{
-		alone->rteperminfos = list_make1(copyObject(getRTEPermissionInfo(q->rteperminfos, rte)));
-		own->perminfoindex = 1;
-	}
-#endif
-	rtr->rtindex = 1;
-	alone->commandType = CMD_SELECT;
-	alone->querySource = q->querySource;
-	alone->canSetTag = true;
-	alone->rtable = list_make1(own);
-	alone->jointree = makeFromExpr(list_make1(rtr), NULL);
-	alone->hasSubLinks = own->securityQuals != NIL && q->hasSubLinks;
-	alone->hasRowSecurity = q->hasRowSecurity;
-	return alone;
 }
 
 /* The columns of one table that a statement reads outside its targets: in its joins, its WHERE, and whatever else is in its FROM, at any depth. */
@@ -1810,12 +1771,6 @@ classify_images(DeltaPlan *p, Query *q)
 				s.keyindex = identity;
 				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 				s.corr_logged = s.corr_in_identity || logs_whole(rel);
-				/* The statement its map is made from (kyber_corr_stmt) reads this table alone, as the statement reads it. A table that logs every old row whole has no use for one (logs_whole). */
-				if (!s.corr_logged)
-				{
-					s.corrq = table_alone(q, rt);
-					s.corrrt = 1;
-				}
 				p->sec[p->nsec++] = s;
 			}
 			table_close(rel, AccessShareLock);
@@ -2912,8 +2867,6 @@ classify_union_distinct(DeltaPlan *p, Query *q, List *arms)
 			}
 			sec->corr_logged = sec->corr_in_identity || logs_whole(rel);
 			sec->corrrt = ref->rtindex;
-			if (!sec->corr_in_identity)
-				sec->corrq = copyObject(sub);
 			p->nsec++;
 		}
 		table_close(rel, AccessShareLock);
@@ -3830,6 +3783,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 		  a->nkeys == b->nkeys && a->ndriving == b->ndriving && a->visible_ncols == b->visible_ncols && a->ncols == b->ncols && a->nsec == b->nsec &&
 		  memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
 		  memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
+		  a->nid == b->nid && memcmp(a->idatts, b->idatts, sizeof(AttrNumber) * a->nid) == 0 &&
 		  equalTupleDescs(a->desc, b->desc) && equal(a->query, b->query)))
 		return false;
 	for (s = 0; s < a->nsec; s++)
@@ -5379,75 +5333,6 @@ strip_aggregation(Query *q, List *tl)
 }
 
 /*
- * The statement that says which group each row is in: every row of the driving table the statement's WHERE and joins pass, as its replica identity's columns and then its grouping columns. What the worker's members are made from, right after a run (worker.c).
- */
-PlannedStmt *
-kyber_members_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
-{
-	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
-	MemoryContext scratch;
-	MemoryContext old;
-	Query	   *q;
-	List	   *tl = NIL;
-	PlannedStmt *stmt;
-	bool		inner;
-	bool		alone;
-	int			i;
-
-	if (ps->gplan == NULL)
-		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (p->members_stmt && p->members_generation == ps->gplan->generation && p->members_params == nparams)
-		return p->members_stmt;
-	if (p->members_cxt)
-		MemoryContextDelete(p->members_cxt);
-	p->members_cxt = NULL;
-	p->members_stmt = NULL;
-	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
-	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber members plan", ALLOCSET_DEFAULT_SIZES);
-	old = MemoryContextSwitchTo(scratch);
-	q = copyObject(p->query);
-	/* A window statement's rows before their windows: those of the query the windows are in, which an outer WHERE on what they compute does not limit. A UNION's: its first arm's. */
-	inner = p->windowed || q->setOperations != NULL;
-	if (inner)
-		(void) driving_rte(p, q, &q);
-	/*
-	 * Where a joined table's changes reach groups (classify_images), which rows of the driving table the joins pass changes with no change to that table, and no run in between: the map holds every row of the table the query's role can read, as a joined table's does (kyber_corr_stmt), so that a row it lacks was never in a group. A row it holds that the joins leave out names a group its change reads again for nothing.
-	 */
-	alone = !inner && p->nsec > 0 && p->sec[0].image;
-	if (alone)
-		q = table_alone(q, p->rtindex);
-	for (i = 0; i < p->nid + p->nkeys; i++)
-	{
-		AttrNumber	att = i < p->nid ? p->idatts[i] : p->keyatts[i - p->nid];
-		Form_pg_attribute a = TupleDescAttr(p->desc, att - 1);
-
-		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(alone ? 1 : p->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0), i + 1, NULL, false));
-	}
-	if (alone)
-		q->targetList = tl;
-	else if (inner)
-	{
-		q->targetList = tl;
-		q->hasWindowFuncs = false;
-		q->windowClause = NIL;
-		q->sortClause = NIL;
-		q->limitCount = NULL;
-		q->limitOption = LIMIT_OPTION_COUNT;
-	}
-	else
-		strip_aggregation(q, tl);
-	stmt = plan_probe(q, ps->query_string);
-	p->members_cxt = AllocSetContextCreate(p->cxt, "kyber members", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(p->members_cxt);
-	p->members_stmt = copyObject(stmt);
-	p->members_generation = ps->gplan->generation;
-	p->members_params = nparams;
-	MemoryContextSwitchTo(old);
-	MemoryContextDelete(scratch);
-	return p->members_stmt;
-}
-
-/*
  * The statement a fold reads: the rows of one group that the statement's WHERE passes, each as the columns its aggregates read (kyber_maintain_input), restricted as the probe is and planned as it is.
  */
 PlannedStmt *
@@ -5914,10 +5799,15 @@ ready_sec_keysend(DeltaPlan *p, DeltaSecondary *sec)
 static void
 append_key_value(StringInfo key, FmgrInfo *send, Datum value)
 {
-	bytea	   *b = SendFunctionCall(send, value);
-	size_t		len = VARSIZE(b) - VARHDRSZ;
-	char	   *hex = palloc(len * 2 + 1);
+	bytea	   *b;
+	size_t		len;
+	char	   *hex;
 
+	if (kyber_append_key_datum(key, send->fn_oid, value))
+		return;
+	b = SendFunctionCall(send, value);
+	len = VARSIZE(b) - VARHDRSZ;
+	hex = palloc(len * 2 + 1);
 	hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 	kyber_append_key_part(key, hex);
 	pfree(hex);
@@ -6276,33 +6166,77 @@ kyber_whole_fold_row(KyberWholeFold *w, TupleTableSlot *slot)
 	return true;
 }
 
-/* One row of the members' statement into the members: its identity, then its group. False when either cannot be made, or they are full. */
-bool
-kyber_members_seed_row(DeltaPlan *p, KyberMembers *members, TupleTableSlot *slot)
+static void ready_corrio(DeltaPlan *p, DeltaSecondary *sec);
+
+static bool
+type_sends(Oid type)
 {
-	StringInfoData row;
-	StringInfoData group;
-	bool		ok = true;
+	HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+	bool		sends = HeapTupleIsValid(tup) && OidIsValid(((Form_pg_type) GETSTRUCT(tup))->typsend);
+
+	if (HeapTupleIsValid(tup))
+		ReleaseSysCache(tup);
+	return sends;
+}
+
+/* Whether a map can remember the rows of the driving table (sec_idx -1) or a secondary's: changes to it need one, and each column it holds has a binary form. */
+bool
+kyber_delta_notable(DeltaPlan *p, int sec_idx)
+{
+	DeltaSecondary *sec = sec_idx < 0 ? NULL : &p->sec[sec_idx];
+	bool		sends = true;
 	int			k;
 
-	ready_idsend(p);
-	ready_keysend(p);
-	initStringInfo(&row);
-	initStringInfo(&group);
-	slot_getallattrs(slot);
-	for (k = 0; ok && k < p->nid + p->nkeys; k++)
+	if (sec ? !kyber_delta_sec_mappable(p, sec_idx) : !kyber_delta_remembers(p))
+		return false;
+	for (k = 0; sends && k < (sec ? sec->nkeys : p->nid); k++)
+		sends = type_sends(sec ? sec->keytypes[k] : p->idtypes[k]);
+	for (k = 0; sends && k < (sec ? sec->ncorr : p->nkeys); k++)
+		sends = type_sends(sec ? TupleDescAttr(sec->desc, sec->corratts[k] - 1)->atttypid : p->keytypes[k]);
+	return sends;
+}
+
+/*
+ * A row a scan returned (kyber_capture_note) of a table whose rows a map remembers, the driving table (sec_idx -1) or a secondary's: its identity, as a change to it says it, and what the map holds of it, its group's key or its values on the equalities. False where either cannot be made.
+ */
+bool
+kyber_delta_row_noted(DeltaPlan *p, int sec_idx, TupleTableSlot *slot, StringInfo row, StringInfo value)
+{
+	DeltaSecondary *sec = sec_idx < 0 ? NULL : &p->sec[sec_idx];
+	int			nid = sec ? sec->nkeys : p->nid;
+	int			n = nid + (sec ? sec->ncorr : p->nkeys);
+	int			last = 0;
+	int			k;
+
+	if (sec)
 	{
-		if (slot->tts_isnull[k] && k >= p->nid)
-			appendStringInfoChar(&group, KEY_NULL);
-		else if (slot->tts_isnull[k])
-			ok = false;
-		else
-			append_key_value(k < p->nid ? &row : &group, k < p->nid ? &p->idsend[k] : &p->keysend[k - p->nid], slot->tts_values[k]);
+		ready_sec_keysend(p, sec);
+		ready_corrio(p, sec);
 	}
-	ok = ok && kyber_members_put(members, row.data, group.data);
-	pfree(row.data);
-	pfree(group.data);
-	return ok;
+	else
+	{
+		ready_idsend(p);
+		ready_keysend(p);
+	}
+	resetStringInfo(row);
+	resetStringInfo(value);
+#define NOTED_ATT(k) ((k) < nid ? (sec ? sec->keyatts : p->idatts)[k] : (sec ? sec->corratts : p->keyatts)[(k) - nid])
+	for (k = 0; k < n; k++)
+		last = Max(last, NOTED_ATT(k));
+	slot_getsomeattrs(slot, last);
+	for (k = 0; k < n; k++)
+	{
+		int			at = NOTED_ATT(k) - 1;
+
+		if (!slot->tts_isnull[at])
+			append_key_value(k < nid ? row : value, k < nid ? (sec ? &sec->keysend[k] : &p->idsend[k]) : (sec ? &sec->corrsend[k - nid] : &p->keysend[k - nid]), slot->tts_values[at]);
+		else if (k < nid)
+			return false;
+		else
+			appendStringInfoChar(value, KEY_NULL);
+	}
+#undef NOTED_ATT
+	return true;
 }
 
 /* A batch's turn is this query's: its members say an old row's group where the log does not. */
@@ -6500,7 +6434,7 @@ kyber_members_change(DeltaPlan *p, KyberMembers *members, KyberChange *c)
 bool
 kyber_delta_sec_mappable(DeltaPlan *p, int sec_idx)
 {
-	return (p->sec[sec_idx].sublink || p->sec[sec_idx].union_key) && !p->sec[sec_idx].corr_logged && p->sec[sec_idx].corrq != NULL;
+	return (p->sec[sec_idx].sublink || p->sec[sec_idx].union_key) && !p->sec[sec_idx].corr_logged;
 }
 
 static void
@@ -6587,93 +6521,6 @@ corr_decode(DeltaPlan *p, DeltaSecondary *sec, const char *value, Datum *values,
 		s += hexlen;
 	}
 	return *s == '\0';
-}
-
-/*
- * The statement a sublink table's map is made from: every row of the table the query's role can read, whatever the sublink's own WHERE, as its replica identity's columns and then the columns of its equalities. An update can move a row into or out of that WHERE, and the log of either says nothing of the row's values before, so the map holds them all.
- */
-PlannedStmt *
-kyber_corr_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
-{
-	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
-	DeltaSecondary *sec = &p->sec[sec_idx];
-	MemoryContext scratch;
-	MemoryContext old;
-	Query	   *q;
-	RangeTblRef *rtr;
-	List	   *tl = NIL;
-	PlannedStmt *stmt;
-	int			k;
-
-	if (ps->gplan == NULL)
-		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (sec->corr_stmt && sec->corr_generation == ps->gplan->generation && sec->corr_params == nparams)
-		return sec->corr_stmt;
-	if (sec->corr_cxt)
-		MemoryContextDelete(sec->corr_cxt);
-	sec->corr_cxt = NULL;
-	sec->corr_stmt = NULL;
-	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
-	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber corr plan", ALLOCSET_DEFAULT_SIZES);
-	old = MemoryContextSwitchTo(scratch);
-	q = copyObject(sec->corrq);
-	for (k = 0; k < sec->nkeys + sec->ncorr; k++)
-	{
-		AttrNumber	att = k < sec->nkeys ? sec->keyatts[k] : sec->corratts[k - sec->nkeys];
-		Form_pg_attribute a = TupleDescAttr(sec->desc, att - 1);
-
-		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(sec->corrrt, att, a->atttypid, a->atttypmod, a->attcollation, 0), k + 1, NULL, false));
-	}
-	rtr = makeNode(RangeTblRef);
-	rtr->rtindex = sec->corrrt;
-	q->jointree = makeFromExpr(list_make1(rtr), NULL);
-	strip_aggregation(q, tl);
-	q->limitOffset = NULL;
-	q->distinctClause = NIL;
-	q->hasDistinctOn = false;
-	q->windowClause = NIL;
-	q->hasWindowFuncs = false;
-	q->groupingSets = NIL;
-	q->hasTargetSRFs = false;
-	stmt = plan_probe(q, ps->query_string);
-	sec->corr_cxt = AllocSetContextCreate(p->cxt, "kyber corr", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(sec->corr_cxt);
-	sec->corr_stmt = copyObject(stmt);
-	sec->corr_generation = ps->gplan->generation;
-	sec->corr_params = nparams;
-	MemoryContextSwitchTo(old);
-	MemoryContextDelete(scratch);
-	return sec->corr_stmt;
-}
-
-/* One row of kyber_corr_stmt into a map: its identity's key, and its values. */
-bool
-kyber_corr_seed_row(DeltaPlan *p, int sec_idx, KyberMembers *map, TupleTableSlot *slot)
-{
-	DeltaSecondary *sec = &p->sec[sec_idx];
-	StringInfoData row;
-	StringInfoData value;
-	bool		ok = true;
-	int			k;
-
-	ready_sec_keysend(p, sec);
-	ready_corrio(p, sec);
-	initStringInfo(&row);
-	initStringInfo(&value);
-	slot_getallattrs(slot);
-	for (k = 0; ok && k < sec->nkeys + sec->ncorr; k++)
-	{
-		if (slot->tts_isnull[k] && k < sec->nkeys)
-			ok = false;
-		else if (slot->tts_isnull[k])
-			appendStringInfoChar(&value, KEY_NULL);
-		else
-			append_key_value(k < sec->nkeys ? &row : &value, k < sec->nkeys ? &sec->keysend[k] : &sec->corrsend[k - sec->nkeys], slot->tts_values[k]);
-	}
-	ok = ok && kyber_members_put(map, row.data, value.data);
-	pfree(row.data);
-	pfree(value.data);
-	return ok;
 }
 
 /* A change to a sublink's table, applied to its map: the old row out, the new one in. False where the change does not say which row, or the map cannot hold it. */
@@ -8012,14 +7859,10 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 				}
 			if (!found)
 				was = kyber_members_group(map, ev->key->data);
-			if (was == NULL)
-			{
-				ev->corr_missed = true;
+			/* A row the map does not hold is one the query has not read, and nothing it returned came of it. */
+			if (was != NULL && !corr_decode(p, sec, was, mapped, mapped_null))
 				return -1;
-			}
-			if (!corr_decode(p, sec, was, mapped, mapped_null))
-				return -1;
-			from_map = true;
+			from_map = was != NULL;
 			tuples[0] = NULL;
 		}
 		/* What this change leaves the row as, for a later change in the list to read. */

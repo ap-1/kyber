@@ -142,15 +142,15 @@ For single-row ungrouped KPI queries (such as `select count(*)::int as n, coales
 
 ### Replica identity and `kyber.delta_members`
 
-On `INSERT`, Kyber always knows the row's group. On `UPDATE` or `DELETE` under Postgres's default replica identity (primary key only), WAL omits old values of non-PK grouping columns, so Kyber keeps a row-to-group map up to `kyber.delta_members` (`100,000` rows by default, ~85 bytes/row).
+On `INSERT`, Kyber always knows the row's group. On `UPDATE` or `DELETE` under Postgres's default replica identity (primary key only), WAL omits old values of non-PK grouping columns, so Kyber remembers the group of each row the query has read, up to `kyber.delta_members` (`100,000` rows by default, 45–90 bytes/row).
 
-For tables over 100,000 rows where updates or deletes touch non-PK grouping, partition, or sublink columns, set `REPLICA IDENTITY FULL`:
+For queries that read over 100,000 rows of a table whose updates or deletes touch non-PK grouping, partition, or sublink columns, set `REPLICA IDENTITY FULL`:
 
 ```sql
 ALTER TABLE scores REPLICA IDENTITY FULL;
 ```
 
-With `REPLICA IDENTITY FULL`, WAL carries the full old row, so updates and deletes move kept aggregate states directly with zero row-map memory.
+With `REPLICA IDENTITY FULL`, WAL carries the full old row, so updates and deletes move kept aggregate states directly, and the query remembers no rows.
 
 ## Delta-path rules
 

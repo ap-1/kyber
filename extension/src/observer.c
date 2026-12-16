@@ -61,6 +61,7 @@
 #include "optimizer/planner.h"
 #include "nodes/primnodes.h"
 #include "parser/parser.h"
+#include "port/pg_bswap.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -177,6 +178,7 @@ typedef struct NodeHook
 	KeySource  *sources;
 	LimitState *wm_limit;		/* only read while es_query_cxt is alive */
 	CapHookState *state;		/* owned by cap_cxt */
+	bool		noted;			/* its rows are ones the worker asked to see (kyber_capture_note) */
 } NodeHook;
 
 /* The nodes one executor state hooked, removed when its memory goes. */
@@ -248,6 +250,8 @@ static List *cap_wide_gathers = NIL;	/* the Gather and Gather Merge nodes, for t
 static bool cap_wide_lost = false;	/* one of those scans returned few enough rows that a serial run would have kept their keys */
 static int	cap_wide_workers = 0;	/* the parallel workers this capture's plans launched */
 static bool cap_widened = false;	/* widened, and the statement it was widened for not started yet */
+static KyberNotes *cap_notes = NULL;	/* who sees the rows this capture's scans of some tables return, or NULL */
+static EstateHooks *cap_started = NULL;	/* the last executor this capture started, until its memory goes */
 
 /* Saved outer capture frame while a secondary probe captures its own read set cleanly. */
 typedef struct KyberCaptureFrame
@@ -277,6 +281,8 @@ typedef struct KyberCaptureFrame
 	bool		cap_wide_lost;
 	int			cap_wide_workers;
 	bool		cap_widened;
+	KyberNotes *cap_notes;
+	EstateHooks *cap_started;
 } KyberCaptureFrame;
 
 static KyberCaptureFrame saved_cap;
@@ -414,6 +420,79 @@ kyber_append_key_part(StringInfo key, const char *hex)
 	kyber_append_uint(key, len);
 	appendStringInfoChar(key, ':');
 	appendBinaryStringInfo(key, hex, len);
+}
+
+/*
+ * A key's part made straight from the value, as its type's send function and kyber_append_key_part would make it, for the types most keys are of: those two cost a function lookup, two allocations and a copy for every row a scan returns. False for any other type, and for a value to detoast.
+ */
+bool
+kyber_append_key_datum(StringInfo key, Oid send, Datum value)
+{
+	static const char digits[] = "0123456789abcdef";
+	unsigned char bytes[8];
+	const unsigned char *from = bytes;
+	size_t		len;
+	size_t		i;
+	char	   *to;
+
+	switch (send)
+	{
+		case F_INT4SEND:
+		case F_DATE_SEND:
+			{
+				uint32		v = pg_hton32((uint32) DatumGetInt32(value));
+
+				memcpy(bytes, &v, len = sizeof(v));
+				break;
+			}
+		case F_INT8SEND:
+		case F_TIMESTAMP_SEND:
+		case F_TIMESTAMPTZ_SEND:
+			{
+				uint64		v = pg_hton64((uint64) DatumGetInt64(value));
+
+				memcpy(bytes, &v, len = sizeof(v));
+				break;
+			}
+		case F_INT2SEND:
+			{
+				uint16		v = pg_hton16((uint16) DatumGetInt16(value));
+
+				memcpy(bytes, &v, len = sizeof(v));
+				break;
+			}
+		case F_UUID_SEND:
+			from = (const unsigned char *) DatumGetPointer(value);
+			len = 16;
+			break;
+		case F_TEXTSEND:
+		case F_VARCHARSEND:
+		case F_BPCHARSEND:
+			{
+				/* Sent in the client's encoding, which a key is made in the server's: the bytes as they are (binary_hex). */
+				struct varlena *v = (struct varlena *) DatumGetPointer(value);
+
+				if (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
+					return false;
+				from = (const unsigned char *) VARDATA_ANY(v);
+				len = VARSIZE_ANY_EXHDR(v);
+				break;
+			}
+		default:
+			return false;
+	}
+	kyber_append_uint(key, len * 2);
+	enlargeStringInfo(key, (int) (len * 2) + 1);
+	to = key->data + key->len;
+	*to++ = ':';
+	for (i = 0; i < len; i++)
+	{
+		*to++ = digits[from[i] >> 4];
+		*to++ = digits[from[i] & 15];
+	}
+	*to = '\0';
+	key->len = (int) (to - key->data);
+	return true;
 }
 
 /* The most digits a 64-bit integer takes, with its sign. */
@@ -773,6 +852,8 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 			coarsen(rel);
 			return;
 		}
+		if (kyber_append_key_datum(key_buf, rel->keysend[i], d))
+			continue;
 		hex = binary_hex(rel->keysend[i], d);
 		kyber_append_key_part(key_buf, hex);
 		/* Every row a scan returns comes through here, in the capture's memory, however few its keys. */
@@ -1490,6 +1571,14 @@ observe(PlanState *node)
 	if (h == NULL)
 		elog(ERROR, "kyber: a hooked plan node has no hook");
 	slot = h->original(node);
+	/* Whatever the read set keeps of its table. */
+	if (h->noted && cap_notes != NULL && capturing && h->generation == generation)
+	{
+		if (!TupIsNull(slot))
+			cap_notes->see(cap_notes, KYBER_NOTED_ROW, ((ScanState *) node)->ss_currentRelation, ((ScanState *) node)->ss_ScanTupleSlot);
+		else if (IsA(node, SeqScanState) && node->qual == NULL)
+			cap_notes->see(cap_notes, KYBER_NOTED_ALL, ((ScanState *) node)->ss_currentRelation, NULL);
+	}
 	if (capturing && h->generation == generation && !h->rel->coarse)
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
@@ -1614,6 +1703,10 @@ forget_hooks(void *arg)
 	ListCell   *lc;
 
 	/* The statement's own executor ends, and its scans with it: the terms stay. */
+	if (eh == cap_started)
+		cap_started = NULL;
+	if (saved_cap_valid && eh == saved_cap.cap_started)
+		saved_cap.cap_started = NULL;
 	if (eh->root == cap_hybrid_root && !cap_hybrid_root_ended)
 	{
 		foreach(lc, cap_hybrid_scans)
@@ -1766,6 +1859,94 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 		eh->nodes = lappend(eh->nodes, node);
 		MemoryContextSwitchTo(old);
 	}
+}
+
+/* Has the scans below a node that read the noted tables show their rows (kyber_capture_note). */
+static bool
+note_scans(PlanState *ps, void *context)
+{
+	EstateHooks *eh = context;
+
+	if (ps == NULL || cap_notes == NULL)
+		return false;
+	switch (nodeTag(ps))
+	{
+		case T_SeqScanState:
+		case T_IndexScanState:
+		case T_BitmapHeapScanState:
+		case T_TidScanState:
+		case T_TidRangeScanState:
+		case T_IndexOnlyScanState:
+		case T_SampleScanState:
+		case T_ForeignScanState:
+		case T_CustomScanState:
+			{
+				Relation	heap = ((ScanState *) ps)->ss_currentRelation;
+				NodeHook   *h;
+				int			i;
+
+				for (i = 0; heap != NULL && i < cap_notes->nrels && cap_notes->rels[i] != RelationGetRelid(heap); i++)
+					;
+				if (heap == NULL || i == cap_notes->nrels)
+					break;
+				/* A row a parallel worker's scan returned passes through no other process, and one of an index's, or of a scan of another's making, is not the table's whole. */
+				if (cap_gathers > 0 || !(IsA(ps, SeqScanState) || IsA(ps, IndexScanState) || IsA(ps, BitmapHeapScanState) || IsA(ps, TidScanState) || IsA(ps, TidRangeScanState)))
+				{
+					cap_notes->see(cap_notes, KYBER_NOTED_HIDDEN, heap, NULL);
+					break;
+				}
+				h = hash_search(node_hooks, &ps, HASH_FIND, NULL);
+				if (h == NULL)
+				{
+					ListCell   *lc;
+
+					/* A scan the capture keeps no reads of, its table held whole. */
+					foreach(lc, cap_rels)
+						if (((CapRel *) lfirst(lc))->relid == RelationGetRelid(heap))
+						{
+							hook_node(ps, lfirst(lc), NIL, eh);
+							h = hash_search(node_hooks, &ps, HASH_FIND, NULL);
+							break;
+						}
+				}
+				if (h != NULL)
+					h->noted = true;
+				else
+					cap_notes->see(cap_notes, KYBER_NOTED_HIDDEN, heap, NULL);
+				break;
+			}
+		case T_GatherState:
+		case T_GatherMergeState:
+			{
+				bool		done;
+
+				cap_gathers++;
+				done = planstate_tree_walker(ps, note_scans, context);
+				cap_gathers--;
+				return done;
+			}
+		default:
+			break;
+	}
+	return planstate_tree_walker(ps, note_scans, context);
+}
+
+/*
+ * From here on in this capture, and in the executor it started last, each row a scan returns of the tables `notes` names goes to notes->see as the scan returns it: the whole row, past the scan's own filter. A capture that nests in this one notes nothing unless it asks.
+ */
+void
+kyber_capture_note(KyberNotes *notes)
+{
+	MemoryContext old;
+
+	if (!capturing || cap_core_mode)
+		return;
+	cap_notes = notes;
+	if (cap_started == NULL)
+		return;
+	old = MemoryContextSwitchTo(cap_cxt);
+	(void) note_scans(cap_started->root, cap_started);
+	MemoryContextSwitchTo(old);
 }
 
 /*
@@ -4068,6 +4249,8 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 			cap_hybrid_root = queryDesc->planstate;
 		note_depends(queryDesc->plannedstmt, queryDesc->params);
 		instrument(queryDesc->planstate, eh);
+		cap_started = eh;
+		(void) note_scans(queryDesc->planstate, eh);
 		MemoryContextSwitchTo(old);
 	}
 }
@@ -4232,6 +4415,8 @@ kyber_capture_push(void)
 	saved_cap.cap_wide_lost = cap_wide_lost;
 	saved_cap.cap_wide_workers = cap_wide_workers;
 	saved_cap.cap_widened = cap_widened;
+	saved_cap.cap_notes = cap_notes;
+	saved_cap.cap_started = cap_started;
 	saved_cap_valid = true;
 
 	capturing = false;
@@ -4258,6 +4443,8 @@ kyber_capture_push(void)
 	cap_wide_lost = false;
 	cap_wide_workers = 0;
 	cap_widened = false;
+	cap_notes = NULL;
+	cap_started = NULL;
 
 	if (node_hooks == NULL)
 	{
@@ -4315,6 +4502,8 @@ kyber_capture_pop(void)
 	cap_wide_lost = saved_cap.cap_wide_lost;
 	cap_wide_workers = saved_cap.cap_wide_workers;
 	cap_widened = saved_cap.cap_widened;
+	cap_notes = saved_cap.cap_notes;
+	cap_started = saved_cap.cap_started;
 	saved_cap_valid = false;
 }
 
@@ -4369,6 +4558,8 @@ kyber_capture_reset(void)
 	cap_wide_lost = false;
 	cap_wide_workers = 0;
 	cap_widened = false;
+	cap_notes = NULL;
+	cap_started = NULL;
 	if (cap_cxt)
 	{
 		MemoryContextDelete(cap_cxt);

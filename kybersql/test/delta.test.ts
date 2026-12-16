@@ -3306,14 +3306,13 @@ describe("the delta path", { skip }, () => {
       await same(live, inTags, [], () => sql.query("update delta_sl_tags set active = true where g = 5"), delta, "another tag turned on");
     });
 
-    // An EXISTS on a column outside the key: an insertion says it, an update or a deletion does not, and the first runs, which the worker's map of the table is made after.
+    // An EXISTS on a column outside the key: an insertion says it, and an update or a deletion does not, which the worker's map of the rows the query read does.
     const exists = "select id, title from delta_sl_items i where owner = 1 and exists (select 1 from delta_sl_notes n where n.g = i.g and n.v > 30) order by id";
     await watching(exists, async (live) => {
       await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (101, 1, 50)"), delta, "a note inserted");
       // The read set holds the sublink's own filter, and on the commit ring a filter of the sublink's scan does, so a note it leaves out reaches nothing.
       await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (102, 3, 5)"), nothing, "a note inserted that the sublink's WHERE leaves out");
-      // On the commit ring the old row comes whole, and says its old values: the update is probed.
-      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), ring ? delta : rerun, "an update logs no old row, and no map says it yet");
+      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), delta, "an update that logs no old row, of a row the query has not read: no row it holds came of it");
       await same(live, exists, [], () => sql.query("delete from delta_sl_notes where id = 101"), delta, "a deletion logs the key alone, which the map says the values of");
     });
 
@@ -3436,7 +3435,7 @@ describe("the delta path", { skip }, () => {
       await same(live, scalar, [], () => sql.query("update delta_cm_notes set g = 4 where id = 1"), delta, "the same row again");
       await same(live, scalar, [], () => sql.query("delete from delta_cm_notes where id = 2"), delta, "a deletion");
     });
-    // Read by its index, a value at a time: a change to a row no scan returned may not reach the query, and leaves its value in the map stale, but such a row's old values reach no row of the result.
+    // Read by its index, a value at a time: the map holds the rows the scans returned, and any other's old values reach no row of the result.
     const byIndex = sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
     await watching(byIndex, exists, async (live) => {
       await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 70 where id = 21"), delta, "an update, read by the index");
@@ -3448,16 +3447,26 @@ describe("the delta path", { skip }, () => {
       await same(live, exists, [], () => sql.query("update delta_cm_notes set g = 1 where id = 38"), delta, "a row the result never read, moved twice where no scan looked, then into a value it reads");
       await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 38"), delta, "and deleted");
     });
-    // A table whose map would cost many times the run that reads it a few rows at a time: no map until an update needs one, which runs.
+    // A large table the query reads a few rows of: its map holds those.
     await sql.query("create table delta_cm_big (id int primary key, g int, v int not null) with (autovacuum_enabled = false)");
     await sql.query("insert into delta_cm_big select x, x % 10, x from generate_series(1, 60000) x");
     await sql.query("create index on delta_cm_big (g, v)");
     await sql.query("analyze delta_cm_big");
     const big = "select id, g from delta_cm_items i where owner = 3 and exists (select 1 from delta_cm_big b where b.g = i.g and b.v > 59990) order by id";
     await watching(byIndex, big, async (live) => {
-      // On the commit ring the old row comes whole, and says its old values: no map is needed, and the update is probed.
-      await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), ring ? delta : rerun, "the first update, its table's map too dear to have made: a run, which the map is made after");
-      await same(live, big, [], () => sql.query("update delta_cm_big set v = 59999 where id = 59995"), delta, "and again, by the map");
+      await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), delta, "the first update");
+      await same(live, big, [], () => sql.query("update delta_cm_big set v = 59999 where id = 59995"), delta, "and again");
+    });
+    // One a query reads whole, faster than its rows can be mapped: no map until an update needs one, which runs, and the run makes it. Under sanitizers or heavy load the scan itself can pass a microsecond a row, so the first run keeps the map instead. On the commit ring the old row comes whole, and says its old values.
+    const all = "select g, count(*)::int as n, sum(v)::int as v from delta_cm_big group by g order by g";
+    const beforeAll = (await server()).member_seeds;
+    await watching(sql.as({ settings: { max_parallel_workers_per_gather: "0" } }), all, async (live) => {
+      await live.sync();
+      const seeded = (await server()).member_seeds > beforeAll;
+      await same(live, all, [], () => sql.query("update delta_cm_big set g = 3 where id = 4"), ring || seeded ? delta : rerun, "the first update of a row in a group of many");
+      if (!ring) assert.ok((await server()).member_seeds > beforeAll, "the map is held after the first update");
+      await same(live, all, [], () => sql.query("update delta_cm_big set g = 5 where id = 4"), delta, "and again, by the map");
+      await same(live, all, [], () => sql.query("delete from delta_cm_big where id = 4"), delta, "and its deletion");
     });
     // A table that logs its rows whole needs no map: every update and deletion of it holds the old values.
     await sql.query("alter table delta_cm_notes replica identity full");
@@ -3467,6 +3476,43 @@ describe("the delta path", { skip }, () => {
       await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 36"), delta, "a deletion logged whole");
     });
     assert.equal((await server()).member_seeds, seeds, "no map made of a table that logs its rows whole");
+  });
+
+  test("a row moved while no query read it, brought into a result by another table's change: its next change finds where it is now", async () => {
+    await sql.query("create table delta_mv_lists (id int primary key, owner int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_mv_lists (owner)");
+    await sql.query("create table delta_mv_items (id int primary key, list int not null, n int not null default 1) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_mv_items (list)");
+    await sql.query("insert into delta_mv_lists select x, x % 100 from generate_series(0, 999) x");
+    await sql.query("insert into delta_mv_items select x, x % 1000 from generate_series(0, 9999) x");
+    await sql.query("analyze delta_mv_lists, delta_mv_items");
+    const byIndex = sql.as({ settings: { enable_seqscan: "off", enable_hashjoin: "off", enable_mergejoin: "off" } });
+    // Each reads the items of a list by their index, and the log of an item's update or deletion does not say its list.
+    const statements: [string, string][] = [
+      ["a sub-select", "select id, (select sum(n)::int from delta_mv_items i where i.list = l.id) as n from delta_mv_lists l where owner = $1 order by id"],
+      ["an exists", "select id from delta_mv_lists l where owner = $1 and exists (select 1 from delta_mv_items i where i.list = l.id and i.n > 100) order by id"],
+      ["a group", "select i.list, count(*)::int as c, sum(i.n)::int as n from delta_mv_lists l join delta_mv_items i on i.list = l.id where l.owner = $1 group by i.list order by i.list"],
+    ];
+    for (const [k, [what, text]] of statements.entries()) {
+      const owner = 10 + k;
+      const [own, other, item] = [owner, 500 + k, 5 + k];
+      await sql.query("update delta_mv_items set n = 200 where id = $1", [item]);
+      const live = await byIndex.watch<Record<string, unknown>>(text, [owner]);
+      const step = async (write: string, params: unknown[], said: string) => {
+        await sql.query(write, params as never);
+        await live.sync();
+        await sameAsRun(live.data, sql, text, [owner], `${what}: ${said}`);
+      };
+      await step("update delta_mv_items set n = n + 1 where id = (select min(id) from delta_mv_items where list = $1)", [own], "a change to an item it shows");
+      await step("update delta_mv_items set list = $1 where id = $2", [other, item], "an item moved between lists it does not show");
+      await step("update delta_mv_lists set owner = $1 where id = $2", [owner, other], "the list it went to comes into the result");
+      await step("update delta_mv_items set list = $1 where id = $2", [own, item], "the item moves to another list of the result");
+      await step("update delta_mv_items set list = $1 where id = $2", [other, item], "and back");
+      await step("delete from delta_mv_items where id = $1", [item], "and goes");
+      await step("update delta_mv_lists set owner = $1 where id = $2", [0, other], "the list leaves");
+      await live.close();
+    }
+    assert.equal((await server()).delta_mismatches, 0, "no check found a difference");
   });
 
   test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, from the first run on and after each event that classifies the statement again", async () => {

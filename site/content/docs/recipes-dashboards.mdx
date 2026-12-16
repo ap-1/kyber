@@ -235,7 +235,7 @@ Aggregate shapes follow three worker paths:
 | `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on one table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
 | Aggregates over views, unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, grouping expressions, `GROUPING SETS` | **Full rerun** | Avoid views on grouped watches; declare scale (`numeric(12,2)`) or add a unique `ORDER BY` to keep it incremental |
 
-Under Postgres's default replica identity (primary key only), WAL omits old values of non-PK grouping columns on updates and deletes, so Kyber keeps a row-to-group map up to `kyber.delta_members` (`100,000` rows by default). Past 100,000 rows, switch to full replica identity when updates or deletes touch non-PK grouping columns so WAL carries the full old row with zero map memory:
+By default, Postgres logs the old primary key on an update or delete. If the key omits the grouping columns, Kyber remembers the group of each row the query reads, up to `kyber.delta_members` (`100,000` rows by default). For queries that read more rows, log the full old row instead:
 
 ```sql
 ALTER TABLE scores REPLICA IDENTITY FULL;

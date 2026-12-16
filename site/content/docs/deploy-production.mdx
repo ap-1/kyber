@@ -19,7 +19,7 @@ Only a superuser can change Kyber's server settings:
 | `kyber.rerun_max_share` | `10` (10%) | Maximum share of worker CPU per live query (`100` disables); a 100 ms run waits at least 900 ms. | Lower to stop one busy query from starving others; raise to track commits closer. |
 | `kyber.delta_path` | `on` | Enables the incremental delta path (keyed row probes, joins, partitioned windows, `UNION`/`UNION ALL`, and `kyber.delta_aggregates`). | Set `off` to always run queries whole. |
 | `kyber.delta_aggregates` | `maintain` | Aggregate updates: `maintain` advances kept states, `probe` re-reads changed groups via SQL, `off` reruns whole. | Set `probe` or `off` when troubleshooting aggregate results. |
-| `kyber.delta_members` | `100,000` rows | Cached row-to-group (and join/sublink) mappings when replica identity does not cover those columns. | Raise for larger tables, or set `REPLICA IDENTITY FULL` on the table. |
+| `kyber.delta_members` | `100,000` rows | Rows per table that a query remembers for groups, joins or subqueries when replica identity omits the relevant columns. | Raise for queries that read more rows, or set `REPLICA IDENTITY FULL` on the table. |
 
 Apply server-wide changes with `ALTER SYSTEM` and reload so running workers pick them up:
 

@@ -2580,6 +2580,8 @@ compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const
 		d = values[att - 1];
 		if (TupleDescAttr(desc, att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(d)))
 			return false;
+		if (kyber_append_key_datum(out, send[i], d))
+			continue;
 		b = OidSendFunctionCall(send[i], d);
 		len = VARSIZE(b) - VARHDRSZ;
 		hex = palloc(len * 2 + 1);
