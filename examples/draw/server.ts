@@ -22,7 +22,7 @@
  * Any failure it can't carry on from (the database gone, a live query ended) exits, for systemd to restart it: a
  * restart rebuilds everything from the tables, and every page's EventSource reconnects and gets the replay.
  *
- *   DATABASE_URL=postgres://… node server.ts
+ *   DATABASE_URL=postgres://… nub run server
  */
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';

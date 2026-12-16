@@ -5,10 +5,11 @@
   "license": "MIT",
   "scripts": {
     "dev": "vite",
-    "server": "node --env-file-if-exists=.env.local server.ts",
-    "clear": "node --env-file-if-exists=.env.local clear.ts",
+    "server": "node --env-file-if-exists=.env.local --import ./source.ts server.ts",
+    "clear": "node --env-file-if-exists=.env.local --import ./source.ts clear.ts",
+    "tail": "node --env-file-if-exists=.env.local --import ./source.ts tail-prod.ts",
     "build": "vite build && vite build --ssr server.ts --outDir dist-server",
-    "test": "node --test visibility.test.ts",
+    "test": "node --test visibility.test.ts bundle.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

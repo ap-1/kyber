@@ -11,6 +11,7 @@ curl -N https://draw.kybersql.com/api/demo/stream
 Point the app at a Postgres database with Kyber installed, then start the server and Vite dev server:
 
 ```sh
+nub install -C ../../kybersql
 nub install
 echo "DATABASE_URL='postgres://…'" > .env.local
 nub run server
@@ -47,7 +48,7 @@ for await (const e of await events.watch()) { // live change stream!
 Run it alongside the page:
 
 ```sh
-node --env-file=.env.local tail-prod.ts
+nub run tail
 ```
 
 To clear the canvas for every visitor, delete all strokes using the database URL (which visitors do not have):

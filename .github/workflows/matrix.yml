@@ -155,6 +155,41 @@ jobs:
       - run: nub install --frozen-lockfile && nub run typecheck
         working-directory: kybersql
 
+  draw:
+    # Draw's server bundle, built as a deploy builds it, beside a decoy kybersql/dist, then started on a host that runs live queries on a standby. A bundle of a kybersql/dist built on 2026-12-13 was deployed on 2026-12-16 and could not start.
+    name: Draw's server bundle
+    needs: tested
+    if: needs.tested.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - run: nub install --frozen-lockfile
+        working-directory: kybersql
+      - run: nub install --frozen-lockfile && nub run typecheck
+        working-directory: examples/draw
+      - name: Install Postgres 18
+        timeout-minutes: 20
+        run: |
+          for try in 1 2 3; do
+            timeout 300 .github/scripts/install-postgres.sh 18 && exit 0
+            echo "::warning title=Install::installing Postgres 18 failed or stalled, try $try of 3"
+            sleep 15
+          done
+          exit 1
+      - run: make -C extension -j"$(nproc)" PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no && sudo make -C extension install PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no
+      - run: nub run test
+        working-directory: examples/draw
+        env:
+          KYBER_TEST_BIN: /usr/lib/postgresql/18/bin
+          KYBER_TEST_PORT: "55440"
+
   neon:
     # Neon's own changes to Postgres, on its public storage and compute images (scripts/neon.py): the extension built against Neon's fork of 17.5, which predates GetXLogInsertEndRecPtr(), its regression suite on a Neon primary, its install by a user's role through the trusted control file, and a live query on a Neon read replica, whose decoding Neon's WAL reader would hold forever.
     name: Neon's compute
