@@ -83,6 +83,7 @@ export function createConcurrentVerifier() {
   let settled = 0;
   let trackedUpTo = 0;
   const touched = new Map();
+  let prevWindow = null;
   const credited = new Set([0]);
   let reorderedCount = 0;
 
@@ -99,9 +100,48 @@ export function createConcurrentVerifier() {
     }
   }
 
+  function isValidInWindow(rows, baseScores, winTouched) {
+    if (rows.length !== 10) return null;
+    const inBoard = new Uint8Array(POOL * 2);
+    for (let i = 0; i < 10; i++) {
+      const { id, score } = rows[i] ?? {};
+      if (!Number.isInteger(id) || id < 0 || id >= POOL * 2 || !Number.isInteger(score)) return null;
+      if (inBoard[id]) return null;
+      inBoard[id] = 1;
+      if (i > 0) {
+        const prev = rows[i - 1];
+        if (score > prev.score || (score === prev.score && id <= prev.id)) return null;
+      }
+    }
+
+    // Every displayed row must match its settled score or a write in the window.
+    for (let i = 0; i < 10; i++) {
+      const { id, score } = rows[i];
+      if (score === baseScores[id]) continue;
+      const list = winTouched.get(id);
+      if (!list || !list.some((x) => x.score === score)) return null;
+    }
+
+    // Every player omitted from the top 10 must have a valid score that loses to rows[9].
+    const cutScore = rows[9].score;
+    const cutId = rows[9].id;
+    for (let id = 0; id < POOL * 2; id++) {
+      if (inBoard[id]) continue;
+      const base = baseScores[id];
+      if (base < cutScore || (base === cutScore && id > cutId)) continue;
+      const list = winTouched.get(id);
+      if (!list || !list.some((x) => x.score < cutScore || (x.score === cutScore && id > cutId))) {
+        return null;
+      }
+    }
+    return inBoard;
+  }
+
   return {
     get reorderedCount() { return reorderedCount; },
+    get settled() { return settled; },
     verify(rows, sent, ackedPrefix = sent, draining = true) {
+      if (sent > settled) prevWindow = null;
       syncTouched(sent);
       const exact = verifyBoard(rows);
       // Only advance settled at quiet boundaries (initial state, single-write
@@ -111,11 +151,17 @@ export function createConcurrentVerifier() {
       // can never collide with a cleared touched map.
       const canSettle = exact !== null && exact === sent && (
         exact === 0 ||
+        (exact === settled && ackedPrefix === sent) ||
         (exact === settled + 1 && ackedPrefix === sent) ||
         (draining && ackedPrefix === sent)
       );
       if (canSettle) {
         const prev = settled;
+        if (exact > prev + 1) {
+          prevWindow = { scores: new Int32Array(scores), touched: new Map(touched) };
+        } else if (exact > prev) {
+          prevWindow = null;
+        }
         for (let w = prev + 1; w <= exact; w++) {
           const { id, score } = writeForVersion(w);
           scores[id] = score;
@@ -135,40 +181,21 @@ export function createConcurrentVerifier() {
         return { v: pick, settled: exact };
       }
 
+      // A lagging reader socket can deliver a valid intermediate snapshot from
+      // the just-settled concurrent burst during the post-drain quiet pause when
+      // an earlier board happened to equal expectedBoard(sent) before a slow
+      // writer's promote+demote pair arrived. Validate it strictly against that
+      // just-settled burst without crediting it or advancing settled.
+      if (sent <= settled) {
+        if (sent === settled && prevWindow && isValidInWindow(rows, prevWindow.scores, prevWindow.touched)) {
+          return { v: null, settled: null };
+        }
+        return null;
+      }
+
       // Verify any in-flight board against (settled, sent].
-      if (rows.length !== 10 || sent <= settled) return null;
-      const inBoard = new Uint8Array(POOL * 2);
-      for (let i = 0; i < 10; i++) {
-        const { id, score } = rows[i] ?? {};
-        if (!Number.isInteger(id) || id < 0 || id >= POOL * 2 || !Number.isInteger(score)) return null;
-        if (inBoard[id]) return null;
-        inBoard[id] = 1;
-        if (i > 0) {
-          const prev = rows[i - 1];
-          if (score > prev.score || (score === prev.score && id <= prev.id)) return null;
-        }
-      }
-
-      // Every displayed row must match its settled score or a write in (settled, sent].
-      for (let i = 0; i < 10; i++) {
-        const { id, score } = rows[i];
-        if (score === scores[id]) continue;
-        const list = touched.get(id);
-        if (!list || !list.some((x) => x.score === score)) return null;
-      }
-
-      // Every player omitted from the top 10 must have a valid score that loses to rows[9].
-      const cutScore = rows[9].score;
-      const cutId = rows[9].id;
-      for (let id = 0; id < POOL * 2; id++) {
-        if (inBoard[id]) continue;
-        const base = scores[id];
-        if (base < cutScore || (base === cutScore && id > cutId)) continue;
-        const list = touched.get(id);
-        if (!list || !list.some((x) => x.score < cutScore || (x.score === cutScore && id > cutId))) {
-          return null;
-        }
-      }
+      const inBoard = isValidInWindow(rows, scores, touched);
+      if (!inBoard) return null;
 
       // Credit at most one newly-visible write for this verified intermediate board.
       if (exact === null) reorderedCount++;
@@ -192,6 +219,53 @@ export function createConcurrentVerifier() {
   };
 }
 
+export function parseSnapshot(text) {
+  const [xmin, xmax, xipStr] = String(text).split(":");
+  const xip = xipStr ? xipStr.split(",").map((x) => BigInt(x)) : [];
+  return { xmin: BigInt(xmin), xmax: BigInt(xmax), xip };
+}
+
+export function inSnapshot(tx, snap) {
+  if (!snap) return false;
+  if (tx < snap.xmin) return true;
+  if (tx >= snap.xmax) return false;
+  return !snap.xip.includes(tx);
+}
+
+// Applies a single row update to a sorted top-K leaderboard (score desc, id asc).
+// Returns { board, needsRefetch }: promotions and in-place updates within top-K
+// patch locally in one hop; evicting a top-K member below the tail requires a
+// Postgres lookup to pull rank K+1 into Kth place.
+export function applyTopKPatch(board, row, size = 10) {
+  const idx = board.findIndex((r) => r.id === row.id);
+  const tail = board[board.length - 1];
+  const staysAboveTail = (r) => r.score > tail.score || (r.score === tail.score && r.id <= tail.id);
+  const beatsTail = (r) => r.score > tail.score || (r.score === tail.score && r.id < tail.id);
+  if (idx >= 0) {
+    if (board.length === size && !staysAboveTail(row)) {
+      return { board, needsRefetch: true };
+    }
+    const next = [...board.slice(0, idx), { id: row.id, score: row.score }, ...board.slice(idx + 1)]
+      .sort((a, b) => b.score - a.score || a.id - b.id);
+    return { board: next, needsRefetch: false };
+  }
+  if (board.length < size || beatsTail(row)) {
+    const next = [...board, { id: row.id, score: row.score }]
+      .sort((a, b) => b.score - a.score || a.id - b.id)
+      .slice(0, size);
+    return { board: next, needsRefetch: false };
+  }
+  return { board, needsRefetch: false };
+}
+
+function sameBoard(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].score !== b[i].score) return false;
+  }
+  return true;
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const [mode, n = "100", length = "4", order = "60,120,240,480,960,1920"] = process.argv.slice(2);
   const count = Number(n);
@@ -200,10 +274,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const includeSerial = process.env.BENCH_NO_SERIAL !== "1";
   const writerCount = Number(process.env.BENCH_WRITERS ?? "1");
   const maxPending = Number(process.env.BENCH_MAX_PENDING ?? "64");
-  if (!["kyber", "neon", "changes", "convex", "firestore"].includes(mode) ||
+  if (!["kyber", "neon", "changes", "broadcast", "convex", "firestore"].includes(mode) ||
       ![count, seconds, writerCount, maxPending, ...rates].every((x) => Number.isSafeInteger(x) && x > 0) ||
       writerCount > 64 || maxPending > 1024 || seconds > 60 || count > 1000 || rates.length > 16 || rates.some((x) => x > 20000)) {
-    throw new Error("Usage: node race.mjs kyber|neon|changes|convex|firestore [count] [seconds] [rates]");
+    throw new Error("Usage: node race.mjs kyber|neon|changes|broadcast|convex|firestore [count] [seconds] [rates]");
   }
   if (mode === "neon" && (!process.env.NEON_REALTIME_SECRET || !process.env.NEON_REALTIME_URL)) {
     throw new Error("Missing NEON_REALTIME_SECRET or NEON_REALTIME_URL");
@@ -310,6 +384,17 @@ if (import.meta.url === `file://${process.argv[1]}`) {
             await tx.unsafe(`grant select on ${table} to anon`);
             await tx.unsafe(`alter publication supabase_realtime add table ${table}`);
           }
+          if (mode === "broadcast") {
+            await tx.unsafe(`create function public.${run}() returns trigger language plpgsql as $$
+              begin
+                perform realtime.send(
+                  jsonb_build_object('id', new.id, 'league', new.league, 'score', new.score, 'tx', pg_current_xact_id()::text),
+                  'score', '${run}', false
+                );
+                return new;
+              end $$`);
+            await tx.unsafe(`create trigger changed after update on ${table} for each row execute function public.${run}()`);
+          }
         });
         seeded = true;
         if (mode === "kyber") {
@@ -330,6 +415,96 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           };
           sub.onChange(observe);
           observe(sub.getSnapshot());
+        } else if (mode === "broadcast") {
+          // Database trigger broadcasts each changed row with its transaction ID.
+          // The client patches promotions locally in one hop and refetches the
+          // indexed top-10 with pg_current_snapshot() on demotions out of top-10,
+          // ignoring any queued broadcast already included in the fetched snapshot.
+          const snapQuery =
+            `select id, score, pg_current_snapshot()::text as snap from ${table} ` +
+            `where league = $1 order by score desc, id limit 10`;
+          let board = null;
+          let lastEmitted = null;
+          let lastSnap = null;
+          let inFlight = false;
+          let closed = false;
+          const pending = [];
+          const emitBoard = (next) => {
+            if (closed || sameBoard(next, lastEmitted)) return;
+            lastEmitted = next;
+            check(next);
+          };
+          const handleRow = (row) => {
+            if (closed || !board || row.league !== league) return false;
+            if (row.tx !== undefined && inSnapshot(BigInt(row.tx), lastSnap)) return false;
+            const res = applyTopKPatch(board, row, 10);
+            if (res.needsRefetch) return true;
+            board = res.board;
+            emitBoard(board);
+            return false;
+          };
+          const refetch = async (initialTargetTx = null) => {
+            if (closed || inFlight) return;
+            inFlight = true;
+            try {
+              let targetTx = initialTargetTx;
+              let needFetch = true;
+              while (needFetch && !closed) {
+                needFetch = false;
+                const rows = await reader.unsafe(snapQuery, [league], { prepare: true });
+                if (closed) return;
+                const snap = parseSnapshot(rows[0].snap);
+                // Logical decoding can deliver a committed broadcast microseconds
+                // before ProcArrayEndTransaction makes its xid visible to a new
+                // snapshot. Retry until the snapshot includes the triggering tx.
+                if (targetTx !== null && !inSnapshot(targetTx, snap)) {
+                  needFetch = true;
+                  continue;
+                }
+                lastSnap = snap;
+                board = rows.map(({ id, score }) => ({ id, score }));
+                emitBoard(board);
+                targetTx = null;
+                while (pending.length && !closed) {
+                  const nextRow = pending.shift();
+                  if (handleRow(nextRow)) {
+                    targetTx = nextRow.tx !== undefined ? BigInt(nextRow.tx) : null;
+                    needFetch = true;
+                    break;
+                  }
+                }
+              }
+            } catch (err) {
+              if (!closed) fail(err);
+            } finally {
+              inFlight = false;
+            }
+          };
+          service = await feed("broadcast", run, run, (row) => {
+            if (closed) return;
+            if (!board || inFlight) {
+              pending.push(row);
+              return;
+            }
+            if (handleRow(row)) void refetch(row.tx !== undefined ? BigInt(row.tx) : null);
+          }, fail, "score");
+          const origClose = service.close;
+          service.close = () => {
+            closed = true;
+            return origClose();
+          };
+          await service.ready;
+          const rows = await reader.unsafe(snapQuery, [league], { prepare: true });
+          lastSnap = parseSnapshot(rows[0].snap);
+          board = rows.map(({ id, score }) => ({ id, score }));
+          emitBoard(board);
+          while (pending.length && !closed) {
+            const nextRow = pending.shift();
+            if (handleRow(nextRow)) {
+              void refetch(nextRow.tx !== undefined ? BigInt(nextRow.tx) : null);
+              break;
+            }
+          }
         } else {
           // Postgres Changes sends changed rows; refetch the indexed top-10 query
           // (coalescing concurrent triggers to one in-flight refetch) so demotions
@@ -380,7 +555,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       async close() {
         try {
           await service?.close();
-          if (seeded) await writer.unsafe(`drop table ${table}`);
+          if (seeded) {
+            await writer.unsafe(`drop table ${table}`);
+            if (mode === "broadcast") await writer.unsafe(`drop function if exists public.${run}()`);
+          }
         } finally {
           await Promise.all([reader.end(), writer.end()]);
         }
@@ -427,12 +605,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
               if (checked && checked.settled !== null) emitFn(checked.v, checked.settled);
             }
           };
-          // A phase-0 board (target % 3 === 0) looks identical to (target-1)
-          // before (target-2) commits, so never settle synchronously from a
-          // pre-drain lastRows that may precede an in-flight refetch of (target-1).
-          if (target % 3 !== 0) settleNow();
+          // A pre-drain board or phase-0 board can match expectedBoard(target)
+          // before a slower concurrent writer's promote+demote pair commits and
+          // streams to the reader. Only settle synchronously for single-write
+          // steps or post-ack non-phase-0 boards.
+          if (target === verifier.settled + 1 || (lastRowsAcked === target && target % 3 !== 0)) settleNow();
           else {
-            drainTimer = setTimeout(settleNow, 700);
+            drainTimer = setTimeout(settleNow, 250);
             drainTimer.unref();
           }
         }

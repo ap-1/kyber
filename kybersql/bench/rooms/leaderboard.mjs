@@ -13,13 +13,13 @@ const size = Number(n);
 const writes = Number(w);
 const operation = process.argv[5] ?? "demote";
 const rename = operation === "rename";
-const broadcast = ["refetch", "push", "patch"].includes(mode);
+const broadcast = ["broadcast", "refetch", "push", "patch"].includes(mode);
 const url = process.env.KYBER_BENCH_PG;
 const documentStore = mode === "convex" || mode === "firestore";
 if ((!documentStore && (!url || (!broadcast && !["kyber", "neon", "changes"].includes(mode)))) ||
     !["rename", "demote"].includes(operation) || (mode === "patch" && rename) ||
     !Number.isInteger(size) || size < 1 || size > 1000 || !Number.isSafeInteger(writes) || writes < 1 || writes > 3000) {
-  throw new Error("Configure the test backend and run leaderboard.mjs kyber|neon|changes|refetch|push|patch|convex|firestore [size:1-1000] [writes:1-3000] [demote|rename]. Patch only handles demotions.");
+  throw new Error("Configure the test backend and run leaderboard.mjs kyber|neon|changes|broadcast|refetch|push|patch|convex|firestore [size:1-1000] [writes:1-3000] [demote|rename]. Patch only handles demotions.");
 }
 if (mode === "neon" && (!process.env.NEON_REALTIME_SECRET || !process.env.NEON_REALTIME_URL)) {
   throw new Error("Missing NEON_REALTIME_SECRET or NEON_REALTIME_URL");
@@ -48,8 +48,10 @@ async function seed() {
       await tx.unsafe(`alter publication supabase_realtime add table public.${table}`);
     }
     if (broadcast) {
-      // The specialized patch assumes every write knocks the leader out.
+      // General broadcast sends only the changed row (to_jsonb(new)); specialized
+      // patch assumes every write knocks the leader out.
       const payload = {
+        broadcast: "to_jsonb(new)",
         refetch: "jsonb_build_object('changed', new.id)",
         push: `(select jsonb_build_object('ranking', jsonb_agg(r order by r.points desc, r.id)) from (${query}) r)`,
         patch: `(select jsonb_build_object('out', old.id, 'replacement', to_jsonb(r))
@@ -86,18 +88,63 @@ async function listen(emit, fail) {
     };
     sub.onChange(observe);
     observe(sub.getSnapshot());
-  } else if (mode === "changes") {
+  } else if (mode === "changes" || mode === "broadcast") {
+    // Smart top-K client for both Postgres Changes and Broadcast: patch renames
+    // and promotions locally in zero extra round trips, and on a demotion out of
+    // top-K fetch only the single replacement row via keyset index lookup rather
+    // than refetching all K rows.
     let closed = false;
-    service = await feed("changes", table, table, () => {
-      if (!closed) reader.unsafe(query, [], { prepare: true }).then((rows) => { if (!closed) emit([...rows]); }, fail);
-    }, fail);
+    let ranking;
+    const replacementQuery =
+      `select id, name, points from public.${table} ` +
+      `where points < $1 or (points = $1 and id > $2) ` +
+      `order by points desc, id limit 1`;
+    const applyRow = async (row) => {
+      if (closed || !ranking) return;
+      const idx = ranking.findIndex((r) => r.id === row.id);
+      const tail = ranking[ranking.length - 1];
+      const staysAboveTail =
+        row.points > tail.points || (row.points === tail.points && row.id <= tail.id);
+      const beatsTail =
+        row.points > tail.points || (row.points === tail.points && row.id < tail.id);
+      if (idx >= 0) {
+        if (staysAboveTail) {
+          ranking = [...ranking.slice(0, idx), row, ...ranking.slice(idx + 1)]
+            .sort((a, b) => b.points - a.points || a.id - b.id);
+          emit(ranking);
+          return;
+        }
+        const without = [...ranking.slice(0, idx), ...ranking.slice(idx + 1)];
+        const newTail = without[without.length - 1];
+        const rows = newTail
+          ? await reader.unsafe(replacementQuery, [newTail.points, newTail.id], { prepare: true })
+          : await reader.unsafe(query, [], { prepare: true });
+        if (closed) return;
+        ranking = rows[0] ? [...without, rows[0]] : without;
+        emit(ranking);
+      } else if (beatsTail) {
+        ranking = [...ranking, row]
+          .sort((a, b) => b.points - a.points || a.id - b.id)
+          .slice(0, size);
+        emit(ranking);
+      }
+    };
+    service = await feed(
+      mode,
+      table,
+      table,
+      (row) => { void applyRow(row).catch(fail); },
+      fail,
+      "score",
+    );
     const origClose = service.close;
     service.close = () => {
       closed = true;
       return origClose();
     };
     await service.ready;
-    emit([...await reader.unsafe(query, [], { prepare: true })]);
+    ranking = [...await reader.unsafe(query, [], { prepare: true })];
+    emit(ranking);
   } else {
     let ranking;
     const update = (payload) => {

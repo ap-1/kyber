@@ -17,7 +17,7 @@ set -euo pipefail
 #
 # Modes tested per round (rotated order):
 #   Server-maintained live queries: kyber, convex
-#   Postgres table change feed:     changes (Supabase Postgres Changes + refetch/join)
+#   Postgres row-change feeds:      changes (Supabase Postgres Changes), broadcast (Supabase Broadcast trigger)
 
 OUT_DIR="${1:?Usage: $0 <output-dir> [rounds] [isolated] [paced_sec] [rooms] [renames]}"
 ROUNDS="${2:-${ROUNDS:-5}}"
@@ -254,7 +254,7 @@ start_service() {
       -c wal_level=logical \
       -c max_replication_slots=16 \
       -c max_wal_senders=16 \
-      -c output_plugin_libraries=wal2json \
+      -c output_plugin_libraries=wal2json,pgoutput \
       -c fsync=on \
       -c synchronous_commit=on >/dev/null
     wait_for "supabase postgres" 40 0.5 docker exec bench-pg-supa pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1
@@ -263,6 +263,7 @@ CREATE ROLE supabase_admin WITH SUPERUSER LOGIN PASSWORD '$DB_PASSWORD';
 CREATE ROLE anon NOLOGIN;
 CREATE ROLE authenticated NOLOGIN;
 CREATE ROLE service_role NOLOGIN;
+CREATE ROLE dashboard_user NOLOGIN;
 CREATE SCHEMA _realtime AUTHORIZATION supabase_admin;
 CREATE SCHEMA realtime AUTHORIZATION supabase_admin;
 CREATE PUBLICATION supabase_realtime;
@@ -327,11 +328,11 @@ run_client() {
 }
 
 MODE_ORDERS=(
-  "kyber convex changes"
-  "convex changes kyber"
-  "changes kyber convex"
-  "kyber changes convex"
-  "convex kyber changes"
+  "kyber convex changes broadcast"
+  "convex changes broadcast kyber"
+  "changes broadcast kyber convex"
+  "broadcast kyber convex changes"
+  "kyber broadcast convex changes"
 )
 RATE_ORDERS=(
   "60,120,240,480,960,1920"
@@ -397,7 +398,11 @@ fi
 if [[ " $WORKLOADS " == *" multiwriter "* ]]; then
   : > "$OUT_DIR/multiwriter.jsonl"
   echo "=== Workload 4: Multi-writer concurrency (8 writers, $MULTI_ROUNDS rotated rounds) ==="
-  MULTI_ORDERS=("kyber convex changes" "convex changes kyber" "changes kyber convex")
+  MULTI_ORDERS=(
+    "kyber convex changes broadcast"
+    "convex broadcast kyber changes"
+    "broadcast changes convex kyber"
+  )
   MULTI_RATES=("240,480,960,1920" "1920,960,480,240" "480,1920,240,960")
   for r in $(seq 1 "$MULTI_ROUNDS"); do
     idx=$(( (r - 1) % 3 ))

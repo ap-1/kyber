@@ -3,7 +3,16 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createConcurrentVerifier, expectedBoard, initialScores, verifyBoard, writeForVersion } from "./race.mjs";
+import {
+  applyTopKPatch,
+  createConcurrentVerifier,
+  expectedBoard,
+  inSnapshot,
+  initialScores,
+  parseSnapshot,
+  verifyBoard,
+  writeForVersion,
+} from "./race.mjs";
 import { freshFrames, measureTicks, summarize } from "./refresh.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -152,6 +161,25 @@ test("concurrent verifier accepts reordered in-flight writes and rejects corrupt
   assert.deepEqual(verifier.verify(top10(), 31, 30, false), { v: 31, settled: null });
   scores.set(w30.id, w30.score);
   assert.deepEqual(verifier.verify(top10(), 31, 31, true), { v: 30, settled: 31 });
+
+  // Exact duplicate of the already-settled board before draining=true is accepted without crediting.
+  assert.deepEqual(verifier.verify(top10(), 31, 31, false), { v: null, settled: 31 });
+
+  // Post-drain trailing snapshot from a just-settled concurrent burst (e.g. a
+  // slow writer's earlier promote+demote arriving on the reader socket right
+  // after an earlier board matching expectedBoard(37) settled the burst).
+  for (let v = 32; v <= 37; v++) {
+    const w = writeForVersion(v);
+    scores.set(w.id, w.score);
+  }
+  const settled37 = top10();
+  assert.deepEqual(verifier.verify(settled37, 37, 37, true), { v: 37, settled: 37 });
+  // Trailing intermediate snapshot showing w34's challenger still on the board
+  // before w36 demoted it is valid against (31, 37], whereas a bogus score fails.
+  const trailing = [...settled37.slice(0, 3), writeForVersion(34), ...settled37.slice(3, 9)]
+    .sort((a, b) => b.score - a.score || a.id - b.id);
+  assert.deepEqual(verifier.verify(trailing, 37, 37, true), { v: null, settled: null });
+  assert.equal(verifier.verify([{ id: 512, score: 999999 }, ...settled37.slice(1)], 37, 37, true), null);
 });
 
 test("speed-summary.mjs and wire-summary.mjs run offline with zero dependencies", () => {
@@ -220,4 +248,37 @@ test("speed-summary.mjs and wire-summary.mjs run offline with zero dependencies"
   });
   assert.match(notifyOut, /1,654/);
   assert.match(notifyOut, /19\.08/);
+});
+
+test("MVCC snapshot visibility helper and smart top-K patcher handle promotions, in-place updates, and evictions", () => {
+  const snap = parseSnapshot("100:105:101,103");
+  assert.equal(inSnapshot(99n, snap), true);
+  assert.equal(inSnapshot(100n, snap), true);
+  assert.equal(inSnapshot(101n, snap), false);
+  assert.equal(inSnapshot(102n, snap), true);
+  assert.equal(inSnapshot(103n, snap), false);
+  assert.equal(inSnapshot(105n, snap), false);
+  assert.equal(inSnapshot(106n, snap), false);
+
+  const b0 = expectedBoard(0).map(({ id, score }) => ({ id, score: score || 0 }));
+  // Phase 1: promote challenger into #1 -> patches locally with zero refetch.
+  const r1 = applyTopKPatch(b0, writeForVersion(1), 10);
+  assert.equal(r1.needsRefetch, false);
+  assert.equal(verifyBoard(r1.board), 1);
+  assert.deepEqual(r1.board, expectedBoard(1));
+  // Phase 2: promote ladder player into #1 -> patches locally with zero refetch.
+  const r2 = applyTopKPatch(r1.board, writeForVersion(2), 10);
+  assert.equal(r2.needsRefetch, false);
+  assert.deepEqual(r2.board, expectedBoard(2));
+  // Phase 3: demote #2 off top-10 -> requires SQL refetch for #11.
+  const r3 = applyTopKPatch(r2.board, writeForVersion(3), 10);
+  assert.equal(r3.needsRefetch, true);
+  // In-place score bump of existing #1 stays in top-10 with zero refetch.
+  const r4 = applyTopKPatch(r2.board, { id: r2.board[0].id, score: r2.board[0].score + 1 }, 10);
+  assert.equal(r4.needsRefetch, false);
+  assert.equal(r4.board[0].score, r2.board[0].score + 1);
+  // Irrelevant row below tail leaves board untouched with zero refetch.
+  const r5 = applyTopKPatch(r2.board, { id: 999, score: -99999 }, 10);
+  assert.equal(r5.needsRefetch, false);
+  assert.deepEqual(r5.board, r2.board);
 });

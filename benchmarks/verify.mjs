@@ -226,7 +226,8 @@ const MODE_LABELS = {
   neon: /^Neon Realtime/,
   firestore: /^Cloud Firestore/,
   convex: /^Convex/,
-  changes: /^(Hosted )?Supabase/,
+  changes: /^(Hosted )?Supabase( Postgres Changes)?(\s*\(|$)/,
+  broadcast: /^Supabase Broadcast/,
 };
 
 function findRow(rows, mode, extraFilter = () => true) {
@@ -291,10 +292,12 @@ const envSh = readJson("env.json");
 assert.equal(envSh.kyberSettings.readAhead, "on");
 assert.equal(envSh.kyberSettings.fsync, "on");
 assert.equal(envSh.kyberSettings.synchronousCommit, "on");
+assert.equal(envSh.topology, "two-vm-dedicated-db");
+assert.ok(envSh.vpcTcpRtt?.p50Ms > 0, "Missing self-hosted VPC RTT");
 assert.equal(envHosted.rotatedFiveWayRun.serverInfo.neon.pooled, false);
 
 // 1. Self-hosted leaderboard + rooms
-const shSystems = ["kyber", "convex", "changes"];
+const shSystems = ["kyber", "convex", "changes", "broadcast"];
 const shRates = [60, 120, 240, 480, 960, 1920];
 const shLb = summarizeLeaderboard(readJsonlGz("leaderboard-self-hosted.jsonl.gz"), shSystems, "self-hosted leaderboard");
 for (const mode of shSystems) {
@@ -368,7 +371,7 @@ const hoMwSystems = ["kyber", "neon", "firestore", "convex", "changes"];
 const hoMw = summarizeLeaderboard(readJsonlGz("multiwriter-hosted.jsonl.gz"), hoMwSystems, "hosted multiwriter", { expectedIso: 20 });
 verifyPivotedAndDetails(tables.get("Multi-writer concurrency > Hosted (8 concurrent writers)"), hoMw.groups, hoMwSystems, mwRates, 8, "HO 8w");
 
-const shMwSystems = ["kyber", "convex", "changes"];
+const shMwSystems = ["kyber", "convex", "changes", "broadcast"];
 const shMw = summarizeLeaderboard(readJsonlGz("multiwriter-self-hosted.jsonl.gz"), shMwSystems, "self-hosted multiwriter", { expectedIso: 20 });
 verifyPivotedAndDetails(tables.get("Multi-writer concurrency > Self-hosted (8 concurrent writers)"), shMw.groups, shMwSystems, mwRates, 8, "SH 8w");
 
