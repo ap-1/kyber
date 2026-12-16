@@ -1,6 +1,6 @@
 /*
- * Homepage benchmark beat: one band per measurement, a large Kyber figure in the left gutter and ranked
- * bars on the right, Kyber purple and every other system gray. Numbers are from benchmarks/README.md
+ * Homepage benchmark beat: one card per measurement, Kyber's lead over one competitor as a large figure at
+ * its top right, and ranked bars across the card, Kyber purple and every other system gray. Numbers are from benchmarks/README.md
  * (self-hosted systems each on a dedicated VM, the benchmark client on another).
  */
 
@@ -29,8 +29,8 @@ type Band = {
 const BANDS: readonly Band[] = [
   {
     id: 'sustained',
-    kpi: '1,687',
-    kpiSub: 'updates per second',
+    kpi: '5.2×',
+    kpiSub: 'more updates per second than Neon Realtime',
     title: 'Sustained live-query updates',
     sub: 'Top-10 leaderboard results delivered under 8 concurrent writers at 1,920 writes per second.',
     max: 1687.4,
@@ -44,8 +44,8 @@ const BANDS: readonly Band[] = [
   },
   {
     id: 'latency',
-    kpi: '2.01 ms',
-    kpiSub: 'median across 1,000 rooms',
+    kpi: '13.1×',
+    kpiSub: 'faster than self-hosted Convex',
     title: 'Write-to-update latency',
     sub: 'Time from an author rename until all three affected chat rooms update.',
     max: 100,
@@ -59,8 +59,8 @@ const BANDS: readonly Band[] = [
   },
   {
     id: 'bytes',
-    kpi: '196 B',
-    kpiSub: 'per update',
+    kpi: '2.6×',
+    kpiSub: 'fewer bytes per update than Supabase',
     title: 'Network traffic per update',
     sub: 'Inbound bytes for one demotion in a 1,000-row leaderboard.',
     max: 10000,
@@ -98,15 +98,17 @@ export function BenchmarkLedger() {
     <div className="kh-bench">
       {BANDS.map((band) => (
         <div key={band.id} className="kh-bench-band">
-          <div className="kh-bench-gutter">
-            <div className="kh-bench-kpi">{band.kpi}</div>
-            <div className="kh-bench-kpi-sub">{band.kpiSub}</div>
-          </div>
           <figure className="kh-bench-chart">
-            <figcaption>
-              <span className="kh-bench-title">{band.title}</span>
-              <span className="kh-bench-sub">{band.sub}</span>
-            </figcaption>
+            <div className="kh-bench-head">
+              <figcaption>
+                <span className="kh-bench-title">{band.title}</span>
+                <span className="kh-bench-sub">{band.sub}</span>
+              </figcaption>
+              <div className="kh-bench-figure">
+                <div className="kh-bench-kpi">{band.kpi}</div>
+                <div className="kh-bench-kpi-sub">{band.kpiSub}</div>
+              </div>
+            </div>
             <div className="kh-bench-rows" role="table" aria-label={band.title}>
               {band.rows.map((row) => (
                 <div key={row.name + (row.detail ?? '')} className="kh-bench-row" data-kyber={row.kyber || undefined} data-overflow={row.overflow || undefined} role="row">
