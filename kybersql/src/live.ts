@@ -1050,7 +1050,7 @@ class Subscription<T> {
   /** The tick of its last delivery, where this client throttles it (the server's worker does not). */
   tick: number | undefined;
   /** What arrived since then, held for the next tick: the latest result, every transaction it covers, and whether one was a resync. */
-  held: { run: Run; txids: string[]; resynced: boolean; timer: NodeJS.Timeout } | undefined;
+  held: { run: Run; txids: string[]; resynced: boolean; timer: NodeJS.Timeout; waiters?: Set<() => void> } | undefined;
 
   constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean, throttle: number) {
     this.id = id;
@@ -1231,16 +1231,15 @@ export class LiveManager {
   }
 
   /** Resolves at the next sign of progress, or after `ms`. */
-  #progress(ms: number): Promise<void> {
+  #progress(ms: number, waiters = this.#waiters): Promise<void> {
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
-        this.#waiters.delete(done);
+        waiters.delete(done);
         resolve();
       };
-      const timer = setTimeout(done, ms);
-      timer.unref();
-      this.#waiters.add(done);
+      const timer = ms > 0x7fffffff ? undefined : setTimeout(done, ms).unref();
+      waiters.add(done);
     });
   }
 
@@ -1264,7 +1263,7 @@ export class LiveManager {
     // A separate watch route can lag the writer. Only on the same server may next take its own target.
     const target = this.#elsewhere ? await this.#persist(sub, () => this.#position(), deadline, timeout) : undefined;
     await this.#persist(sub, (cause) => this.#reach(sub, target, deadline, timeout, cause), deadline, timeout);
-    this.#flush(sub);
+    if (sub.held) await this.#waitForTick(sub, deadline, timeout);
   }
 
   /**
@@ -1334,14 +1333,12 @@ export class LiveManager {
    * answers in time, asks the server in one trip (`awaitCommit`).
    */
   async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
-    // One this client's throttle holds is shown once it is handed out.
-    if (sub.held?.txids.includes(txid)) return this.#flush(sub);
-    await this.#awaitTxId(sub, txid, timeout);
-    this.#flush(sub);
+    const deadline = Date.now() + timeout;
+    if (!sub.held?.txids.includes(txid)) await this.#awaitTxId(sub, txid, timeout, deadline);
+    if (sub.held && !sub.named.has(txid)) await this.#waitForTick(sub, deadline, timeout);
   }
 
-  async #awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
-    const deadline = Date.now() + timeout;
+  async #awaitTxId(sub: Subscription<any>, txid: string, timeout: number, deadline: number): Promise<void> {
     const shown = () => !sub.resync && (sub.named.has(txid) || this.#server?.standing(sub, txid) === "shown");
     const server = this.#server;
     if (shown()) return server?.used();
@@ -1482,6 +1479,7 @@ export class LiveManager {
       try {
         // A connection lost or a server busy for now is asked again, for as long as a subscription being made is.
         await this.#persist(sub, async () => this.#reach(sub, await this.#position(), Infinity, Infinity), (until ??= Date.now() + NUDGE_MS));
+        if (sub.held) await this.#waitForTick(sub, Infinity, Infinity);
       } catch (e) {
         // Its failure, or its end, reached every handle.
         if (sub.closed) break;
@@ -1491,7 +1489,6 @@ export class LiveManager {
       until = undefined;
       if (sub.closed) break;
       // A joining handle starts from the result the others were handed.
-      this.#flush(sub);
       for (const h of round) if (sub.joining.delete(h)) this.#begin(sub, h, sub.runs - 1);
       void this.#release(sub);
     }
@@ -1594,15 +1591,15 @@ export class LiveManager {
     if (sub.closed) return;
     // A server whose worker does not throttle: this client holds what comes within a tick that delivered already, for the next. The first result is never held.
     if (sub.throttle > 0 && sub.started && !flushed && this.#server?.throttles === false) {
-      const tick = Math.floor(Date.now() / sub.throttle);
+      const now = Date.now();
+      const tick = Math.floor(now / sub.throttle);
       if (sub.held || sub.tick === tick) {
         if (sub.held) {
           sub.held.run = run;
           sub.held.txids.push(...txids);
           sub.held.resynced ||= resynced;
         } else {
-          const timer = setTimeout(() => this.#flush(sub), (tick + 1) * sub.throttle - Date.now());
-          timer.unref();
+          const timer = this.#nextTick(sub, now);
           sub.held = { run, txids: [...txids], resynced, timer };
         }
         return;
@@ -1623,6 +1620,29 @@ export class LiveManager {
     if (!sub.closed) sub.status = "live";
   }
 
+  #nextTick(sub: Subscription<any>, now: number): NodeJS.Timeout {
+    return setTimeout(() => this.#flush(sub), sub.throttle - (now % sub.throttle)).unref();
+  }
+
+  /** The worker has caught up, but the client hasn't shown this batch yet. Wait only for this one, not a later tick. */
+  async #waitForTick(sub: Subscription<any>, deadline: number, timeout: number): Promise<void> {
+    const held = sub.held!;
+    const left = deadline - Date.now();
+    if (left > 0) await this.#progress(left, (held.waiters ??= new Set()));
+    if (sub.error !== undefined) throw sub.error;
+    if (sub.closed) throw new LiveError("The live query closed before it caught up");
+    if (sub.held === held) throw catchUpTimeout(timeout);
+  }
+
+  /** A batch leaves the throttle on delivery or when its subscription ends. */
+  #clearTick(sub: Subscription<any>): void {
+    const held = sub.held;
+    if (!held) return;
+    clearTimeout(held.timer);
+    sub.held = undefined;
+    if (held.waiters) for (const done of held.waiters) done();
+  }
+
   /**
    * Delivers what a client-side throttle held, as one delivery: the latest result, diffed against the last delivered (the
    * worker's edits each followed a result this client did not hand out), with every transaction since.
@@ -1630,10 +1650,16 @@ export class LiveManager {
   #flush(sub: Subscription<any>): void {
     const held = sub.held;
     if (!held) return;
-    clearTimeout(held.timer);
-    sub.held = undefined;
+    const now = Date.now();
+    const tick = Math.floor(now / sub.throttle);
+    // A timer can fire before the clock has crossed the tick boundary.
+    if (tick === sub.tick) {
+      held.timer = this.#nextTick(sub, now);
+      return;
+    }
+    this.#clearTick(sub);
     if (sub.closed) return;
-    sub.tick = Math.floor(Date.now() / sub.throttle);
+    sub.tick = tick;
     this.#receive(sub, held.run, held.txids, held.resynced, undefined, false, true);
   }
 
@@ -1648,8 +1674,7 @@ export class LiveManager {
     if (sub.closed || !sub.empty) return;
     sub.closed = true;
     sub.status = "closed";
-    clearTimeout(sub.held?.timer);
-    sub.held = undefined;
+    this.#clearTick(sub);
     this.#subs.delete(sub.id);
     this.#unshare(sub);
     if (!this.#server) {
@@ -1689,8 +1714,7 @@ export class LiveManager {
     sub.status = "error";
     sub.error = e;
     sub.closed = true;
-    clearTimeout(sub.held?.timer);
-    sub.held = undefined;
+    this.#clearTick(sub);
     this.#wake();
     this.#subs.delete(sub.id);
     this.#unshare(sub);
@@ -2167,6 +2191,7 @@ export class LiveManager {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
       sub.status = "closed";
+      this.#clearTick(sub);
       for (const h of sub.handles()) h.fail(new LiveError("The client ended"), true);
     }
     this.#subs.clear();

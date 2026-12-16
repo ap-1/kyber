@@ -122,6 +122,49 @@ describe("kyber.throttle", { skip }, () => {
     });
   }
 
+  test("a client tick ends by the clock, not an early timer, a wait or a joining handle", async (t) => {
+    faults.unthrottled = true;
+    const watch = () => sql.watch<Row>("select id, v from t where id = 12", [], { throttle: 200 });
+    await using live = await watch();
+    const base = live.data[0]!.v;
+    const seen = record(live);
+    // Even after the timer's five milliseconds pass, the clock still reads the same tick.
+    let now = (Math.floor(Date.now() / 200) + 1) * 200 - 5;
+    t.mock.method(Date, "now", () => now);
+    const first = await write(12);
+    await live.sync();
+    assert.equal(live.data[0]!.v, base + 1);
+    const second = await write(12);
+    await assert.rejects(live.sync({ timeout: 50 }), /did not catch up within 50 ms/);
+    await live.awaitTxId(first);
+    const joining = watch();
+    t.after(async () => {
+      now += 5;
+      await (await joining).close();
+    });
+    await assert.rejects(live.awaitTxId(second, { timeout: 50 }), /did not catch up within 50 ms/);
+    assert.equal(live.data[0]!.v, base + 1);
+    const waits = [live.sync(), live.awaitTxId(second)];
+    now += 5;
+    await Promise.all(waits);
+    assert.equal((await joining).initialData[0]!.v, base + 2);
+    assert.deepEqual(seen.map(({ batch }) => batch.txids), [[first], [second]]);
+  });
+
+  test("closing a subscription releases a wait for its client tick", async (t) => {
+    faults.unthrottled = true;
+    await using live = await sql.watch<Row>("select id, v from t where id = 13", [], { throttle: 1000 });
+    const now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    await write(13);
+    await live.sync();
+    const x = await write(13);
+    await assert.rejects(live.sync({ timeout: 50 }), /did not catch up within 50 ms/);
+    const waiting = assert.rejects(live.awaitTxId(x), /closed/);
+    await live.close();
+    await waiting;
+  });
+
   test("live queries of one statement with other throttles are other queries, on one plan", async () => {
     const text = "select id, v from t where id = $1";
     await using a = await sql.watch<Row>(text, [8], { throttle: 100 });
