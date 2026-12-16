@@ -1039,22 +1039,26 @@ again:
 			 lost == attempts ? errhint("If kyber was installed or updated while the server ran, restart the server: a worker that loads the new build cannot share memory with sessions that run the old one.") : 0));
 }
 
-static struct config_generic **every_setting(int *n);
-
 /*
  * Whether this session's value of a setting is one its role was given (ALTER ROLE … SET), or a superuser set in it: one the worker does not have. The server's and the database's are the worker's own, which a reload or its next start changes; taken from a session that logged in before, they would hold a query to a value since raised.
  */
 static bool
 role_given(const char *name)
 {
-	int			n;
-	struct config_generic **vars = every_setting(&n);
+#if PG_VERSION_NUM >= 160000
+	/* By name: listing the settings sorts all of them, which took 37 us, twice for each live query started and each ended. */
+	struct config_generic *g = find_option(name, false, true, DEBUG1);
+#else
+	struct config_generic *g = NULL;
+	int			n = GetNumConfigOptions();
+	struct config_generic **vars = get_guc_variables();
 	int			i;
 
-	for (i = 0; i < n; i++)
+	for (i = 0; i < n && g == NULL; i++)
 		if (strcmp(vars[i]->name, name) == 0)
-			return vars[i]->source == PGC_S_USER || vars[i]->source == PGC_S_DATABASE_USER || vars[i]->source == PGC_S_SESSION;
-	return false;
+			g = vars[i];
+#endif
+	return g != NULL && (g->source == PGC_S_USER || g->source == PGC_S_DATABASE_USER || g->source == PGC_S_SESSION);
 }
 
 /*
