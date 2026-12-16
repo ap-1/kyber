@@ -72,6 +72,30 @@ const OUTPUT_CONFIG = {
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {
+      src: '^/blog/?$',
+      has: [
+        {
+          type: 'header',
+          key: 'accept',
+          value: '^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$',
+        },
+      ],
+      dest: '/blog.md',
+      headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
+    },
+    {
+      src: '^/blog/([a-z0-9-]+)/?$',
+      has: [
+        {
+          type: 'header',
+          key: 'accept',
+          value: '^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$',
+        },
+      ],
+      dest: '/blog/$1.md',
+      headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
+    },
+    {
       src: '^(?:/|/docs/?)$',
       has: [
         {

@@ -53,11 +53,45 @@
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
       }
+    },
+    {
+      "src": "^/blog$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+        }
+      ],
+      "dest": "/blog.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/blog/([^/]+)$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+        }
+      ],
+      "dest": "/blog/$1.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
     }
   ],
   "headers": [
     {
-      "source": "/:page(|docs|whitepaper)",
+      "source": "/:page(|docs|whitepaper|blog)",
+      "headers": [{ "key": "Vary", "value": "Accept" }]
+    },
+    {
+      "source": "/blog/:slug",
       "headers": [{ "key": "Vary", "value": "Accept" }]
     },
     {

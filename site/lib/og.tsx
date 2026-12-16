@@ -49,7 +49,7 @@ function KyberLogo(): ReactNode {
 function Card({ page }: { page: OgPage }): ReactNode {
   const parts = page.titleParts?.some((part) => part.code) ? page.titleParts : undefined;
   const longestCode = parts?.reduce((n, part) => (part.code ? Math.max(n, part.text.length) : n), 1) ?? 1;
-  const baseSize = page.title.length > 26 ? 56 : page.title.length > 14 ? 66 : 84;
+  const baseSize = page.title.length > 42 ? 46 : page.title.length > 26 ? 56 : page.title.length > 14 ? 66 : 84;
   const size = Math.min(baseSize, Math.max(38, Math.floor(COLUMN / (longestCode * 0.6))));
   const trail = page.breadcrumbs;
   const crumbSize = trail && trail.join(' / ').length > 24 ? 22 : 26;
