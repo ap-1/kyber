@@ -12,6 +12,7 @@ const board = new SharedCanvas(document.querySelector<HTMLCanvasElement>('#canva
   onChange: render,
 });
 const recenter = document.querySelector<HTMLButtonElement>('#recenter')!;
+document.querySelector<HTMLElement>('.hint .scroll')!.hidden = !board.wheelPans;
 
 // A click leaves focus on the page, not on the button: a button that kept it would wear the browser's focus ring the
 // moment D is pressed. Tab still focuses the buttons.

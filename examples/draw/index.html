@@ -34,7 +34,12 @@
         </div>
       </div>
       <canvas id="canvas"></canvas>
-      <div class="hint" aria-hidden="true">Hold <kbd>D</kbd> to draw</div>
+      <div class="hint">
+        <span class="shortcut">Hold <kbd>D</kbd> to draw</span>
+        <span class="scroll" hidden>Scroll to pan</span>
+        <span class="touch">Drag two fingers to pan</span>
+        <span class="zoom">Pinch to zoom</span>
+      </div>
       <button type="button" id="recenter" title="Back to the middle" aria-label="Back to the middle" hidden>
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5.25" /><path d="M10 1.75v4M10 14.25v4M1.75 10h4M14.25 10h4" /></svg>
       </button>

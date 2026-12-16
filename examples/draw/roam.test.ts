@@ -4,11 +4,11 @@ import { setImmediate } from 'node:timers/promises';
 import { SharedCanvas } from './src/canvas.ts';
 
 /** A canvas on an 800 by 600 page, and what its page sent. */
-async function page(roam: boolean) {
+async function page(roam: boolean, framed = false) {
   const sent: string[] = [];
   const frames: FrameRequestCallback[] = [];
   Object.assign(globalThis, {
-    document: Object.assign(new EventTarget(), { hidden: false }), window: globalThis, parent: globalThis, location: new URL('https://example.com'),
+    document: Object.assign(new EventTarget(), { hidden: false }), window: globalThis, parent: framed ? {} : globalThis, location: new URL('https://example.com'),
     matchMedia: () => ({ matches: true }),
     EventSource: class { close() {} },
     WebSocket: class {
@@ -62,6 +62,7 @@ test('two fingers pan and zoom, with the canvas staying under them and nothing d
 
 test('one finger draws, and the wheel pans, or zooms with a pinch on a trackpad', async () => {
   const { board, sent, finger, wheel } = await page(true);
+  assert.equal(board.wheelPans, true);
   const { zoom } = board.view;
   wheel({ deltaX: 30, deltaY: 60 });
   near(board.view.x, 30 / zoom);
@@ -78,8 +79,20 @@ test('one finger draws, and the wheel pans, or zooms with a pinch on a trackpad'
   board.destroy();
 });
 
+test('an embedded canvas leaves scrolling to the page and still takes a pinch', async () => {
+  const { board, wheel } = await page(true, true);
+  const before = board.view;
+  assert.equal(board.wheelPans, false);
+  assert.equal(wheel({ deltaY: 60 }), true);
+  assert.deepEqual(board.view, before);
+  assert.equal(wheel({ deltaY: -10, ctrlKey: true }), false);
+  assert.ok(board.view.zoom > before.zoom);
+  board.destroy();
+});
+
 test('a canvas that does not roam, as on the homepage, stays where it is', async () => {
   const { board, finger, wheel } = await page(false);
+  assert.equal(board.wheelPans, false);
   const before = board.view;
   wheel({ deltaX: 30, deltaY: 60 });
   wheel({ deltaY: -10, ctrlKey: true });
