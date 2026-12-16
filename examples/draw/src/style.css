@@ -45,12 +45,17 @@ canvas { display: block; width: 100%; height: 100%; cursor: progress; touch-acti
 .viewers { gap: 6px; padding: 6px 12px 6px 10px; height: 38px; color: #52525b; font-size: 13px; font-variant-numeric: tabular-nums; }
 .viewers[hidden] { display: none; }
 .viewers svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; transform: translateY(0.45px); /* ink-align: the eye sat 0.44px high on the figures */ }
-/* Other visitors' cursors, at their pen's color and size. */
-.peer {
-  position: absolute; top: 0; left: 0; z-index: 1; border-radius: 50%; pointer-events: none; opacity: 0.9;
-  box-shadow: 0 0 0 1.5px rgb(0 0 0 / 0.22), 0 1px 4px rgb(0 0 0 / 0.18);
-  transition: width 120ms ease, height 120ms ease; /* positions are interpolated on every frame */
+/* Other visitors' cursors, in their pen's color, with a ring around the tip while they draw. */
+.peer { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; will-change: transform; } /* positions are interpolated on every frame */
+/* The arrow's tip, at 2.2 by 1.8 in its 18px box, sits on the point. */
+.peer svg { position: absolute; top: -1.6px; left: -2px; width: 18px; height: 18px; overflow: visible; fill: var(--c); stroke: #fff; stroke-width: 1.6; stroke-linejoin: round; filter: drop-shadow(0 1.5px 3px rgb(0 0 0 / 0.28)); }
+.peer span {
+  position: absolute; top: 14px; left: 12px; padding: 2px 6px 1px; border-radius: 999px;
+  background: var(--c); color: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / 0.22), 0 0 0 1px rgb(255 255 255 / 0.65);
+  font: 600 10px/12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; /* ink-align: level at 2px over and 1px under */
 }
+.peer::before { content: ''; position: absolute; top: -7px; left: -7px; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--c); background: color-mix(in srgb, var(--c) 22%, transparent); opacity: 0; }
+.peer[data-drawing]::before { opacity: 1; }
 /* Subtle bottom-left shortcut cue; non-interactive so strokes pass straight through. */
 .hint {
   position: absolute; bottom: 12px; left: 12px; z-index: 2;

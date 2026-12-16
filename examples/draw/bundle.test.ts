@@ -55,8 +55,9 @@ test('the server bundle holds kybersql from its source, beside a kybersql/dist b
   assert.ok(!chunk.code.includes(DECOY));
 });
 
-test('the bundle starts on a host that runs live queries on a standby, and a cursor posted to it comes back', { skip: routed }, async () => {
+test('the bundle starts on a host that runs live queries on a standby, sends a posted cursor back, and drops what a blocked visitor sends', { skip: routed }, async () => {
   const { proxy } = await import('../../kybersql/test/helpers.ts');
+  const { postgres } = await import('../../kybersql/src/index.ts');
   const clusters = join(root, 'clusters');
   const primary = join(clusters, 'primary');
   const standby = join(clusters, 'standby');
@@ -95,21 +96,65 @@ test('the bundle starts on a host that runs live queries on a standby, and a cur
       started.once('exit', (code) => reject(new Error(`the server exited ${code}: ${printed.trim()}`)));
       setTimeout(() => reject(new Error(`the server printed no address in 60 s: ${printed.trim()}`)), 60_000).unref();
     });
-    const client = `bundle-${process.pid}`;
     const stream = await fetch(`${url}/api/demo/stream`);
     const reader = stream.body!.getReader();
-    const back = (async () => {
-      let text = '';
+    let streamed = '';
+    void (async () => {
+      const text = new TextDecoder();
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) return false;
-        text += new TextDecoder().decode(value);
-        if (text.split('\n\n').some((frame) => frame.includes('"kind":"cursors"') && frame.includes(client))) return true;
+        if (done) return;
+        streamed += text.decode(value, { stream: true });
       }
-    })();
-    const posted = await fetch(`${url}/api/demo/events`, { method: 'POST', body: JSON.stringify({ clientId: client, events: [{ type: 'cursor_moved', data: { x: 10, y: 20, t: 1 } }] }) });
-    assert.equal(posted.status, 204);
-    assert.ok(await Promise.race([back, new Promise((r) => setTimeout(() => r(false), 15_000).unref())]), 'no cursors frame carried the posted cursor');
+    })().catch(() => {}); // The server goes before the stream when an assertion fails.
+    const until = async (what: string, met: () => boolean | Promise<boolean>) => {
+      for (const end = Date.now() + 15_000; !(await met()); await new Promise((r) => setTimeout(r, 20))) assert.ok(Date.now() < end, what);
+    };
+    // Cloudflare names the visitor's address in this header.
+    const draw = async (clientId: string, address: string) => {
+      const events = [
+        { type: 'cursor_moved', data: { x: 10, y: 20, t: 1 } },
+        { type: 'clicked', data: { x: 10, y: 20, color: 'red', width: 8 } },
+      ];
+      const { status } = await fetch(`${url}/api/demo/events`, { method: 'POST', headers: { 'cf-connecting-ip': address }, body: JSON.stringify({ clientId, events }) });
+      assert.equal(status, 204);
+    };
+    const shows = (clientId: string) => until(`nothing ${clientId} drew came back`, () =>
+      ['cursors', 'batch'].every((kind) => streamed.split('\n\n').some((frame) => frame.includes(`"kind":"${kind}"`) && frame.includes(`"${clientId}"`))));
+    await draw('vandal', '203.0.113.7');
+    await draw('vandal6', '2001:db8:1:2::a');
+    await shows('vandal');
+    await shows('vandal6');
+
+    // Blocked by name, by the address they drew from, and, for one this server hasn't heard from, from the first they send.
+    const db = postgres(host.url, { max: 1 });
+    try {
+      await db`insert into blocks (client) values ('vandal'), ('vandal6'), ('unheard')`;
+      const located = (n: number) => until(`${n} blocked visitors' addresses weren't written down`, async () => (await db`select from blocks where address is not null`).length === n);
+      await located(2);
+      await draw('unheard', '198.51.100.9');
+      await located(3);
+      // Past the live query's delivery of those addresses, so a page with a new name is stopped by its address alone.
+      await new Promise((r) => setTimeout(r, 500));
+      streamed = '';
+      await draw('vandal', '192.0.2.50');
+      await draw('reloaded', '203.0.113.7');
+      await draw('reloaded6', '2001:db8:1:2:ffff::1');
+      await draw('unheard2', '198.51.100.9');
+      await draw('neighbor', '203.0.113.8');
+      await draw('neighbor6', '2001:db8:1:3::a');
+      await shows('neighbor');
+      await shows('neighbor6');
+      for (const name of ['vandal', 'reloaded', 'reloaded6', 'unheard2']) assert.ok(!streamed.includes(`"${name}"`), `${name} was drawn`);
+      assert.deepEqual((await db`select distinct client from events order by 1`).map((r) => r.client), ['neighbor', 'neighbor6', 'vandal', 'vandal6']);
+
+      await db`delete from blocks`;
+      await new Promise((r) => setTimeout(r, 500));
+      await draw('reloaded', '203.0.113.7');
+      await shows('reloaded');
+    } finally {
+      await db.end();
+    }
     await reader.cancel();
     // The standby was asked for each live query, and main for the one on `cursors`.
     const asked = host.seen.map((s) => s['kyber.live']).filter(Boolean);

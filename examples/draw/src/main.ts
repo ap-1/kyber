@@ -62,6 +62,13 @@ range.addEventListener('change', () => board.pickWidth(Number(range.value)));
 widths.append(customSize, range, readout);
 
 const peers = new Map<string, HTMLSpanElement>();
+/** Another visitor's cursor, as the homepage draws it: an arrow in their pen's color, its tip where they point, over their name. */
+function cursor(id: string) {
+  const el = Object.assign(document.createElement('span'), { className: 'peer', ariaHidden: 'true' });
+  el.innerHTML = '<svg viewBox="0 0 20 20"><path d="M2.2 1.8 16.8 9.2 10.3 11.1 7.8 17.5Z" /></svg>';
+  el.append(Object.assign(document.createElement('span'), { textContent: id }));
+  return app.appendChild(el);
+}
 function render() {
   app.toggleAttribute('data-loaded', board.loaded);
   app.toggleAttribute('data-offline', board.status.state === 'offline');
@@ -83,15 +90,11 @@ function renderPeers() {
   const seen = new Set<string>();
   for (const p of board.peers) {
     seen.add(p.id);
-    const el = peers.get(p.id) ?? app.appendChild(Object.assign(document.createElement('span'), { className: 'peer' }));
+    const el = peers.get(p.id) ?? cursor(p.id);
     peers.set(p.id, el);
-    const size = Math.max(8, p.size + 2);
-    Object.assign(el.style, {
-      width: `${size}px`,
-      height: `${size}px`,
-      background: swatchStops(p.color, false)[0],
-      transform: `translate(${p.x - size / 2}px, ${p.y - size / 2}px)`,
-    });
+    el.toggleAttribute('data-drawing', p.drawing);
+    el.style.setProperty('--c', swatchStops(p.color, false)[0]);
+    el.style.transform = `translate(${p.x}px, ${p.y}px)`;
   }
   for (const [id, el] of peers) if (!seen.has(id)) (el.remove(), peers.delete(id));
 }

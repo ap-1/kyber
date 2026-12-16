@@ -11,5 +11,5 @@
     // kybersql's source in this checkout, never a kybersql/dist built at some other commit: vite.config.ts says why.
     "paths": { "kybersql": ["../../kybersql/src/index.ts"] }
   },
-  "include": ["src", "server.ts", "tail-prod.ts", "clear.ts", "source.ts", "vite.config.ts", "*.test.ts"]
+  "include": ["src", "server.ts", "tail-prod.ts", "clear.ts", "block.ts", "source.ts", "vite.config.ts", "*.test.ts"]
 }

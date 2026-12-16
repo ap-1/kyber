@@ -18,11 +18,12 @@ nub run server
 nub run dev
 ```
 
-On startup, the server creates three tables:
+On startup, the server creates four tables:
 
 - `strokes` — one row per finished stroke.
 - `cursors` — one unlogged row per visitor, holding their cursor and active stroke.
 - `events` — a rolling log of visitor actions (newest 5,000 rows kept).
+- `blocks` — visitors whose drawing is dropped.
 
 The `tail-prod.ts` script prints each new event as Postgres commits it and ignores pruned rows:
 
@@ -56,6 +57,14 @@ To clear the canvas for every visitor, delete all strokes using the database URL
 ```sh
 nub run clear
 ```
+
+To block a visitor, pass the name on their cursor:
+
+```sh
+nub run block c_1a2b3c4d
+```
+
+Nobody else sees anything they draw, even after a reload, since the block covers their IP address too. They still see their own strokes. Delete their row from `blocks` to let them back in.
 
 ## How it works
 

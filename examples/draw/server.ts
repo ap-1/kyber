@@ -13,6 +13,9 @@
  * `drag_ended`, `clicked`, `color_changed` and `width_changed`), the newest 5,000 kept,
  * under the 10,000 rows a live query's result may hold. Pages don't read it: `tail-prod.ts` watches it.
  *
+ * A third live query reads `blocks`, the visitors `block.ts` names. What they send is dropped here, and so is whatever
+ * comes from the address they drew from. Their own page still shows it to them.
+ *
  * Each commit's changes become the events every page already draws from (`drag_started`, `drag_moved`, `drag_ended`,
  * `clicked`, `canvas_cleared`) and the cursors frame, and go to every page as server-sent events, so
  * `curl -N https://draw.kybersql.com/api/demo/stream` tails it too. A stroke lasts 60 s: a new page fetches the last
@@ -27,6 +30,7 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
+import { BlockList, isIP } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
@@ -99,6 +103,12 @@ interface StrokeRow {
   at: number;
 }
 
+/** A blocked visitor, and the address they drew from, null until this server has heard from them. */
+interface BlockRow {
+  client: string;
+  address: string | null;
+}
+
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
   console.error('Missing DATABASE_URL, a Postgres database with `create extension kyber`.');
@@ -141,6 +151,8 @@ const MAX_STREAMS = 5000;
 const MAX_STREAMS_PER_IP = Number(process.env.STREAMS_PER_IP ?? 20);
 const MAX_SOCKET_BACKLOG = 64 * 1024;
 const MAX_REPLAY = 20_000;
+/** The visitors whose address is remembered, for a block, the latest heard from. */
+const MAX_HEARD_FROM = 20_000;
 const COLORS = new Set<string>(COLOR_NAMES);
 
 const sql = postgres(DATABASE_URL, { max: 8, onnotice: () => {} });
@@ -153,6 +165,11 @@ let statusDue = false;
 const sentAt = new Map<string, Map<string, number>>();
 const buckets = new Map<string, { tokens: number; at: number }>();
 const pens = new Map<string, Pen>();
+/** The address each visitor last sent from. In memory alone: only a blocked visitor's is written down. */
+const heardFrom = new Map<string, string>();
+/** Each blocked visitor's address, as `blocks` has it, and those addresses as ranges. */
+let blocks = new Map<string, string | null>();
+let blockedAddresses = new BlockList();
 let finished: Finished[] = [];
 /** What visitors did, for `events`: written in the same statement as the strokes. */
 let logged: { client: string; type: string; data: object }[] = [];
@@ -209,6 +226,38 @@ function statusFrame() {
 /** Viewers come and go in bursts: the count goes out once a second at most. */
 function broadcastStatus() {
   statusDue = true;
+}
+
+/**
+ * Whether a visitor is blocked: by name, or by an address, since their page takes a new name each time it loads. An
+ * IPv6 address stands for its /64, the part a visitor's device can't pick.
+ */
+function isBlocked(client: string, address: string): boolean {
+  if (blocks.has(client)) return true;
+  const family = isIP(address);
+  return family !== 0 && blockedAddresses.check(address, family === 6 ? 'ipv6' : 'ipv4');
+}
+
+/** Writes down the address of a visitor blocked by name, which the live query on `blocks` then blocks too. */
+function locate(client: string, address: string) {
+  blocks.set(client, address);
+  sql`update blocks set address = ${address} where client = ${client} and address is null`.catch((err) => fail('block', err));
+}
+
+/** Takes `blocks` as it is now, and lifts the pen of anyone it blocks. */
+function setBlocks(rows: readonly BlockRow[]) {
+  blocks = new Map(rows.map((r) => [r.client, r.address]));
+  blockedAddresses = new BlockList();
+  for (const { client, address } of rows) {
+    const from = address ?? heardFrom.get(client);
+    if (from === undefined || isIP(from) === 0) continue;
+    if (isIP(from) === 6) blockedAddresses.addSubnet(from, 64, 'ipv6');
+    else blockedAddresses.addAddress(from);
+    if (address === null) locate(client, from);
+  }
+  for (const [client, pen] of pens) {
+    if (pen.stroke && isBlocked(client, heardFrom.get(client) ?? '')) Object.assign(pen, { stroke: null, ending: false, dirty: true });
+  }
 }
 
 /** A point within EXTENT of the centre, rounded, or undefined. */
@@ -494,6 +543,8 @@ function send(out: EventRow[], txid: string | undefined) {
 async function follow() {
   const strokes = await sql<StrokeRow[]>`select id, client, no, color, width, points, (extract(epoch from at) * 1000)::float8 as at from strokes order by id`.watch({ key: (r) => r.id });
   const cursors = await sql<CursorRow[]>`select client, x, y, t, color, width, no, stroke, trail, (extract(epoch from at) * 1000)::float8 as at from cursors order by client`.watch({ key: (r) => r.client });
+  const blocked = await sql<BlockRow[]>`select client, address from blocks order by client`.watch({ key: (r) => r.client });
+  setBlocks(blocked.data);
   const start: EventRow[] = [];
   for (const row of strokes.data) strokeAdded(start, row);
   for (const row of cursors.data) cursorChanged(start, row);
@@ -531,6 +582,11 @@ async function follow() {
     }
     fail('cursors live query', 'ended');
   })().catch((err) => fail('cursors live query', err));
+
+  void (async () => {
+    for await (const _ of blocked.batches()) setBlocks(blocked.data);
+    fail('blocks live query', 'ended');
+  })().catch((err) => fail('blocks live query', err));
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {
@@ -603,9 +659,19 @@ function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: str
   });
 }
 
-/** Applies a page's batch of events, `{ events, sentAt, clientId }`, and says whether the rate limits dropped any. */
+/**
+ * Applies a page's batch of events, `{ events, sentAt, clientId }`, and says whether the rate limits dropped any. A
+ * blocked visitor's is dropped without saying so: their page draws its own strokes, so it looks to them as it did.
+ */
 function takeBatch(body: { events?: unknown; sentAt?: unknown; clientId?: unknown }, ip: string): boolean {
   const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'anon';
+  heardFrom.delete(clientId);
+  heardFrom.set(clientId, ip);
+  if (heardFrom.size > MAX_HEARD_FROM) heardFrom.delete(heardFrom.keys().next().value!);
+  if (isBlocked(clientId, ip)) {
+    if (blocks.get(clientId) === null) locate(clientId, ip);
+    return false;
+  }
   let limited = false;
   for (const e of (Array.isArray(body.events) ? body.events.slice(0, 60) : []) as Array<{ type?: unknown; data?: unknown }>) {
     if (!e || typeof e.type !== 'string' || !e.data || typeof e.data !== 'object') continue;
@@ -673,6 +739,13 @@ async function main() {
       type text not null,
       data jsonb not null,
       client text,
+      at timestamptz not null default clock_timestamp()
+    )
+  `;
+  await sql`
+    create table if not exists blocks (
+      client text primary key,
+      address text,
       at timestamptz not null default clock_timestamp()
     )
   `;
