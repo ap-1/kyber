@@ -67,8 +67,7 @@ const BANDS: readonly Band[] = [
     rows: [
       { name: 'Kyber', value: 195.9, label: '196 B', kyber: true },
       { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 510.5, label: '511 B' },
-      { name: 'Convex', detail: 'self-hosted', value: 8128.7, label: '8.1 KB' },
-      { name: 'Convex Cloud', value: 8128.3, label: '8.1 KB' },
+      { name: 'Convex', value: 8128.7, label: '8.1 KB' },
       { name: 'Neon Realtime', value: 116822.2, label: '116.8 KB', overflow: true },
     ],
   },
