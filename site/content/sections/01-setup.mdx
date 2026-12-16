@@ -11,7 +11,7 @@ Install the `kyber` C extension on Postgres 14 to 19 (some hosted providers may 
 ```text
 Set up Kyber in this project. Kyber adds live queries to Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.com/llms.txt.
 
-1. Install the kyber Postgres extension (Docker: `ghcr.io/reylosql/kyber:18` for Postgres 14–19, PGXN: `pgxn install --testing kyber`, `.deb` from https://github.com/reylosql/kyber/releases/tag/v0.1.1, or `make -C extension && sudo make -C extension install`). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.com/docs#setup
+1. Install the kyber Postgres extension (Docker: `ghcr.io/reylosql/kyber:18` for Postgres 14–19, CloudNativePG: `ghcr.io/reylosql/kyber-cnpg:18-0.1.2` or `:19-0.1.2`, `.deb` from https://github.com/reylosql/kyber/releases/tag/v0.1.2, PGXN: `pgxn install --testing kyber`, or `make -C extension && sudo make -C extension install`). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.com/docs#setup
 2. Install kybersql with `npm install kybersql`. Use `import { postgres } from "kybersql"`. In an existing postgres.js import, change only the package name.
 3. Ensure every live query filters through an index (otherwise every write to the table reruns it) and ends its ORDER BY with a unique column so row indices are deterministic.
 4. Watch a query with `sql.watch\`...\`` (or `sql.watch("select ...", [params])`) and read changes with `for await (const event of live)` or `for await (const batch of live.batches())`. Use `await live.awaitTxId(txid)` or `await live.sync()` for read-your-writes: https://kybersql.com/docs#live-queries
@@ -31,7 +31,7 @@ Pick Docker for a local cluster, or install into an existing Postgres 14 to 19 s
 <Tabs items={["Docker", "PGXN / .deb", "From source"]}>
 <Tab value="Docker" id="install-docker">
 
-Published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.1`) extend the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, and `wal_level = logical` configured for Postgres 14 to 18.
+Published multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.2`; CloudNativePG ImageVolume images at `ghcr.io/reylosql/kyber-cnpg:18-0.1.2` and `:19-0.1.2`) extend the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, and `wal_level = logical` configured for Postgres 14 to 18.
 
 ```sh
 docker run -d --name kyber -p 5432:5432 \
@@ -44,14 +44,14 @@ Connect at `postgres://postgres:postgres@localhost:5432/postgres`.
 </Tab>
 <Tab value="PGXN / .deb" id="install-pgxn-deb">
 
-Install into an existing Postgres 14 to 19 server from PGXN (0.1.1 is published with `testing` status) or download a `.deb` package for PGDG's `postgresql-<major>` (Debian 12/13, Ubuntu 22.04/24.04, `amd64`/`arm64`) from the [v0.1.1 release](https://github.com/reylosql/kyber/releases/tag/v0.1.1).
+Download a `.deb` package for PGDG's `postgresql-<major>` (Debian 12/13, Ubuntu 22.04/24.04, `amd64`/`arm64`) from the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2), or install into an existing Postgres 14 to 19 server from PGXN (`testing` status).
 
 ```sh
-# PGXN
-pgxn install --testing kyber
+# Debian / Ubuntu (.deb from GitHub Releases)
+sudo apt install ./postgresql-18-kyber_0.1.2-1_amd64.deb
 
-# Or Debian / Ubuntu (.deb from GitHub Releases)
-sudo apt install ./postgresql-18-kyber_0.1.1-1_amd64.deb
+# Or PGXN
+pgxn install --testing kyber
 ```
 
 On Postgres 14 to 18, set `wal_level = logical` and restart Postgres (skip this on Postgres 19, which enables it automatically on the first live query), then create the extension as a superuser in each database.
@@ -62,7 +62,7 @@ sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical"
 sudo -u postgres psql -c "CREATE EXTENSION kyber"
 ```
 
-No `shared_preload_libraries` entry is required. To upgrade an existing installation, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`.
+No `shared_preload_libraries` entry is required. To upgrade an existing installation, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. On CloudNativePG, update the `Cluster` extension image (`ghcr.io/reylosql/kyber-cnpg:18-0.1.2` or `:19-0.1.2`), wait for pods to roll, and then update the `Database` extension version.
 
 </Tab>
 <Tab value="From source" id="install-from-source">

@@ -11,7 +11,7 @@ Pick Docker for the fastest local setup, or install the extension into an existi
 
 ### Docker
 
-The multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.1`) extend the official `postgres` image. They come with Kyber installed, `CREATE EXTENSION kyber` run in `POSTGRES_DB`, and `wal_level = logical` enabled on Postgres 14–18:
+The multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.1.2`) extend the official `postgres` image. They come with Kyber installed, `CREATE EXTENSION kyber` run in `POSTGRES_DB`, and `wal_level = logical` enabled on Postgres 14–18:
 
 ```sh
 docker run -d --name kyber -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/reylosql/kyber:18
@@ -21,7 +21,7 @@ docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_leve
 ```
  version 
 ---------
- 0.1.1
+ 0.1.2
 (1 row)
 
  wal_level 
@@ -34,14 +34,14 @@ Connect with `postgres://postgres:postgres@localhost:5432/postgres`. In the step
 
 ### PGXN or `.deb` package
 
-On an existing Postgres 14–19 server, install from PGXN (`0.1.1` has `testing` status) or grab a PGDG `.deb` package (Debian 12/13, Ubuntu 22.04/24.04, `amd64`/`arm64`) from the [v0.1.1 release](https://github.com/reylosql/kyber/releases/tag/v0.1.1):
+On an existing Postgres 14–19 server, grab a PGDG `.deb` package (Debian 12/13, Ubuntu 22.04/24.04, `amd64`/`arm64`) from the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2) or install from PGXN (`testing` status):
 
 ```sh
-# PGXN
-pgxn install --testing kyber
+# Debian / Ubuntu (.deb from GitHub Releases)
+sudo apt install ./postgresql-18-kyber_0.1.2-1_amd64.deb
 
-# Or Debian / Ubuntu (.deb from GitHub Releases)
-sudo apt install ./postgresql-18-kyber_0.1.1-1_amd64.deb
+# Or PGXN
+pgxn install --testing kyber
 ```
 
 Next, enable logical WAL (on Postgres 14–18) and run `CREATE EXTENSION kyber` as shown below.
@@ -85,11 +85,11 @@ sudo -u postgres psql -c "SELECT kyber.version()"
 CREATE EXTENSION
  version 
 ---------
- 0.1.1
+ 0.1.2
 (1 row)
 ```
 
-No preload or extra restart is required. Databases without active live queries run no worker and hold no slot. To upgrade later, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE`.
+No preload or extra restart is required. Databases without active live queries run no worker and hold no slot. To upgrade later, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. For CloudNativePG, use `ghcr.io/reylosql/kyber-cnpg:18-0.1.2` or `:19-0.1.2` — update the `Cluster` extension image and wait for pods to roll before updating the `Database` extension version.
 
 ## A table to watch
 

@@ -1,6 +1,6 @@
 # The client protocol
 
-A live query is a few SQL function calls over any ordinary Postgres connection, so any driver in any language can implement it. This spec targets Kyber `0.1.1`. Here is a full session in `psql` — initial result plus edits from two commits:
+A live query is a few SQL function calls over any ordinary Postgres connection, so any driver in any language can implement it. This spec targets Kyber `0.1.2`. Here is a full session in `psql` — initial result plus edits from two commits:
 
 ```sql
 create table todos (id int primary key, owner text, title text);
