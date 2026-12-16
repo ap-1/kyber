@@ -133,6 +133,30 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     await shows('vandal');
     await shows('vandal6');
 
+    // The live files: the next waits for its turn, the current one arrives as it is written, and what a page that joins
+    // it needs first holds only what came before it. Every reader gets the same bytes.
+    const { now, every } = (await (await fetch(`${url}/api/demo/live`)).json()) as { now: number; every: number };
+    const n = Math.floor(now / every) + 1;
+    const next = await fetch(`${url}/api/demo/live/${n}.bin`);
+    assert.equal(next.headers.get('cache-control'), 'public, max-age=30, no-transform');
+    let written = '';
+    const whole = (async () => {
+      const file = next.body!.getReader();
+      const text = new TextDecoder();
+      for (let part = await file.read(); !part.done; part = await file.read()) written += text.decode(part.value, { stream: true });
+    })();
+    const before = (await (await fetch(`${url}/api/demo/start/${n}.bin`)).json()) as { lastId: number; strokes: Array<{ client: string; points: number[]; ended: boolean }> };
+    assert.deepEqual(before.strokes.map((d) => [d.client, d.points, d.ended]), [['vandal', [10, 20], true], ['vandal6', [10, 20], true]]);
+    await draw('late', '203.0.113.9');
+    await until('what was drawn did not reach the live file as it was written', () => written.includes('"late"') && written.includes('"kind":"status"'));
+    assert.ok(!written.includes('"kind":"end"'), 'the file was held until it ended');
+    await whole;
+    assert.ok(written.endsWith('{"kind":"end"}\n'));
+    assert.equal(await (await fetch(`${url}/api/demo/live/${n}.bin`)).text(), written);
+    const events = written.split('\n').filter((l) => l.includes('"kind":"batch"')).flatMap((l) => (JSON.parse(l) as { events: Array<{ id: number }> }).events);
+    assert.ok(events.length > 0 && events.every((e) => e.id > before.lastId));
+    assert.equal((await fetch(`${url}/api/demo/live/${n + 9}.bin`)).status, 404);
+
     // Blocked by name, by the address they drew from, and, for one this server hasn't heard from, from the first they send.
     const db = postgres(host.url, { max: 1 });
     try {
@@ -153,7 +177,7 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
       await shows('neighbor');
       await shows('neighbor6');
       for (const name of ['vandal', 'reloaded', 'reloaded6', 'unheard2']) assert.ok(!streamed.includes(`"${name}"`), `${name} was drawn`);
-      assert.deepEqual((await db`select distinct client from events order by 1`).map((r) => r.client), ['neighbor', 'neighbor6', 'vandal', 'vandal6']);
+      assert.deepEqual((await db`select distinct client from events order by 1`).map((r) => r.client), ['late', 'neighbor', 'neighbor6', 'vandal', 'vandal6']);
 
       await db`delete from blocks`;
       await new Promise((r) => setTimeout(r, 500));

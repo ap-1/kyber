@@ -189,12 +189,24 @@ interface Row {
   client: string | null;
 }
 
+/** The last 60 s, up to the event `lastId`: the stream's as events, and a live file's as strokes, `points` `x, y, x, y, …`. */
+interface Replay {
+  now: number;
+  lastId: number;
+  events?: Row[];
+  strokes?: Array<{ client: string; color: ColorName; width: number; at: number; points: number[]; ended: boolean }>;
+}
+
 interface Frame {
   kind: 'status' | 'batch' | 'cursors';
   now?: number;
   pg?: string;
   kyber?: string;
   subscribers?: number;
+  /** How often a page should send what it has, in milliseconds: less often when many are drawing. */
+  every?: number;
+  /** How many names the live files have, for pages to share between them. */
+  copies?: number;
   txid?: string;
   /** When each visitor in a batch sent it, for their own round trip. */
   sent?: Record<string, number>;
@@ -207,6 +219,19 @@ interface Frame {
 }
 
 const RECONNECT_MS = 1500;
+/**
+ * How long before a file of the live feed begins a page asks for it, so it is open when the one before ends: each page
+ * at a time of its own in between, as a CDN refuses some of the pages that ask at once for a file it hasn't got yet.
+ */
+const ASK_AHEAD_MS = [1000, 5000] as const;
+/** How many times a page asks again for a file it was refused. */
+const ASK_AGAIN = 8;
+/** The server says something every second, so a feed this quiet has stopped. */
+const QUIET_MS = 5000;
+/** Feeds that may stop before a page follows the stream instead, where something in between holds the files back. */
+const MAX_STOPPED = 2;
+/** A cursors frame this late is from before the page joined the file, and shows where pens no longer are. */
+const STALE_MS = 1000;
 const HIDDEN_GRACE_MS = 30_000;
 /**
  * A page sends what it has about once a frame, on a WebSocket, so its positions reach the server as steadily as they
@@ -440,6 +465,14 @@ class Scene {
     }
   }
 
+  /** Adds a stroke drawn before this page came, which its pen goes on with if it hasn't ended. */
+  add(client: string, { color, width, points, ended }: NonNullable<Replay['strokes']>[number], born: number) {
+    const stroke: Stroke = { color, width, points: [], born, ended };
+    for (let i = 0; i + 1 < points.length; i += 2) stroke.points.push({ x: points[i]!, y: points[i + 1]! });
+    this.strokes.push(stroke);
+    if (!ended) this.pens.set(client, { color, width, stroke });
+  }
+
   /** Drops faded strokes, and says whether any is fading, so the page keeps repainting. */
   prune(now: number): boolean {
     this.strokes = this.strokes.filter((s) => now - s.born < LIFETIME_MS);
@@ -500,10 +533,17 @@ export class SharedCanvas {
   #skews: number[] = [];
   #skew = 0;
   #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false, last: 0, timer: 0 };
+  /** How many names each live file has, and which of them this page asks for, from 0 to 1. */
+  #copies = 1;
+  #copy = Math.random();
+  /** How often this page sends, as the server last asked. */
+  #sendEvery = SOCKET_EVERY_MS;
   #socket?: WebSocket;
   #socketRetry = 0;
   #frame = 0;
   #events?: EventSource;
+  /** Feeds that stopped, one after another. */
+  #stopped = 0;
   #lastId = 0;
   #batchSeq = 0;
   #session?: AbortController;
@@ -628,27 +668,107 @@ export class SharedCanvas {
     };
   }
 
-  /** Fetches the last 60 s, paints it, then streams every commit after the last event it held. */
+  /** Paints the last 60 s, then follows every commit after them. */
   async #connect() {
     const signal = this.#session?.signal;
     if (!signal) return;
     try {
-      const res = await fetch(`${this.#opts.api}/replay`, { signal });
-      if (!res.ok) throw new Error(String(res.status));
-      const doc = (await res.json()) as { now: number; lastId: number; events: Row[] };
-      if (signal.aborted) return;
-      const offset = Date.now() - doc.now;
-      this.#scene = new Scene();
-      for (const r of doc.events) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset);
-      this.#lastId = doc.lastId;
+      const asked = clock();
+      const live = this.#stopped < MAX_STOPPED ? await fetch(`${this.#opts.api}/live`, { signal }) : undefined;
+      if (live?.ok) {
+        const { now, every, copies } = (await live.json()) as { now: number; every: number; copies: number };
+        this.#copies = copies;
+        this.#skews = [(this.#skew = (asked + clock()) / 2 - now)];
+        await this.#follow(Math.floor(this.#serverNow() / every), every, signal);
+        return;
+      }
+      const doc = await this.#askJson<Replay>('replay', signal);
+      this.#skews = [(this.#skew = clock() - doc.now)];
+      this.#start(doc);
+      this.#stream();
     } catch {
       if (!signal.aborted) this.#reconnect();
-      return;
     }
+  }
+
+  /** Fetches from the server, and again shortly if it or what is in front of it is too busy. */
+  async #ask(what: string, signal: AbortSignal): Promise<Response> {
+    for (let again = 0; ; again++) {
+      const res = await fetch(`${this.#opts.api}/${what}`, { signal, cache: 'no-store' });
+      if (res.ok) return res;
+      if (res.status < 500 || again === ASK_AGAIN) throw new Error(String(res.status));
+      await new Promise((resolve) => window.setTimeout(resolve, 200 + Math.random() * 400));
+      signal.throwIfAborted();
+    }
+  }
+
+  async #askJson<T>(what: string, signal: AbortSignal): Promise<T> {
+    const body = (await (await this.#ask(what, signal)).json()) as T;
+    signal.throwIfAborted();
+    return body;
+  }
+
+  /** Paints the 60 s up to where a feed starts. */
+  #start(doc: Replay) {
+    this.#scene = new Scene();
+    for (const r of doc.events ?? []) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew);
+    for (const s of doc.strokes ?? []) this.#scene.add(s.client, s, s.at + this.#skew);
+    this.#lastId = doc.lastId;
     this.#paint();
     this.loaded = true;
     this.#changed();
-    this.#stream();
+  }
+
+  /**
+   * Follows the live feed, files of `every` milliseconds that arrive as the server writes them, each the same for every
+   * page so a CDN can share it. The next is open before one ends, and read only then, so nothing is missed or early.
+   */
+  async #follow(n: number, every: number, signal: AbortSignal) {
+    const ended = new AbortController();
+    const stop = () => ended.abort();
+    signal.addEventListener('abort', stop);
+    let quiet = 0;
+    const heard = () => {
+      clearTimeout(quiet);
+      quiet = window.setTimeout(stop, QUIET_MS);
+    };
+    const open = async (file: number) => (await this.#ask(`live/${file}.bin${this.#copies > 1 ? `?${Math.floor(this.#copy * this.#copies)}` : ''}`, ended.signal)).body!.getReader();
+    const [latest, earliest] = ASK_AHEAD_MS;
+    try {
+      let file = open(n);
+      file.catch(() => {});
+      this.#start(await this.#askJson<Replay>(`start/${n}.bin`, ended.signal));
+      heard();
+      for (;;) {
+        const next = new Promise((resolve) => window.setTimeout(resolve, (n + 1) * every - latest - Math.random() * (earliest - latest) - this.#serverNow())).then(() => open(n + 1));
+        next.catch(() => {});
+        const reader = await file;
+        const text = new TextDecoder();
+        let rest = '';
+        let whole = false;
+        while (!whole) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error('cut short');
+          heard();
+          const lines = (rest + text.decode(value, { stream: true })).split('\n');
+          rest = lines.pop()!;
+          for (const line of lines) {
+            if (line === '{"kind":"end"}') whole = true;
+            else if (line) this.#receive(line);
+          }
+        }
+        this.#stopped = 0;
+        file = next;
+        n++;
+      }
+    } catch (err) {
+      if (!signal.aborted) this.#stopped++;
+      throw err;
+    } finally {
+      clearTimeout(quiet);
+      signal.removeEventListener('abort', stop);
+      stop();
+    }
   }
 
   #stream() {
@@ -658,13 +778,10 @@ export class SharedCanvas {
     es.onmessage = (msg) => {
       if (this.#events === es) this.#receive(msg.data);
     };
-    // The server's own buffer catches a stream up from the last event this page saw, so it reopens from there.
     es.onerror = () => {
       if (this.#events !== es) return;
       es.close();
       this.#events = undefined;
-      this.status = { state: 'offline' };
-      this.#changed();
       this.#reconnect();
     };
   }
@@ -672,7 +789,9 @@ export class SharedCanvas {
   #reconnect() {
     if (!this.#session) return;
     clearTimeout(this.#retry);
-    this.#retry = window.setTimeout(() => (this.loaded ? this.#stream() : void this.#connect()), RECONNECT_MS);
+    this.status = { state: 'offline' };
+    this.#changed();
+    this.#retry = window.setTimeout(() => void this.#connect(), RECONNECT_MS);
   }
 
   /** Other visitors' cursors, where playback has got to. */
@@ -803,14 +922,15 @@ export class SharedCanvas {
       return;
     }
     // The server's clock, for how old each row already is.
-    const offset = typeof f.now === 'number' ? clock() - f.now : 0;
     if (typeof f.now === 'number') {
-      this.#skews.push(offset);
+      this.#skews.push(clock() - f.now);
       if (this.#skews.length > 40) this.#skews.shift();
       this.#skew = Math.min(...this.#skews);
     }
     if (f.kind === 'status') {
       this.status = { state: 'live', pg: f.pg, kyber: f.kyber, subscribers: f.subscribers };
+      if (f.every) this.#sendEvery = f.every;
+      if (f.copies) this.#copies = f.copies;
     } else if (f.kind === 'batch' && f.events) {
       const sentAt = f.sent?.[this.#clientId];
       const batchId = ++this.#batchSeq;
@@ -833,12 +953,13 @@ export class SharedCanvas {
         });
         // This page drew its own strokes as it sent them; another visitor's plays on their pen's clock, if it says.
         if (mine && r.type !== 'canvas_cleared') continue;
-        const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset, r.t);
+        const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew, r.t);
         if (started && r.client && r.t !== undefined) started.peer = r.client;
       }
       if (this.log.length > MAX_LOG) this.log = this.log.slice(-MAX_LOG);
       this.#repaint();
     } else if (f.kind === 'cursors' && f.cursors) {
+      if (this.#serverNow() - f.now! > STALE_MS) return;
       const seen = Date.now();
       for (const [id, x, y, color, width, drawing, got, t, trail] of f.cursors) {
         if (id === this.#clientId) continue;
@@ -908,7 +1029,7 @@ export class SharedCanvas {
     const o = this.#out;
     if (o.sending || o.queue.length === 0 || o.timer) return;
     const socket = this.#socket?.readyState === WebSocket.OPEN ? this.#socket : undefined;
-    const wait = o.last + (socket ? SOCKET_EVERY_MS : SEND_EVERY_MS) - Date.now();
+    const wait = o.last + (socket ? this.#sendEvery : Math.max(SEND_EVERY_MS, this.#sendEvery)) - Date.now();
     if (wait > 0) {
       o.timer = window.setTimeout(() => {
         o.timer = 0;

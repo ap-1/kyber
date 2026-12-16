@@ -70,7 +70,7 @@ Nobody else sees anything they draw, even after a reload, since the block covers
 
 | File | What it does |
 | --- | --- |
-| `server.ts` | Flushes visitor cursors to `cursors` and finished strokes to `strokes` in one statement every 50 ms. Watches both tables with live queries and streams every commit to connected pages. |
+| `server.ts` | Flushes visitor cursors to `cursors` and finished strokes to `strokes` in one statement every 50 ms. Watches both tables with live queries and writes every commit to a feed that pages read. |
 | `src/canvas.ts` | Renders incoming events onto a `<canvas>` and streams this visitor's own pointer samples. |
 | `src/main.ts` | Page UI: color palette, stroke widths, peer cursors, and <kbd>D</kbd> to draw. |
 | `src/world.ts` | Shared validation rules for bounds, colors, and stroke widths. |
@@ -78,8 +78,10 @@ Nobody else sees anything they draw, even after a reload, since the block covers
 Key implementation details:
 
 - **Centered coordinates.** Points are stored as pixel offsets from the canvas center, so wider screens simply reveal more of the canvas.
-- **Replay then stream.** New visitors fetch the last 60 seconds from `/api/demo/replay`, then stream live updates from the last event onward. Strokes fade out after 60 seconds and are deleted a few seconds later.
-- **Smooth cursor playback.** Each `cursors` commit carries every sampled pointer point and its client timestamp. Other browsers play strokes back on that clock, slightly behind real time, so lines animate smoothly.
+- **A feed in files.** Pages read live updates from `/api/demo/live/<n>.bin`, ten seconds each, as the server writes them. Every page gets the same bytes, so a CDN can send one copy to many viewers. New visitors start from `/api/demo/start/<n>.bin`, the 60 seconds of strokes before that file.
+- **Fading strokes.** Strokes fade out after 60 seconds and are deleted a few seconds later.
+- **Smooth cursor playback.** Each `cursors` commit carries the pointer's last 300 ms of samples and their client timestamps. Other browsers play strokes back on that clock, slightly behind real time, so lines animate smoothly.
+- **Busy canvases.** Pages see up to 64 hovering cursors, plus everyone drawing. Past 50 moving visitors, pages send less often. Each sample keeps its timestamp, so playback stays smooth.
 - **Unlogged cursor state.** The `cursors` table is unlogged to skip WAL writes; `kyber.track` lets live queries watch it anyway.
 
 To deploy, build the frontend and bundled server, then run the server under a restarting supervisor:
@@ -89,4 +91,11 @@ nub run build
 node dist-server/server.js
 ```
 
-The server exits on unrecoverable errors. Connected browsers reconnect automatically and replay the last 60 seconds.
+By default, a live query may use 10% of its Kyber worker's time, which delays cursors as more people join. On a Postgres that only runs Draw, lift that limit:
+
+```sql
+alter system set kyber.rerun_max_share = 100;
+select pg_reload_conf();
+```
+
+Set it on the standby as well if live queries run there. The server exits on unrecoverable errors. Connected browsers reconnect automatically and replay the last 60 seconds.
