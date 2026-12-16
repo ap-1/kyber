@@ -1,4 +1,5 @@
 import './global.css';
+import { Analytics } from '@vercel/analytics/react';
 import { DocsErrorBoundary } from 'docs-kit/components';
 import { DocsDocument } from 'docs-kit/document';
 import type { ReactNode } from 'react';
@@ -59,7 +60,12 @@ export function Layout({ children }: { children: ReactNode }) {
 }
 
 export default function App() {
-  return <Outlet />;
+  return (
+    <>
+      <Outlet />
+      <Analytics />
+    </>
+  );
 }
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {

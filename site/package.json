@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@react-router/node": "8.5.0",
+    "@vercel/analytics": "^2.0.1",
     "docs-kit": "link:./docs-kit",
     "fumadocs-core": "16.15.1",
     "fumadocs-mdx": "15.3.1",
