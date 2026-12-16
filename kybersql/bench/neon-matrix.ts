@@ -323,7 +323,7 @@ const log = (data: unknown) => console.log(JSON.stringify(data));
 const server = async () => JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s);
 const metrics = ["reruns", "families", "deltas", "probes", "probation_passes", "delta_breaks", "run_ms", "probe_ms"];
 const diff = (a: Record<string, number>, b: Record<string, number>) =>
-  Object.fromEntries(metrics.map(k => [k, +(b[k]! - a[k]!).toFixed(3)]));
+  Object.fromEntries(metrics.filter(k => k !== "probation_passes" || k in b).map(k => [k, +(b[k]! - a[k]!).toFixed(3)]));
 const pct = (xs: number[], p: number) => +xs.slice().sort((a, b) => a - b)[Math.floor(xs.length * p)]!.toFixed(3);
 
 // Only the subscriber goes through the relay. Bytes include protocol overhead and sync replies.
@@ -470,7 +470,7 @@ try {
   }
   if (want("s12_invariant")) await invariant();
   const end = await server();
-  assert.equal(end.probation_failures, 0);
+  if ("probation_failures" in end) assert.equal(end.probation_failures, 0);
   assert.equal(end.delta_mismatches, 0);
 } finally {
   await Promise.all([setup.end(), db.end(), subscriber.end()]);

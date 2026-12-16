@@ -6,8 +6,8 @@
 //   KYBER_BENCH_PG=postgres://… node bench/large-result.ts
 //
 // KYBER_BENCH_PG names a database on a server with kyber created and preloaded, and no other live
-// queries; its `large_result` table is its own. A statement's first kyber.delta_probation changes
-// (64) are both probed and run, so the bench writes past them before it measures. LARGE_SIZES the sizes (1000,10000,100000),
+// queries; its `large_result` table is its own. On a test build the bench writes past any
+// probation before it measures. LARGE_SIZES the sizes (1000,10000,100000),
 // LARGE_WRITES the commits of each kind (100), LARGE_CLIENT `class` (the default) or `compat`, and
 // LARGE_KEY `option` (the default, a `key` function), `none` (each row's content).
 import assert from "node:assert/strict";
@@ -50,7 +50,7 @@ for (const n of sizes) {
   const sql = client === "compat" ? postgres(url, { max: 2, connection }) : new Postgres(url, { max: 2, connection });
   const live = client === "compat" ? await (sql as ReturnType<typeof postgres>).watch(text, options as never) : await (sql as Postgres).watch<Row>(text, [], options as never);
   await (live as { sync(o?: { timeout: number }): Promise<void> }).sync({ timeout: 600_000 });
-  const [{ probation }] = (await admin.query<{ probation: number }>("select current_setting('kyber.delta_probation')::int as probation")) as [{ probation: number }];
+  const [{ probation }] = (await admin.query<{ probation: number }>("select coalesce((select setting::int from pg_settings where name = 'kyber.delta_probation'), 0) as probation")) as [{ probation: number }];
   for (let i = 0; i <= probation; i++) {
     await admin.query(`update large_result set val = val + 1 where id = ${1 + ((i * 31) % n)}`);
     await (live as { sync(): Promise<void> }).sync();

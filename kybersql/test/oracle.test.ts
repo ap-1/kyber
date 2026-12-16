@@ -191,7 +191,7 @@ describe("the live oracle, the delta path", { skip }, () => {
       await drop();
       await admin.query("create database kyber_test_delta_oracle template template0");
       // Each statement's first two changes are run as well as probed, each held against the other; the rest take the path alone.
-      await admin.query("alter database kyber_test_delta_oracle set kyber.delta_probation = 2");
+      if (await probationBuilt(admin)) await admin.query("alter database kyber_test_delta_oracle set kyber.delta_probation = 2");
       await sql.query("create extension kyber");
       await sql.query(`create table items (id int primary key, owner int not null, rank int, title text collate "C", at timestamptz, flag bool not null default false, big text)`);
       await sql.query("alter table items alter big set storage external");
@@ -490,10 +490,12 @@ describe("the live oracle, the delta path", { skip }, () => {
         if (round % 3 === 0) await sql.query("analyze items");
       }
       const state = await server();
-      t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${state.probation_passes} changes through probation, ${checked} states checked`);
+      t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${state.probation_passes ?? 0} changes through probation, ${checked} states checked`);
       assert.ok(state.deltas > state.reruns, `the writes went through the delta path: ${state.deltas} deltas, ${state.reruns} reruns`);
-      if (await probationBuilt(admin)) assert.ok(state.probation_passes > 0, "changes went through probation, where a build has it");
-      assert.equal(state.probation_failures, 0, "and every one agreed with its run");
+      if (await probationBuilt(admin)) {
+        assert.ok(state.probation_passes > 0, "changes went through probation");
+        assert.equal(state.probation_failures, 0, "and every one agreed with its run");
+      }
       assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0), "no repair");
       await Promise.all(lives.map((l) => l.close()));
     });

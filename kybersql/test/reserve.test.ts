@@ -493,7 +493,7 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
     const probation = await probationBuilt(admin);
     const t = await table();
     const text = `select id, k, v from ${t} order by k, id limit 200`;
-    await admin.query(`alter database ${name} set kyber.delta_probation = 64`);
+    if (probation) await admin.query(`alter database ${name} set kyber.delta_probation = 64`);
     await restartWorker(admin, name);
     try {
       const live = await sql.watch<Row>(text, [], { key: (r) => r.id });
@@ -504,11 +504,11 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
         await sameAsRun(live.data, sql, text, `row ${id} left`);
       }
       const b = await server();
-      assert.equal(b.probation_failures - a.probation_failures, 0, "every fill agreed with its run");
+      assert.equal(b.probation_failures, a.probation_failures, "every fill agreed with its run");
       if (probation && !ring) assert.ok(b.probation_passes - a.probation_passes >= 19, `the fills were held to runs: ${b.probation_passes - a.probation_passes} passes`);
       await live.close();
     } finally {
-      await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
+      if (probation) await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
       await restartWorker(admin, name);
     }
   });

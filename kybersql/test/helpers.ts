@@ -22,7 +22,7 @@ export async function liveSkip(url: string | undefined): Promise<string | false>
 }
 
 /**
- * Whether the server's kyber has probation, a test's oracle that a build for tests (-DKYBER_FAULTS) and one with assertions compile in. A release build accepts kyber.delta_probation and does nothing with it.
+ * Whether this build should have probation, independently of the setting and counters under test.
  */
 export async function probationBuilt(admin: Postgres): Promise<boolean> {
   const [row] = (await admin.query<{ faults: string | null; asserts: string }>("select current_setting('kyber.delta_faults', true) as faults, current_setting('debug_assertions') as asserts")) as [{ faults: string | null; asserts: string }];

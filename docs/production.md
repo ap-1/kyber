@@ -328,47 +328,69 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 
 ```json
 {
-    "epoch": 847583398177892,
+    "gear": 1,
+    "epoch": 850767036089345,
+    "folds": 0,
     "plans": 1,
+    "turns": 3,
     "checks": 1,
     "coarse": 0,
-    "deltas": 0,
-    "memory": 2723672,
+    "deltas": 1,
+    "memory": 2603072,
     "probes": 1,
-    "reruns": 2,
-    "scrubs": 0,
-    "worker": 170,
-    "batches": 2,
+    "reruns": 1,
+    "run_ms": 1.503,
+    "scrubs": 1,
+    "worker": 44724,
+    "batches": 3,
     "enabled": true,
     "queries": 1,
     "standby": false,
-    "decoding": 49024,
+    "decoding": 32640,
     "families": 0,
     "off_path": 0,
+    "probe_ms": 0.113,
     "recycles": 0,
     "conflicts": 0,
     "evictions": 0,
+    "gap_waits": 0,
     "preloaded": false,
-    "processed": "0/1C7EA40",
-    "max_memory": 67108864,
+    "processed": "0/1871E78",
+    "core_hooks": false,
+    "maintained": 0,
+    "max_memory": 4294967296,
+    "delta_rests": 0,
+    "pass_gap_ms": 0,
+    "run_wait_ms": 7.494,
+    "whole_folds": 0,
     "delta_breaks": 0,
-    "delta_checks": 0,
+    "delta_checks": 1,
     "last_recycle": null,
+    "member_seeds": 0,
+    "replay_waits": 0,
     "delta_queries": 1,
+    "delta_returns": 0,
+    "family_probes": 0,
+    "parallel_runs": 0,
+    "probe_wait_ms": 1.016,
+    "replay_misses": 0,
     "request_bytes": 0,
     "subscriptions": 1,
     "coarse_queries": [
     ],
     "family_queries": 0,
+    "classifications": 2,
     "delta_mismatches": 0,
-    "probation_passes": 1,
+    "delta_rest_holds": 0,
     "undelivered_bytes": 0,
-    "probation_failures": 0,
-    "delta_revalidations": 0
+    "delta_revalidations": 0,
+    "off_path_statements": [
+    ],
+    "family_probe_queries": 0
 }
 ```
 
-Later fields added after this capture include `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `off_path_statements`, `pass_gap_ms`, `gap_waits`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `parallel_runs`, `replay_waits`, and `replay_misses`.
+Upgrading from v0.1.x? Remove `kyber.delta_probation` from the server settings and `probation_passes` and `probation_failures` from monitoring. Only test builds expose them in v0.2.0.
 
 Key fields to monitor:
 
@@ -379,7 +401,7 @@ Key fields to monitor:
 | `memory`, `max_memory` | Current worker memory vs. `kyber.max_worker_memory`, in bytes. |
 | `coarse`, `coarse_queries` | Count and commonest statements of queries that scanned a whole table (like the quickstart query without an index on `owner`). |
 | `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
-| `delta_mismatches`, `off_path` | Delta results that differed from a full run, and statements removed from the delta path. Both should stay `0`. (`probation_passes` and `probation_failures` are deprecated and removed in 0.2.0.) |
+| `delta_mismatches`, `off_path` | Delta results that differed from a full run, and statements removed from the delta path. Both should stay `0`. |
 | `recycles`, `last_recycle` | How often and when the worker restarted itself to reclaim permanent Postgres cache memory. |
 | `parallel_runs` | Full runs that launched parallel workers ([runs in parallel](design.md#runs-in-parallel)), sharing `max_parallel_workers` and `max_worker_processes` with normal clients. |
 | `batches`, `turns` | Batches processed and transactions used (one per batch on a primary; extra turns on a standby after runs calling user-defined functions). |

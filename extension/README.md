@@ -79,7 +79,6 @@ Worker settings for the delta path and batching (set via `ALTER DATABASE … SET
 | `kyber.delta_members` | `100000` (`0` = none) | Max row-to-group (or join/sublink column) entries cached per query when a table's replica identity is neither `FULL` nor covers those columns. Exceeding it falls back to a full run on update/delete. |
 | `kyber.delta_check_seconds` | `60` (`0` = never) | Interval for verifying modified delta queries against a full run; mismatches log, increment counters, repair clients, and disable delta for that statement until restart. |
 | `kyber.delta_scrub_share` | `2`% (`0` = none) | Idle worker time spent running early verification checks on queries taking under 50 ms. Until checked, clients hold the delta-built state. |
-| `kyber.delta_probation` | deprecated | No-op in release builds; removed in 0.2.0. |
 | `kyber.throttle` | `0` (none) | Max delivery rate of live queries subscribed under it: once per tick of this length, up to `60s`. Any role can set it, for a session or in `kyber.subscribe`'s `settings`. |
 | `kyber.pass_gap_ms` | `-1` (auto) | Max wait after a pass to batch incoming commits (when ≥2 commits arrive within the gap). `-1` adapts automatically (`5 ms` when worker CPU ≥20% and passes batch ≥2 commits, halving CPU; `0 ms` below 8% or on 1-commit passes). `0` never waits. Active value appears as `pass_gap_ms` in `kyber.server()`. |
 
@@ -248,7 +247,7 @@ Because the worker's logical slot is temporary, nothing outlives a stopped serve
 | **Queries & runs** | `queries`, `subscriptions`, `reruns`, `parallel_runs`, `batches`, `turns`, `pass_gap_ms`, `gap_waits`, `families`, `family_queries`, `plans`, `checks` |
 | **Memory & delivery** | `memory`, `max_memory`, `decoding`, `undelivered_bytes`, `request_bytes`, `evictions`, `recycles`, `last_recycle` |
 | **Standby & coarse scans** | `conflicts`, `replay_waits`, `replay_misses`, `coarse`, `coarse_queries` (statement + tables, redacted per `pg_stat_activity` rules) |
-| **Delta path** | `deltas`, `probes`, `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `delta_queries`, `delta_breaks`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `delta_revalidations`, `classifications`, `delta_checks`, `delta_mismatches`, `scrubs`, `off_path`, `off_path_statements` (latest 8 with `why`), `probation_passes`/`probation_failures` (deprecated, gone in 0.2.0) |
+| **Delta path** | `deltas`, `probes`, `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `delta_queries`, `delta_breaks`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `delta_revalidations`, `classifications`, `delta_checks`, `delta_mismatches`, `scrubs`, `off_path`, `off_path_statements` (latest 8 with `why`) |
 | **Aggregates** | `maintained` (group rows from kept states), `folds` (groups re-read), `whole_folds` (full-group reads), `member_seeds` (row-to-group maps built) |
 | **Preloaded subsystems** | `loss_windows` (`commits`, `flushes`, `flusher`), `expiry` (`sweeper`, `swept`), `coalesced` (`waiting`, `written`, `dropped`), `tracked` (`waiting`, `queued`, `whole`) |
 

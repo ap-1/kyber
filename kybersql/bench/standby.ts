@@ -96,7 +96,7 @@ for (const count of counts) {
     const spent = cpu(start.worker) - t;
     const end = await state();
     assert.equal(start.epoch, end.epoch);
-    assert.equal(end.probation_failures, 0);
+    if ("probation_failures" in end) assert.equal(end.probation_failures, 0);
     assert.equal(end.delta_mismatches, 0);
     assert.ok(lives.every((l) => l.repairCount === 0));
     first.sort((a, b) => a - b);

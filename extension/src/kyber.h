@@ -62,12 +62,10 @@ extern int kyber_rerun_warn_after;
 extern int kyber_rerun_delay_warn_after;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
-extern int kyber_delta_probation;
-/*
- * Probation, a test's oracle: a classification's first kyber.delta_probation changes probed and run both, at one snapshot, the run's result delivered and the two held against each other. Compiled into a build for tests (-DKYBER_FAULTS) and one with assertions, as the crash hunt's is. A release build has none: the setting is accepted there and does nothing, and kyber.server()'s probation_passes and probation_failures stay 0, until 0.2.0 removes them.
- */
+/* Test builds probe and run a classification's first changes at one snapshot, compare the two and deliver the run. */
 #if defined(KYBER_FAULTS) || defined(USE_ASSERT_CHECKING)
 #define KYBER_PROBATION
+extern int kyber_delta_probation;
 #endif
 /* kyber.delta_aggregates: whether an aggregate statement takes the delta path, by its groups' probes or by states kept for them. */
 #define KYBER_AGGREGATES_OFF 0

@@ -78,7 +78,7 @@ for (const shape of shapes) {
   for (let t = 0; t < (shape.many ? tenants : 1); t++) lives.push((await sql.watch(shape.text, shape.params(shape.many ? t : 3) as never)) as Live);
   const watched = shape.many ? lives[3]! : lives[0]!;
   const fresh = () => sql.query(shape.text, shape.params(3) as never);
-  // The statement's first changes run as well as apply (kyber.delta_probation), and under a replica identity that logs no old row the first update runs once and fills the map of rows to groups: neither is the steady state.
+  // Write past any probation on a test build and measure the steady state.
   for (let i = 0; i < 150; i++) {
     await sql.query(`update items set val = val + 1, price = price + 0.25 where id = ${i % 2 ? 3 : 3 + other}`);
     for (const live of lives) await live.sync({ timeout: 30_000 });
@@ -108,7 +108,7 @@ for (const shape of shapes) {
   for (let i = 0; i < 500 && (await server()).queries > 0; i++) await sleep(10);
 }
 const end = await server();
-console.log(`\ndelta_mismatches ${end.delta_mismatches}, probation_failures ${end.probation_failures}`);
+console.log(`\ndelta_mismatches ${end.delta_mismatches}` + ("probation_failures" in end ? `, probation_failures ${end.probation_failures}` : ""));
 if (args.out) writeFileSync(args.out, JSON.stringify(report, null, 2));
 await sql.end();
 await drop();

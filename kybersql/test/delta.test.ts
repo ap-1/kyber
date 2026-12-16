@@ -32,7 +32,7 @@ describe("the delta path", { skip }, () => {
     // The worker this database starts holds its results against runs each second.
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
     // What these tests count is the path's own: no change is run on probation but where a test asks for it.
-    await sql.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+    if (await probationBuilt(admin)) await sql.query("alter database kyber_test_delta set kyber.delta_probation = 0");
     // Nor checked in spare time, but where a test asks: a check that meets an invalidation sends its query to a run, which a test counting costs would count.
     await sql.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
     // A query waits three times what a turn took, not nine: what a turn takes is wall-clock time, which a loaded machine multiplies, and these tests wait out each charge.
@@ -49,6 +49,15 @@ describe("the delta path", { skip }, () => {
     } finally {
       await admin.end();
     }
+  });
+
+  test("only fault and assertion builds expose the probation setting and counters", async () => {
+    const expected = await probationBuilt(admin);
+    const settings = await admin.query("select 1 from pg_settings where name = 'kyber.delta_probation'");
+    assert.equal(settings.length, expected ? 1 : 0);
+    const state = await server();
+    assert.equal("probation_passes" in state, expected);
+    assert.equal("probation_failures" in state, expected);
   });
 
   /**
@@ -1678,7 +1687,7 @@ describe("the delta path", { skip }, () => {
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     // The worker reads the settings when it starts: where a build has probation, a classification's first four changes on it, and four again when its queries come back.
     const probation = await probationBuilt(admin);
-    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 4");
+    if (probation) await admin.query("alter database kyber_test_delta set kyber.delta_probation = 4");
     await restart();
     try {
       const lives = await Promise.all([25, 26].map((owner) => sql.watch<{ id: number }>(text, [owner], { key: (r) => r.id })));
@@ -1703,7 +1712,7 @@ describe("the delta path", { skip }, () => {
         const { a, b } = await write(`update ${t} set n = n + 1 where owner in (25, 26)`, `whole write ${++i}`);
         rested = b.delta_rests > a.delta_rests;
         unheld = b.delta_rest_holds > a.delta_rest_holds ? 0 : unheld + 1;
-        const counts = `${b.deltas - first.deltas} deltas, ${b.reruns - first.reruns} runs, ${b.delta_breaks - first.delta_breaks} breaks, ${b.delta_rest_holds - first.delta_rest_holds} turns held by the cost of a run, ${b.probation_passes - first.probation_passes} probation passes`;
+        const counts = `${b.deltas - first.deltas} deltas, ${b.reruns - first.reruns} runs, ${b.delta_breaks - first.delta_breaks} breaks, ${b.delta_rest_holds - first.delta_rest_holds} turns held by the cost of a run, ${probation ? b.probation_passes - first.probation_passes : 0} probation passes`;
         assert.ok(rested || unheld < 40, `rested within 40 writes with no turn held: ${counts}`);
         if (rested) assert.equal(b.delta_rests - a.delta_rests, 1, "one statement rested");
         else if (i >= 80) {
@@ -1734,15 +1743,15 @@ describe("the delta path", { skip }, () => {
         const owner = [25, 26][j % 2]!;
         const { a, b } = await write(`update ${t} set title = 'q${j}' where id = ${owner + 40 * (j % 50)}`, `partial write back ${j + 1}`);
         if (b.deltas > a.deltas) probed++;
-        assert.ok(j < 16, `on the path again within 16 writes: ${b.probation_passes - rejoined.probation_passes} probation passes`);
+        assert.ok(j < 16, `on the path again within 16 writes: ${probation ? b.probation_passes - rejoined.probation_passes : 0} probation passes`);
       }
       const last = await server();
       assert.equal(last.delta_queries, on, "both queries are on the path");
-      assert.deepEqual([last.probation_passes - rejoined.probation_passes, last.probation_failures - rejoined.probation_failures], [probation ? 4 : 0, 0], "four changes on probation where a build has it, each agreed with its run");
+      if (probation) assert.deepEqual([last.probation_passes - rejoined.probation_passes, last.probation_failures - rejoined.probation_failures], [4, 0], "four changes on probation, each agreed with its run");
       for (const l of lives) assert.equal(l.repairCount, 0, "no repair");
       await Promise.all(lives.map((l) => l.close()));
     } finally {
-      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      if (probation) await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
       await restart();
     }
   });

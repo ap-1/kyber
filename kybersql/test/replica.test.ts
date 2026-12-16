@@ -507,7 +507,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const after = await server(standby);
     if (await probationBuilt(standby)) assert.ok(after.probation_passes > before.probation_passes);
     assert.ok(after.deltas > before.deltas);
-    assert.equal(after.probation_failures, 0);
+    assert.equal(after.probation_failures, (await probationBuilt(standby)) ? 0 : undefined);
     assert.equal(after.delta_mismatches, 0);
     assert.equal(live.repairCount, 0);
     await sameAsRun(live.data, sql, text, [3]);
@@ -596,7 +596,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const after = await server(standby);
     assert.ok(after.deltas > before.deltas, "changes applied without a run");
     if (identity === "default") assert.ok(after.member_seeds > before.member_seeds, "a map of rows to groups made on the standby");
-    assert.equal(after.probation_failures, 0);
+    assert.equal(after.probation_failures, (await probationBuilt(standby)) ? 0 : undefined);
     assert.equal(after.delta_mismatches, 0);
     assert.equal(live.repairCount, 0);
     await live.close();
@@ -629,7 +629,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const after = await server(standby);
     assert.ok(after.deltas > before.deltas, "changes applied without a run");
     assert.ok(after.member_seeds > before.member_seeds, "a map of the sublink's table made on the standby");
-    assert.equal(after.probation_failures, 0);
+    assert.equal(after.probation_failures, (await probationBuilt(standby)) ? 0 : undefined);
     assert.equal(after.delta_mismatches, 0);
     assert.equal(live.repairCount, 0);
     await live.close();
