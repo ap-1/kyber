@@ -28,6 +28,7 @@ fn usage() -> &'static str {
        --recycle-after <N>    Recycle each executor connection after N queries (default: 5000)\n\
        --mode <mode>          Change feed mode: auto, ring, or logical (default: auto)\n\
        -h, --help             Show this help message\n\
+       -V, --version          Show the version\n\
      \n\
      Every client signs in as a Postgres user of the --pg database, and Postgres checks its password.\n\
      The proxy takes passwords in the clear and has no TLS, so it listens on a loopback address only."
@@ -45,6 +46,10 @@ fn parse_args() -> Result<Config, String> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{}", usage());
+                process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("kyber-proxy {}", env!("CARGO_PKG_VERSION"));
                 process::exit(0);
             }
             "--pg" => {
