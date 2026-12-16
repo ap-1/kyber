@@ -388,7 +388,7 @@ const db = liveQueries(new Kysely<Database>({ dialect: new PostgresJSDialect({ p
 await using latest = await sql.watch(live(db.selectFrom("todos").select(["id", "listId"]).orderBy("id", "desc").limit(10)));
 ```
 
-Optional peer versions: `drizzle-orm` 0.45 and `kysely` 0.28.17–0.29. Unsupported forms fail with an explicit error:
+Optional peers: `drizzle-orm` 0.45.2–0.45.x or 1.0 release candidates, and `kysely` 0.28.17–0.29. You can install kybersql alongside a Drizzle 1.0 RC, but `kybersql/drizzle` still requires 0.45.
 
 | | Watched | Refused |
 | --- | --- | --- |

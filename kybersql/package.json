@@ -60,7 +60,7 @@
   },
   "peerDependencies": {
     "@types/node": ">=18.18.0",
-    "drizzle-orm": ">=0.45.2 <0.46",
+    "drizzle-orm": ">=0.45.2 <0.46 || >=1.0.0-rc.0 <1.0.0",
     "effect": ">=4.2.1 <5",
     "kysely": ">=0.28.17 <0.30"
   },
