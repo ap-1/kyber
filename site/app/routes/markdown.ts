@@ -76,8 +76,47 @@ function transformLinkCards(source: string): string {
     });
 }
 
+function transformCompareBlocks(source: string): string {
+  const cleanCell = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const withTables = source.replace(
+    /<Compare\b[\s\S]*?columns=\{\[([\s\S]*?)\]\}\s*>([\s\S]*?)<\/Compare>/g,
+    (_, colsRaw: string, body: string) => {
+      const cols = [...colsRaw.matchAll(/name:\s*['"]([^'"]+)['"]/g)].map((m) => m[1]!);
+      if (cols.length === 0) return body;
+      const lines = [
+        `| Question | ${cols.join(' | ')} |`,
+        `| --- | ${cols.map(() => '---').join(' | ')} |`,
+      ];
+      for (const row of body.matchAll(/<CompareRow\b[^>]*label="([^"]+)"[^>]*>([\s\S]*?)<\/CompareRow>/g)) {
+        const label = row[1]!;
+        const cells: string[] = [];
+        for (const cell of row[2]!.matchAll(/<CompareCell\b([^>]*)>([\s\S]*?)<\/CompareCell>/g)) {
+          const lead = /lead="([^"]+)"/.exec(cell[1] ?? '')?.[1];
+          const text = cleanCell(cell[2] ?? '');
+          cells.push(lead && text ? `**${lead}.** ${text}` : lead ? `**${lead}**` : text);
+        }
+        lines.push(`| ${label} | ${cells.join(' | ')} |`);
+      }
+      return lines.join('\n');
+    },
+  );
+  return withTables.replace(/<CompareList>\s*([\s\S]*?)\s*<\/CompareList>/g, (_, body: string) => {
+    const items: string[] = [];
+    for (const entry of body.matchAll(/<CompareEntry\b([^>]*)>([\s\S]*?)<\/CompareEntry>/g)) {
+      const attrs = entry[1] ?? '';
+      const name = /name="([^"]+)"/.exec(attrs)?.[1] ?? '';
+      const href = /href="([^"]+)"/.exec(attrs)?.[1];
+      const meta = /meta="([^"]+)"/.exec(attrs)?.[1];
+      const text = cleanCell(entry[2] ?? '');
+      const title = href ? `[${name}](${href})` : name;
+      items.push(meta ? `- **${title}** (${meta}): ${text}` : `- **${title}:** ${text}`);
+    }
+    return items.join('\n');
+  });
+}
+
 export function transformDocSource(source: string, slug: string): string {
-  let out = transformLinkCards(source);
+  let out = transformCompareBlocks(transformLinkCards(source));
   for (const [tag, md] of Object.entries(WHITEPAPER_BLOCKS)) {
     out = out.replaceAll(tag, md);
   }

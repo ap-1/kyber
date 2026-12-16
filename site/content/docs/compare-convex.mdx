@@ -10,15 +10,61 @@ description: Compare Convex's reactive TypeScript backend-as-a-service with Kybe
 
 Convex bundles the database, runtime, and client SDK; Kyber stays inside Postgres:
 
-| Dimension | Convex | Kyber |
-| --- | --- | --- |
-| Database | Convex's own document-relational database (SQLite/PG-backed when self-hosted) | Standard Postgres 14–19 |
-| Query model | Reactive TypeScript functions | Any deterministic Postgres `SELECT` |
-| Access control | Written in TypeScript query/mutation functions | Postgres roles and row-level security (`sql.as()`) |
-| Client integration | Built-in React/browser hooks, auth, cron jobs, file storage, actions | Server-side Postgres driver (`kybersql`); your app owns browser transport |
-| Wire protocol | Full JSON snapshot over WebSocket `permessage-deflate` | Row-level diffs (`added`, `changed`, `removed`) over Postgres TCP/TLS |
-| Ecosystem & extensions | Convex components and TypeScript runtime | Full Postgres ecosystem (PostGIS, pgvector, SQL tooling, ORMs, BI tools) |
-| Hosting | Managed multi-AZ Convex Cloud or self-hosted backend | Any vanilla Postgres 14–19 you control or Docker (`ghcr.io/reylosql/kyber:18`) |
+<Compare
+  columns={[
+    { name: 'Convex', sub: 'Integrated reactive BaaS' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="What database does it use?">
+    <CompareCell lead="Convex's own document-relational store">
+      Proprietary storage engine (SQLite- or Postgres-backed when self-hosted) with Convex components.
+    </CompareCell>
+    <CompareCell lead="Standard Postgres 14–19">
+      Keeps your Postgres tables, constraints, `PostGIS`, `pgvector`, SQL tooling, ORMs, and BI tools.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How do you write live queries?">
+    <CompareCell lead="Reactive TypeScript functions">
+      Queries and mutations run in Convex's TypeScript runtime against its storage API.
+    </CompareCell>
+    <CompareCell lead="Any deterministic Postgres SELECT">
+      Standard SQL queries tracked by Postgres's own planner and executor.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Inside TypeScript functions">
+      Auth checks live directly in your Convex query and mutation handlers.
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Enforced inside Postgres via `sql.as()`, with no parallel authorization layer to maintain.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What comes in the box for the frontend?">
+    <CompareCell lead="Full-stack SDK and platform">
+      Built-in React/browser hooks, auth, scheduled jobs, file storage, and actions over WebSockets.
+    </CompareCell>
+    <CompareCell lead="Server-side Postgres driver">
+      Streams typed row diffs (`added`, `changed`, `removed`) over Postgres TCP/TLS; your app owns browser transport.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What travels over the wire on each update?">
+    <CompareCell lead="Full JSON snapshot">
+      Re-sends the serialized query result over compressed WebSockets (`permessage-deflate`).
+    </CompareCell>
+    <CompareCell lead="Row-level diffs">
+      Sends only changed rows regardless of result size.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Where can you run it?">
+    <CompareCell lead="Convex Cloud or self-hosted">
+      Managed multi-AZ Convex Cloud or the open-source self-hosted backend.
+    </CompareCell>
+    <CompareCell lead="Any Postgres 14–19 you control">
+      Self-hosted Postgres, Docker (`ghcr.io/reylosql/kyber:18`), Kubernetes, or a physical standby.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 ## Query model
 

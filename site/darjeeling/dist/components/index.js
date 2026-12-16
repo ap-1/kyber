@@ -2,6 +2,7 @@ export { Accordion, Accordions } from './accordion';
 export { AgentPrompt } from './agent-prompt';
 export { Callout } from './callout';
 export { DocsTopbar, MinimalFooter, ThemeToggle } from './chrome';
+export { Compare, CompareCell, CompareEntry, CompareList, CompareRow } from './compare';
 export { CodeBlock, CodeBlockTab, CodeBlockTabs, CodeBlockTabsList, CodeBlockTabsTrigger, Pre } from './codeblock';
 export { CodeCopyButton } from './code-copy';
 export { CodeTabs } from './code-tabs';

@@ -10,14 +10,69 @@ Supabase ships two database change mechanisms inside its Elixir Realtime service
 
 Postgres Changes and Broadcast have very different latency, trigger, and scaling profiles:
 
-| Dimension | Supabase Postgres Changes | Supabase Broadcast | Kyber |
-| --- | --- | --- | --- |
-| Mechanism | Elixir Realtime polls a `wal2json` slot (`poll_interval_ms = 100`, 5× idle backoff) | `AFTER INSERT/UPDATE/DELETE` triggers call `realtime.send` | In-Postgres C worker decodes WAL directly |
-| Query scope | Single table with `AND`-combined column filters | Whatever payload your trigger serializes | Any deterministic `SELECT` (joins, aggregates, `LIMIT`, CTEs, views) |
-| Wire payload | Raw table row changes | Custom trigger JSON payloads | Row events (`added`, `changed`, `removed`) for the query result |
-| Access control | Per-subscriber RLS checked on one thread | Realtime channel authorization policies | Postgres roles and RLS via `sql.as()`, shared per identity |
-| Browser transport | Built-in WebSocket client | Built-in WebSocket client | Your server pushes updates over WebSockets or SSE |
-| Hosting | Managed Supabase or self-hosted Realtime | Managed Supabase or self-hosted Realtime | Any vanilla Postgres 14–19 you control or Docker |
+<Compare
+  columns={[
+    { name: 'PG Changes', sub: 'wal2json poller' },
+    { name: 'Broadcast', sub: 'AFTER triggers' },
+    { name: 'Kyber', sub: 'In-Postgres C worker', accent: true },
+  ]}
+>
+  <CompareRow label="How does it notice database changes?">
+    <CompareCell lead="Polls a wal2json slot">
+      Elixir Realtime polls every 100 ms with 5× idle backoff (~492 ms on isolated writes).
+    </CompareCell>
+    <CompareCell lead="Database triggers">
+      `AFTER INSERT/UPDATE/DELETE` triggers call `realtime.send` inside writing transactions.
+    </CompareCell>
+    <CompareCell lead="Decodes WAL inside Postgres">
+      A C background worker reads committed WAL directly with zero write triggers.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What queries work?">
+    <CompareCell lead="Single-table column filters">
+      `AND`-combined predicates on one table; no joins, aggregates, or top-K tracking.
+    </CompareCell>
+    <CompareCell lead="Custom trigger payloads">
+      Whatever JSON your trigger serializes; your client maintains joins and refetches top-K gaps.
+    </CompareCell>
+    <CompareCell lead="Any deterministic SELECT">
+      Joins, aggregates, `LIMIT`, CTEs, and views emit exact row diffs (`added`, `changed`, `removed`).
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Single-threaded per-user RLS">
+      Checks RLS per subscriber serially on one thread to preserve event order.
+    </CompareCell>
+    <CompareCell lead="Channel authorization rules">
+      Topic-level Realtime authorization policies separate from table RLS.
+    </CompareCell>
+    <CompareCell lead="Shared native Postgres RLS">
+      Runs under subscriber roles via `sql.as()`, deduplicating identical identities.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How do updates reach the browser?">
+    <CompareCell lead="Built-in WebSocket SDK">
+      Browsers connect directly to Supabase Realtime.
+    </CompareCell>
+    <CompareCell lead="Built-in WebSocket SDK">
+      Browsers subscribe to broadcast channels through Supabase's client.
+    </CompareCell>
+    <CompareCell lead="Your backend pushes diffs">
+      Server-side Postgres driver; your app fans updates out over WebSockets or SSE.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Where does it run?">
+    <CompareCell lead="Supabase or self-hosted Realtime">
+      Managed Supabase cloud or your own Elixir Realtime service.
+    </CompareCell>
+    <CompareCell lead="Supabase or self-hosted Realtime">
+      Managed Supabase cloud or your own Elixir Realtime service.
+    </CompareCell>
+    <CompareCell lead="Vanilla Postgres 14–19">
+      Any Postgres you control, Docker, or a Postgres 16+ physical standby.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 Postgres Changes needs no triggers and streams directly to Supabase's browser SDK. Because single-threaded RLS checks and `wal2json` polling bottleneck under load, Supabase recommends switching hot tables to Broadcast triggers.
 

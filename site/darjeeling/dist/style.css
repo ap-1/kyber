@@ -3184,3 +3184,222 @@ html:has(.dk-search[open]) {
   color: var(--color-fd-muted-foreground);
   font-variant-numeric: tabular-nums;
 }
+
+/* ── Row-aligned editorial comparison columns (`<Compare>`, `<CompareList>`) ── */
+.dk-compare {
+  margin-block: 1.75rem;
+}
+
+.dk-compare-head {
+  display: grid;
+  grid-template-columns: repeat(var(--dk-compare-cols, 2), minmax(0, 1fr));
+  gap: 2rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1.5px solid color-mix(in oklab, var(--color-fd-foreground) 18%, var(--color-fd-border));
+}
+
+.dk-compare[data-cols='3'] .dk-compare-head,
+.dk-compare[data-cols='3'] .dk-compare-cells {
+  gap: 1.5rem;
+}
+
+.dk-compare-hcol {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.dk-compare-hname {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  color: var(--color-fd-headings);
+}
+
+.dk-compare-hcol[data-accent] .dk-compare-hname,
+.dk-compare-cell[data-accent] .dk-compare-mobile-tool {
+  color: var(--color-fd-primary);
+}
+
+.dk-compare-hsub {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.71875rem;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-compare-row {
+  padding-block: 1.0625rem;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.dk-compare-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0.25rem;
+}
+
+.dk-compare-label {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: -0.005em;
+  color: var(--color-fd-muted-foreground);
+  margin-bottom: 0.5625rem;
+}
+
+.dk-compare-cells {
+  display: grid;
+  grid-template-columns: repeat(var(--dk-compare-cols, 2), minmax(0, 1fr));
+  gap: 2rem;
+  align-items: start;
+}
+
+.dk-compare-cell {
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-compare-mobile-tool {
+  display: none;
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-fd-muted-foreground);
+  margin-bottom: 0.125rem;
+}
+
+.dk-compare-lead {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--color-fd-headings);
+  margin-bottom: 0.1875rem;
+}
+
+.dk-compare-copy p {
+  margin: 0;
+}
+
+.dk-compare-copy p + p {
+  margin-top: 0.45rem;
+}
+
+.dk-compare-copy code,
+.dk-compare-lead code,
+.dk-compare-entry-copy code {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.86em;
+  padding: 0.08em 0.34em;
+  border-radius: 0.3125rem;
+  background: var(--color-fd-muted);
+  color: var(--color-fd-headings);
+}
+
+.dk-compare-copy a,
+.dk-compare-entry-copy a {
+  color: var(--color-fd-headings);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--color-fd-primary) 55%, transparent);
+  text-underline-offset: 3px;
+}
+
+.dk-compare-copy a:hover,
+.dk-compare-entry-copy a:hover {
+  text-decoration-color: var(--color-fd-primary);
+}
+
+/* Flat hairline-ruled landscape list (`<CompareList>` / `<CompareEntry>`) */
+.dk-compare-list {
+  margin-block: 1.5rem;
+  border-top: 1.5px solid color-mix(in oklab, var(--color-fd-foreground) 18%, var(--color-fd-border));
+  border-bottom: 1.5px solid color-mix(in oklab, var(--color-fd-foreground) 18%, var(--color-fd-border));
+}
+
+.dk-compare-entry {
+  display: grid;
+  grid-template-columns: 10.5rem minmax(0, 1fr);
+  gap: 1.25rem;
+  padding-block: 0.875rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  align-items: baseline;
+}
+
+.dk-compare-entry:last-child {
+  border-bottom: 0;
+}
+
+.dk-compare-entry-name {
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--color-fd-headings);
+}
+
+.dk-compare-entry[data-accent] .dk-compare-entry-name,
+.dk-compare-entry[data-accent] .dk-compare-entry-meta {
+  color: var(--color-fd-primary);
+}
+
+.dk-compare-entry-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--color-fd-foreground) 25%, transparent);
+  text-underline-offset: 3px;
+}
+
+.dk-compare-entry-link:hover {
+  text-decoration-color: var(--color-fd-primary);
+}
+
+.dk-compare-entry-where {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
+  margin-top: 0.125rem;
+}
+
+.dk-compare-entry-meta {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.71875rem;
+  line-height: 1.45;
+  color: var(--color-fd-headings);
+  margin-bottom: 0.25rem;
+}
+
+.dk-compare-entry-copy {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-compare-entry-copy p {
+  margin: 0;
+}
+
+@media (max-width: 44rem) {
+  .dk-compare-head {
+    display: none;
+  }
+
+  .dk-compare-cells,
+  .dk-compare[data-cols='3'] .dk-compare-cells {
+    grid-template-columns: 1fr;
+    gap: 0.875rem;
+  }
+
+  .dk-compare-mobile-tool {
+    display: block;
+  }
+
+  .dk-compare-entry {
+    grid-template-columns: 1fr;
+    gap: 0.375rem;
+  }
+}

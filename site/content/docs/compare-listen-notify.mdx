@@ -6,13 +6,58 @@ description: Compare Kyber with Postgres LISTEN/NOTIFY and polling, covering com
 
 Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them; this page covers the write-concurrency, routing, and replica limits where Kyber fits better:
 
-| | Polling | `LISTEN`/`NOTIFY` | Kyber |
-| --- | --- | --- | --- |
-| Postgres extension required | No | No | Yes (Postgres 14–19) |
-| Commit-path serialization lock | None | Global exclusive lock across `fsync` | None (asynchronous WAL decode) |
-| Delivery payload | Full query result per tick | 8,000-byte signal (app refetches) | Typed row events (`added`, `changed`, `removed`) |
-| Read-replica support | Yes | No (refused during recovery) | Yes (Postgres 16+ physical standbys) |
-| Missed updates on disconnect | Self-heals on next poll | Lost unless app adds replay/resync | Resyncs to current state on reconnect |
+<Compare
+  columns={[
+    { name: 'Polling', sub: 'Timed refetch' },
+    { name: 'LISTEN / NOTIFY', sub: 'Built-in Postgres push' },
+    { name: 'Kyber', sub: 'In-Postgres WAL worker', accent: true },
+  ]}
+>
+  <CompareRow label="Does it need a Postgres extension?">
+    <CompareCell lead="No">
+      Works on every Postgres host out of the box.
+    </CompareCell>
+    <CompareCell lead="No">
+      Built into stock Postgres on every managed provider.
+    </CompareCell>
+    <CompareCell lead="Yes (Postgres 14–19)">
+      Installs as a C extension on Postgres you control or Docker.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Does it slow down concurrent writes?">
+    <CompareCell lead="No write lock">
+      Reads run on a timer, scaling read load with `clients × poll_rate`.
+    </CompareCell>
+    <CompareCell lead="Global commit-path lock">
+      `PreCommit_Notify()` holds an exclusive lock across WAL `fsync`, defeating group commit.
+    </CompareCell>
+    <CompareCell lead="No commit-path lock">
+      Decodes committed WAL asynchronously after commit, keeping group commit active.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What arrives on each update?">
+    <CompareCell lead="Full query result">
+      Re-runs and transfers the entire result on every tick, even when nothing changed.
+    </CompareCell>
+    <CompareCell lead="8,000-byte signal">
+      Triggers emit IDs or tiny hints; your app handles routing and refetches the query.
+    </CompareCell>
+    <CompareCell lead="Typed row diffs">
+      Emits exact `added`, `changed`, and `removed` events only when a commit changes the result.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Can it run on read replicas and recover after disconnects?">
+    <CompareCell lead="Yes, both">
+      Reads work on standbys, and the next poll self-heals missed updates.
+    </CompareCell>
+    <CompareCell lead="No">
+      Postgres refuses `LISTEN` during standby recovery and drops signals while disconnected.
+    </CompareCell>
+    <CompareCell lead="Yes, both">
+      Runs on Postgres 16+ physical standbys and automatically resyncs to current state on reconnect.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 ## Polling
 

@@ -6,13 +6,45 @@ description: Compare Kyber and Neon Realtime for live SQL queries on Postgres, i
 
 Both Kyber and [Neon Realtime](https://neon.com/docs/realtime/overview) turn arbitrary read-only SQL queries into live subscriptions without database triggers or a custom query language. The main split is where the engine runs and how access control works:
 
-| | Kyber | Neon Realtime |
-| --- | --- | --- |
-| Where it runs | C extension inside any Postgres 14–19 server | Managed service on Neon (public beta since October 2026) |
-| Browser client | Your server delivers updates to browsers | Managed WebSocket client (`@neon/realtime`) |
-| Access control | Postgres roles and native RLS via `sql.as()` | Backend-sealed short-lived capability tokens (no RLS yet) |
-| Read replicas | Runs on Postgres 16+ physical standbys | Neon compute endpoints |
-| Ordered query diffs | O(1) row diffs regardless of result size | Full `rows` replacement when `ORDER BY` is present (`@neon/realtime` 0.2.3) |
+<Compare
+  columns={[
+    { name: 'Neon Realtime', sub: 'Managed Neon service' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="Where does it run?">
+    <CompareCell lead="Managed service on Neon">
+      Built into Neon's managed Postgres platform (public beta since October 2026) over Neon compute endpoints.
+    </CompareCell>
+    <CompareCell lead="Inside any Postgres 14–19 server">
+      C extension on self-hosted Postgres, Docker, Kubernetes, or Postgres 16+ physical standbys.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How do updates reach the browser?">
+    <CompareCell lead="Managed WebSocket client">
+      Browsers connect directly to Neon's realtime endpoint via `@neon/realtime`.
+    </CompareCell>
+    <CompareCell lead="Your backend pushes row diffs">
+      Server-side Postgres driver; your backend fans updates out over WebSockets, SSE, or RPC.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Backend-sealed capability tokens">
+      Your server signs a parameterized query into a short-lived token (no Postgres RLS yet).
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Enforced inside Postgres per subscriber via `sql.as()`, with no separate token-minting layer.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What travels over the wire on ordered queries?">
+    <CompareCell lead="Full result replacement">
+      In `@neon/realtime` 0.2.3, adding `ORDER BY` sends the full `rows` array on every change.
+    </CompareCell>
+    <CompareCell lead="O(1) row-level diffs">
+      Streams only changed rows (`added`, `changed`, `removed`) whether the query has `ORDER BY` or not.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 ## Deployment and execution
 

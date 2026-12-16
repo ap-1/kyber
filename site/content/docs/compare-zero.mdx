@@ -10,15 +10,53 @@ description: Compare Rocicorp Zero's local-first ZQL sync engine and SQLite repl
 
 Zero and Kyber make opposite choices on where data is replicated and where queries execute:
 
-| Dimension | Zero | Kyber |
-| --- | --- | --- |
-| Architecture | `zero-cache` replicates Postgres tables into a SQLite replica and syncs to browsers over WebSockets | In-Postgres C extension decodes WAL and serves row diffs over standard Postgres connections |
-| Query language | ZQL (TypeScript query builder) | Full Postgres SQL (any deterministic `SELECT`) |
-| Execution site | Browser memory/IndexedDB + `zero-cache` IVM | Postgres planner and executor |
-| Offline & optimistic UI | Built in: instant local reads and custom optimistic mutators | Your backend owns browser state and transport |
-| Access control | Backend query and custom mutator endpoints | Postgres roles and row-level security (`sql.as()`) |
-| Extra data store | SQLite replica managed by `zero-cache` | None; Postgres remains the sole store |
-| Hosting | Beside any Postgres offering logical replication | Any vanilla Postgres 14–19 you control or Docker (`ghcr.io/reylosql/kyber:18`) |
+<Compare
+  columns={[
+    { name: 'Zero', sub: 'zero-cache + SQLite replica' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="Where does it run?">
+    <CompareCell lead="External zero-cache + SQLite replica">
+      Replicates Postgres tables into a SQLite cache and syncs incremental results to browsers over WebSockets.
+    </CompareCell>
+    <CompareCell lead="Inside Postgres, no second store">
+      Runs as a Postgres C worker decoding WAL directly; Postgres remains your only database.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What queries work?">
+    <CompareCell lead="ZQL (TypeScript query builder)">
+      Filters, relationships, ordering, and limits written in ZQL so the same query runs in browser memory and `zero-cache`.
+    </CompareCell>
+    <CompareCell lead="Any deterministic Postgres SELECT">
+      Full SQL joins, aggregates, window functions, CTEs, views, and Postgres extensions run on Postgres's executor.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Does it handle offline and optimistic UI?">
+    <CompareCell lead="Built in">
+      Instant sub-frame local reads from browser memory/IndexedDB and custom optimistic mutators.
+    </CompareCell>
+    <CompareCell lead="Your app owns browser state">
+      Kyber delivers row diffs to your server; your backend handles WebSockets/SSE and browser caching.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Backend query and mutator endpoints">
+      Your server validates permissions inside custom query and mutation handlers.
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Enforced inside Postgres per subscriber via `sql.as()`, sharing plans across matching identities.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Where can you host Postgres?">
+    <CompareCell lead="Any host with logical replication">
+      Works beside managed Postgres providers that expose logical WAL.
+    </CompareCell>
+    <CompareCell lead="Vanilla Postgres 14–19 you control">
+      Installs as a C extension or Docker image (`ghcr.io/reylosql/kyber:18`), or on a Postgres 16+ physical standby.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 ## Execution model
 

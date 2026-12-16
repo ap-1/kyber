@@ -10,16 +10,61 @@ description: Compare Electric's HTTP shape sync and local-first browser stores w
 
 Where state lives and where queries execute separates the two designs:
 
-| Dimension | Electric | Kyber |
-| --- | --- | --- |
-| Primary layer | Client-side sync engine (often paired with TanStack DB) | Server-side Postgres extension and driver |
-| Runtime topology | Separate Elixir service reading logical replication + HTTP shape logs | In-Postgres C worker over standard Postgres connections |
-| Fan-out model | HTTP long-polling cacheable behind standard CDNs | Backend holds live queries and pushes over WebSockets or SSE |
-| Query scope | Single-table shapes (`WHERE` clauses + subqueries on related tables) | Any deterministic Postgres `SELECT` (joins, aggregates, window functions, CTEs) |
-| Joins & aggregates | Run in the client store (such as TanStack DB) | Run by Postgres's planner and executor |
-| Offline & optimistic UI | Supported via client local stores and mutation sync | Your app handles browser state and optimistic UI |
-| Access control | [Auth proxy](https://electric.ax/docs/guides/auth) in front of shape endpoints | Native Postgres roles and RLS via `sql.as()` |
-| Postgres hosting | Any Postgres host offering logical replication (RDS, Neon, Supabase) | Any vanilla Postgres 14–19 you control or Docker (`ghcr.io/reylosql/kyber:18`) |
+<Compare
+  columns={[
+    { name: 'Electric', sub: 'Separate Elixir sync service' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="Where does it run?">
+    <CompareCell lead="Separate Elixir service">
+      Reads Postgres logical replication outside the database and serves HTTP shape logs.
+    </CompareCell>
+    <CompareCell lead="Inside Postgres">
+      Runs as a Postgres C background worker over standard database connections.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What queries work?">
+    <CompareCell lead="Single-table shapes">
+      Filters one table with `WHERE` clauses and related subqueries. Joins and aggregates run in a browser store such as TanStack DB.
+    </CompareCell>
+    <CompareCell lead="Any deterministic Postgres SELECT">
+      Joins, aggregates, window functions, and CTEs run on Postgres's own planner and executor.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How do updates reach the browser?">
+    <CompareCell lead="CDN-cached HTTP long-polling">
+      Browsers subscribe directly to Electric over HTTP, and CDNs collapse identical shape polls at the edge.
+    </CompareCell>
+    <CompareCell lead="Your backend pushes row diffs">
+      Your server holds live queries over normal Postgres connections and fans updates out over WebSockets, SSE, or RPC.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Does it handle offline and optimistic UI?">
+    <CompareCell lead="Yes, through a local client store">
+      Synced rows live in browser storage, enabling offline reads and optimistic mutations.
+    </CompareCell>
+    <CompareCell lead="Your app owns browser state">
+      Kyber is a server-side database driver; browser caching and optimistic updates stay in your client layer.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Auth proxy in front of Electric">
+      An [authorization proxy](https://electric.ax/docs/guides/auth) checks user sessions and decides which shapes and parameters a browser may request.
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Pass a user's role and settings to `sql.as()`; Postgres enforces RLS directly and shares one tracked query per identity.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Where can you host Postgres?">
+    <CompareCell lead="Any host with logical replication">
+      Works on RDS, Neon, and Supabase because no code installs inside Postgres.
+    </CompareCell>
+    <CompareCell lead="Vanilla Postgres 14–19 you control">
+      Installs as a C extension or Docker image (`ghcr.io/reylosql/kyber:18`); managed hosts with locked extension allowlists block it today.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 ## Shapes and SQL
 

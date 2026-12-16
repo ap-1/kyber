@@ -20,23 +20,100 @@ Pick another approach over Kyber when your constraints match one of these cases:
 | You need an unbounded append-only event stream | Logical decoding or `LISTEN`/`NOTIFY`. A live query holds a bounded result set (100,000 rows by default) and tracks sliding windows instead. |
 | No third-party C code may run on your primary | Run Kyber on a Postgres 16+ physical standby ([Read replicas](/docs/replicas)), or run an external service. |
 
-## Side-by-side matrix
+## Side-by-side overview
 
-Architecture and query scope across tools:
+Where each tool runs, what it delivers, and how access control works:
 
-| Tool | Trigger | Delivers | Query model | Runs in | Access control | Browser client |
-| --- | --- | --- | --- | --- | --- | --- |
-| Polling | Timer | Full result | Any SQL | Your app | Postgres / app | Yours |
-| `LISTEN`/`NOTIFY` | Push | 8 KB signal | Any SQL (app reruns) | Any Postgres | Postgres / app | Yours |
-| [Supabase Realtime](https://supabase.com/docs/guides/realtime/postgres-changes) | Push / poll | Table row changes | Single-table column filters | Supabase Realtime service | JWTs + per-subscriber RLS | Yes |
-| [Neon Realtime](https://neon.com/docs/realtime/overview) | Push | Query results | Read-only deterministic SQL | Neon managed service | Sealed capability tokens | Yes |
-| [Electric](https://electric.ax/docs/guides/shapes) | HTTP long-poll | Table shapes | Single-table `WHERE` + subqueries | External sync service | Auth proxy you run | Yes |
-| [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) | Push (WAL) | Table row changes | Single-table column filters | Library in your Node server | Your app | Yours |
-| [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Push | Client-side store | ZQL | `zero-cache` + SQLite replica | Backend query/mutator endpoints | Yes |
-| [Convex](https://docs.convex.dev/understanding/) | Push | Query results | TypeScript functions | Convex database & runtime | In query/mutation functions | Yes |
-| [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Timer (1 s default) | Query results | GraphQL | External GraphQL service | Hasura permission rules | Yes |
-| Materialize / Feldera | Push (streaming) | Incremental views | Streaming SQL | Separate stateful cluster | Engine roles / app | Yours |
-| **Kyber** | **Push (WAL)** | **Row events** | **Any `SELECT`** | **Postgres extension** | **Postgres roles & RLS** | **Yours (server-side driver)** |
+<CompareList>
+  <CompareEntry
+    name="Kyber"
+    where="Postgres extension"
+    meta="WAL push · Row events · Any SELECT · Postgres roles & RLS"
+    accent
+  >
+    Runs arbitrary Postgres `SELECT` queries inside Postgres 14–19 and streams typed row diffs to your server driver.
+  </CompareEntry>
+  <CompareEntry
+    name="Polling"
+    href="/docs/compare/listen-notify"
+    where="Your app"
+    meta="Timer · Full result · Any SQL · Postgres / app"
+  >
+    Refetches on a timer with no extensions or extra infrastructure; best when a few seconds of lag are fine.
+  </CompareEntry>
+  <CompareEntry
+    name="LISTEN / NOTIFY"
+    href="/docs/compare/listen-notify"
+    where="Built into Postgres"
+    meta="Trigger push · 8 KB signal · App reruns SQL · Any host"
+  >
+    Works on every Postgres host, but triggers serialize on commit locks and cannot run on streaming standbys.
+  </CompareEntry>
+  <CompareEntry
+    name="Supabase Realtime"
+    href="/docs/compare/supabase"
+    where="Elixir Realtime service"
+    meta="WAL poll / triggers · Table row changes · Single-table filters · Browser WS"
+  >
+    Built-in browser WebSockets on managed or self-hosted Supabase via Postgres Changes or Broadcast triggers.
+  </CompareEntry>
+  <CompareEntry
+    name="Neon Realtime"
+    href="/docs/compare/neon"
+    where="Managed Neon service"
+    meta="Push · Query results · Read-only SQL · Capability tokens · Browser WS"
+  >
+    Managed live SQL built into Neon with backend-sealed short-lived capability tokens and `@neon/realtime`.
+  </CompareEntry>
+  <CompareEntry
+    name="Electric"
+    href="/docs/compare/electric"
+    where="Elixir sync service"
+    meta="HTTP long-poll / CDN · Table shapes · Auth proxy · Browser store"
+  >
+    Streams filtered single-table shapes into browser caches such as TanStack DB with CDN-collapsed fan-out.
+  </CompareEntry>
+  <CompareEntry
+    name="Drizzle Pulse"
+    href="/docs/compare/drizzle-pulse"
+    where="Node.js library"
+    meta="WAL push · Table row changes · Single-table filters · App auth"
+  >
+    Consumes Postgres logical replication directly inside your Node server with no Postgres extension required.
+  </CompareEntry>
+  <CompareEntry
+    name="Zero"
+    href="/docs/compare/zero"
+    where="zero-cache + SQLite"
+    meta="Push · Client store · ZQL · Backend endpoints · Offline-first"
+  >
+    Replicates synced Postgres tables into a SQLite cache for sub-frame browser reads and optimistic mutators.
+  </CompareEntry>
+  <CompareEntry
+    name="Convex"
+    href="/docs/compare/convex"
+    where="Convex database & runtime"
+    meta="Push · Full JSON snapshot · TypeScript functions · Built-in SDK"
+  >
+    Integrated reactive TypeScript BaaS with its own database, auth, storage, cron, and browser hooks.
+  </CompareEntry>
+  <CompareEntry
+    name="Hasura"
+    href="https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/"
+    where="External GraphQL service"
+    meta="1 s poll default · Query results · GraphQL · Hasura permissions · Browser WS"
+  >
+    Polls Postgres on a batched cadence and pushes GraphQL live-query updates to browser subscribers.
+  </CompareEntry>
+  <CompareEntry
+    name="Materialize / Feldera"
+    href="/docs/compare/ivm"
+    where="Stateful IVM cluster"
+    meta="Streaming push · Incremental views · Streaming SQL · Engine / app auth"
+  >
+    Dedicated Differential Dataflow and DBSP clusters built for continuous multi-input analytical views and disk spill.
+  </CompareEntry>
+</CompareList>
 
 ## Detailed comparisons
 

@@ -1,6 +1,7 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import { Accordion, Accordions } from './accordion';
 import { Callout } from './callout';
+import { Compare, CompareCell, CompareEntry, CompareList, CompareRow } from './compare';
 import { CodeBlock, CodeBlockTab, CodeBlockTabsList, CodeBlockTabsTrigger, Pre } from './codeblock';
 import { CodeCopyButton } from './code-copy';
 import { CodeTabs } from './code-tabs';
@@ -32,6 +33,11 @@ export function docsMdxComponents(components) {
         Accordion,
         Accordions,
         Callout,
+        Compare,
+        CompareRow,
+        CompareCell,
+        CompareList,
+        CompareEntry,
         Details,
         Tab: (props) => _jsx(Tab, { forceMount: true, ...props }),
         Tabs,

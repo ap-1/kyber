@@ -44,14 +44,45 @@ External streaming engines also handle shapes Kyber leaves on probes or full run
 
 Table size rarely decides between them. A large fact table updating one side of an indexed join fits Kyber; a smaller multi-way join where several inputs mutate together favors a streaming engine:
 
-| Workload | Kyber | Materialize / Feldera |
-| --- | --- | --- |
-| Inner-join aggregates (1 changed input/turn, warm state) | Maintained in memory via signed-bag deltas (2–5 tables) | Maintained incrementally via dataflow operators |
-| Simultaneous multi-input join writes | Falls back to group probes/folds or full rerun | Maintained incrementally across inputs |
-| Outer-join aggregates and recursive CTEs | Live via probes or full reruns | Maintained incrementally |
-| Postgres roles and native RLS per subscriber | Enforced directly inside Postgres via `sql.as()` | Handled outside Postgres |
-| Operational surface | Single Postgres extension; no CDC pipeline or second SQL engine | Separate stateful cluster, source connectors, and own SQL engine |
-| Compute scaling and state spill | One worker per database (or PG 16+ standby); in-memory bounds | Independently scaled compute workers with disk spill |
+<Compare
+  columns={[
+    { name: 'Materialize / Feldera', sub: 'External streaming IVM clusters' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="What happens on inner-join aggregates?">
+    <CompareCell lead="Always incremental across inputs">
+      Dataflow operators keep multi-way joins incremental even when several joined tables mutate in the same batch.
+    </CompareCell>
+    <CompareCell lead="Incremental when one input changes per turn">
+      Maintains 2–5 table inner-join aggregates via signed-bag deltas in memory, falling back to group probes or full reruns on simultaneous multi-input writes.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What about outer-join aggregates and recursive views?">
+    <CompareCell lead="Maintained incrementally">
+      Handles outer-join aggregates, decorrelated subqueries, shared intermediate DAGs, and recursive views continuously.
+    </CompareCell>
+    <CompareCell lead="Live via probes or full reruns">
+      Still stays live and exact, but uses executor probes or full reruns rather than incremental dataflow state.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Engine roles or application layer">
+      Enforced outside Postgres; Postgres RLS policies do not travel automatically into the streaming cluster.
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Runs directly under each subscriber's Postgres role and settings via `sql.as()`.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What do you have to operate?">
+    <CompareCell lead="A separate stateful cluster">
+      Dedicated compute workers, source CDC connectors, disk spill, and a second SQL engine alongside Postgres.
+    </CompareCell>
+    <CompareCell lead="One Postgres extension">
+      One serial worker per database (or on a PG 16+ physical standby) within `kyber.max_worker_memory`, with no CDC pipeline or second store.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 ## Trigger-based maintenance with `pg_ivm`
 

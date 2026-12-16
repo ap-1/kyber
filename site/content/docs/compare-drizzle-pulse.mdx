@@ -16,13 +16,53 @@ Kyber runs inside any vanilla Postgres 14–19 server, whether in [Docker](/docs
 
 The two tools watch different units of state. Drizzle Pulse filters row changes coming off a single table, whereas Kyber tracks the result of an arbitrary SQL query:
 
-| Capability | Kyber | Drizzle Pulse |
-| --- | --- | --- |
-| Single-table column filters | Supported | Supported |
-| Multi-table joins | Evaluated in Postgres | Maintained in application code |
-| Aggregates and window functions | Evaluated in Postgres | Not supported |
-| `ORDER BY ... LIMIT` top-K demotions | Pulls replacement rows from Postgres | Not supported |
-| Postgres row-level security | Native per-subscriber roles via `sql.as()` | Enforced in application code |
+<Compare
+  columns={[
+    { name: 'Drizzle Pulse', sub: 'Node.js WAL filter library' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="What queries work?">
+    <CompareCell lead="Single-table column filters">
+      Matches committed row changes on one table. Multi-table joins, aggregates, and window functions stay in application code.
+    </CompareCell>
+    <CompareCell lead="Any deterministic Postgres SELECT">
+      Joins, aggregates, window functions, CTEs, and views run inside Postgres.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What happens on top-K demotions?">
+    <CompareCell lead="App must refetch replacement rows">
+      A row-level WAL filter only sees the demoted row, not the next row promoted into `ORDER BY ... LIMIT`.
+    </CompareCell>
+    <CompareCell lead="Replacement rows arrive automatically">
+      Kyber probes Postgres inside the server and emits the exact `added`, `changed`, and `removed` events.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Enforced in your Node.js app">
+      Your backend filters which users receive which table change events.
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Runs each subscription under its subscriber's role and settings via `sql.as()`.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How does it scale across app servers?">
+    <CompareCell lead="One slot per Node process (or a broker)">
+      Each Node instance consumes logical replication directly unless you add a shared broker in front.
+    </CompareCell>
+    <CompareCell lead="One worker and slot per database">
+      Every app server — in any language — subscribes over normal Postgres connections and shares matching plans.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Where can you host Postgres?">
+    <CompareCell lead="Any host with logical replication">
+      Needs no Postgres extension, so it runs on managed hosts that block custom C code.
+    </CompareCell>
+    <CompareCell lead="Vanilla Postgres 14–19 you control">
+      Installs on self-hosted Postgres, Docker, Kubernetes, or a Postgres 16+ physical standby.
+    </CompareCell>
+  </CompareRow>
+</Compare>
 
 When a write drops second place off a 10-row leaderboard, the eleventh-place row never appears in the WAL stream for that commit. A row-level WAL filter cannot produce the replacement row without an application query back to Postgres; Kyber pulls it inside the database and delivers the exact row events.
 
