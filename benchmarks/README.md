@@ -473,11 +473,11 @@ Network traffic is independent of RTT and write durability. On a 5,000-player ta
 
 | System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Kyber (cloud VM, TLS) | 219.9 | 222.9 | **226.9** | **219.8** | **3.09** |
-| Neon Realtime (4 CU, PG 18) | 2,897.2 | 12,055.2 | 116,822.2 | 116,733.6 | 13.39 |
-| Cloud Firestore (`us-east4`) | 4,246.5 | 20,091.1 | 198,733.5 | 277.8 | 169.18 |
-| Convex Cloud (Production S16) | **56.9** | **101.9** | 8,128.3 | 8,108.9 | 116.23 |
-| Hosted Supabase (Free tier) | 1,246.4 | 4,013.0 | 36,568.0 | 36,483.5 | 505.98 |
+| Kyber (cloud VM, TLS) | 211.6 | 216.9 | **221.5** | **214.8** | **2.95** |
+| Neon Realtime (4 CU, PG 18) | 2,896.1 | 12,053.2 | 116,820.2 | 116,731.5 | 12.26 |
+| Cloud Firestore (`us-east4`) | 4,167.3 | 19,723.8 | 201,307.2 | 278.4 | 191.41 |
+| Convex Cloud (Production S16) | **56.8** | **101.6** | 8,128.8 | 8,107.5 | 106.37 |
+| Hosted Supabase (Free tier) | 531.3 | 530.9 | 532.5 | 448.9 | 503.58 |
 
 ### Self-hosted (plain TCP/WS)
 
@@ -488,8 +488,8 @@ Network traffic is independent of RTT and write durability. On a 5,000-player ta
 | Supabase Postgres Changes | 506.2 | 508.5 | 510.5 | 448.9 | 491.73 |
 | Supabase Broadcast | 209.7 | 211.7 | 213.7 | **152.9** | **2.75** |
 
-- **Kyber:** Sends O(1) row diffs in one server hop regardless of result size (plain Postgres protocol carries no wire compression; TLS adds 31 B of record framing).
-- **Supabase Postgres Changes and Broadcast (self-hosted):** Both use a smart top-K client in [leaderboard.mjs](../kybersql/bench/rooms/leaderboard.mjs) that patches renames and promotions locally in zero extra round trips and issues a single prepared keyset `LIMIT 1` lookup on demotions. Broadcast trims WebSocket framing below Postgres Changes because `realtime.send` omits Postgres Changes metadata (`columns`, `commit_timestamp`, and `schema`), while both still require custom client logic and a second hop on demotions.
+- **Kyber:** Sends O(1) row diffs in one server hop regardless of result size (plain Postgres protocol carries no wire compression; TLS adds ~26 B of record framing).
+- **Supabase Postgres Changes and Broadcast:** Both hosted and self-hosted runs use the smart top-K client in [leaderboard.mjs](../kybersql/bench/rooms/leaderboard.mjs), patching renames and promotions locally in zero extra round trips and issuing a single prepared keyset `LIMIT 1` lookup on demotions. Broadcast trims WebSocket framing below Postgres Changes because `realtime.send` omits Postgres Changes metadata (`columns`, `commit_timestamp`, and `schema`), while both still require custom client logic and a second hop on demotions.
 - **Convex:** Resends the full JSON board on every update over WebSocket `permessage-deflate`. Smaller boards fit inside zlib's 32 KB sliding window, but a 1,000-row board (~45 KB uncompressed) outgrows the window and spikes sharply.
 - **Cloud Firestore:** Sends a single-document delta on an in-place rename, but resets the watch target and re-streams all 1,000 documents when a `limit(1000)` rank shift changes the matched count.
 - **Neon Realtime:** Transfers full `rows` replacement events on every ordered query change (`ORDER BY` disables incremental diff mode in `@neon/realtime` 0.2.3; an unordered `WHERE` query on the same table receives 405.4 B `upsert` diffs).

@@ -205,5 +205,70 @@
         "p95Ms": 6.52
       }
     }
+  },
+  "wireRun": {
+    "measuredAt": "2026-12-16T01:01:51.907Z",
+    "gitSha": "0aa19e2f157f5b7f29e17a514cc96661a62e6187",
+    "rounds": 3,
+    "writesPerCell": 25,
+    "systems": [
+      "kyber",
+      "neon",
+      "firestore",
+      "convex",
+      "changes"
+    ],
+    "notes": "5-way rotated wire bandwidth refresh with steelmanned smart top-K keyset client for Hosted Supabase Postgres Changes",
+    "tcpRtt": {
+      "kyberPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 0.65,
+        "p50Ms": 0.77,
+        "p95Ms": 0.96
+      },
+      "firestore": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 0.74,
+        "p50Ms": 0.91,
+        "p95Ms": 1.42
+      },
+      "convexCloud": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 1.69,
+        "p50Ms": 2.25,
+        "p95Ms": 3.29
+      },
+      "supabaseRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 1.85,
+        "p50Ms": 2.37,
+        "p95Ms": 2.85
+      },
+      "neonRealtime": {
+        "port": 443,
+        "samples": 50,
+        "minMs": 2.01,
+        "p50Ms": 2.94,
+        "p95Ms": 3.74
+      },
+      "supabasePostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.16,
+        "p50Ms": 4.03,
+        "p95Ms": 5.19
+      },
+      "neonPostgres": {
+        "port": 5432,
+        "samples": 50,
+        "minMs": 3.32,
+        "p50Ms": 5.21,
+        "p95Ms": 6.78
+      }
+    }
   }
 }
