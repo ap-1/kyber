@@ -1754,8 +1754,11 @@ export class LiveManager {
 
   /** A new group's identities as the list another group already has, where they are the same, so that the two share their edits from here. */
   #canon<T>(sub: Subscription<T>, state: State<T>, ids: string[]): string[] {
-    // The first group has no other to share with: its text is made if a second comes.
-    if (!state.list || sub.groups.size === 0) return ids;
+    // The first group has no other to share with: its text is made if a second comes, from the groups there are then.
+    if (!state.list || sub.groups.size === 0) {
+      sub.canon = undefined;
+      return ids;
+    }
     let canon = sub.canon;
     if (canon?.state !== state) {
       canon = sub.canon = { state, ids: new Map() };
