@@ -347,6 +347,10 @@ flat_copy(HeapTuple tuple, TupleDesc desc)
 			flattened = lappend(flattened, DatumGetPointer(values[i]));
 		}
 	out = flattened != NIL ? heap_form_tuple(desc, values, nulls) : heap_copytuple(tuple);
+	/*
+	 * A formed tuple says which version of its table's row type it was formed under, and Postgres raises an error where a tuple of one version is read by the columns of another (16.16, 18.7 and their like). A change is read by its query's plan, made before the change was decoded: ALTER TABLE between the two, to a column of the same type, leaves the columns the same (same_shape) and the version another. A tuple whose place is none says no version, as one copied from the log does.
+	 */
+	ItemPointerSetInvalid(&out->t_data->t_ctid);
 	/* The tuple holds its own copy of each, and the context they were made in outlives every change. */
 	list_free_deep(flattened);
 	pfree(values);

@@ -381,6 +381,15 @@ Read a `Datum` only as the type it was made with. Check the descriptor where the
   - A receiver or cache built from a `TupleDesc` refuses any other descriptor.
   - A type taken from an operator or an opclass is checked with `get_typtype` for `TYPTYPE_PSEUDO`.
 
+### The version of a row a tuple was formed under
+
+A tuple that `heap_form_tuple` made says which version of its row type it was formed under. From 16.16 and 18.7, Postgres raises an error where a tuple of one version is read by the columns of another. So a tuple kept past the statement that formed it says no version (`flat_copy` in `delta.c`), and what reads it compares the columns themselves.
+
+- **Taught by:** a change's row was formed as it was decoded, and read by the columns its query's plan was made with. `ALTER TABLE … ALTER COLUMN … TYPE` to the same type left those columns the same and the version another, and the worker exited at the next change that carried a long value. Fixed with `test/retyped.test.ts`.
+- **Check:**
+  - A tuple formed from decoded values and kept for a later batch has its `t_ctid` set invalid.
+  - A kept tuple is read only after the columns it was formed by are found to match the reader's (`same_shape`).
+
 ### What a classification proved from the catalog
 
 A statement is put on the delta path by facts read from the catalog once: a unique index, a column with no NULL, an operator's class. Each must be a fact about every row, and each is read again when the plan cache analyzes the statement anew.
