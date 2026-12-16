@@ -7,6 +7,8 @@
 type Row = {
   name: string;
   detail?: string;
+  /** Shown in a popover from an info icon after the detail. */
+  info?: string;
   value: number;
   label: string;
   kyber?: boolean;
@@ -35,7 +37,7 @@ const BANDS: readonly Band[] = [
     rows: [
       { name: 'Kyber', value: 926.8, label: '927/s', kyber: true },
       { name: 'Neon Realtime', value: 325.6, label: '326/s' },
-      { name: 'Supabase', detail: 'Postgres Changes, self-hosted', value: 137.7, label: '138/s' },
+      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 137.7, label: '138/s' },
       { name: 'Convex Cloud', value: 66.2, label: '66/s' },
       { name: 'Convex', detail: 'self-hosted', value: 47.0, label: '47/s' },
     ],
@@ -52,10 +54,20 @@ const BANDS: readonly Band[] = [
       { name: 'Neon Realtime', value: 11.36, label: '11.36 ms' },
       { name: 'Convex', detail: 'self-hosted', value: 28.65, label: '28.65 ms' },
       { name: 'Convex Cloud', value: 87.08, label: '87.08 ms' },
-      { name: 'Supabase', detail: 'Postgres Changes, self-hosted', value: 491.82, label: '491.82 ms', broken: true },
+      { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 491.82, label: '491.82 ms', broken: true },
     ],
   },
 ];
+
+function InfoIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <circle cx="8" cy="8" r="6.25" />
+      <path d="M8 7.25v3.5" strokeLinecap="round" />
+      <circle cx="8" cy="5" r="0.75" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
 
 function Bar({ row, max }: { row: Row; max: number }) {
   const width = row.broken ? 100 : Math.max(0.8, (row.value / max) * 100);
@@ -92,7 +104,19 @@ export function BenchmarkLedger() {
                 <div key={row.name + (row.detail ?? '')} className="kh-bench-row" data-kyber={row.kyber || undefined} role="row">
                   <span className="kh-bench-name" role="rowheader">
                     {row.name}
-                    {row.detail && <span className="kh-bench-detail">{row.detail}</span>}
+                    {row.detail && (
+                      <span className="kh-bench-detail">
+                        {row.detail}
+                        {row.info && (
+                          <span className="kh-bench-info" tabIndex={0} role="button" aria-label={row.info}>
+                            <InfoIcon />
+                            <span className="kh-bench-pop" role="tooltip">
+                              {row.info}
+                            </span>
+                          </span>
+                        )}
+                      </span>
+                    )}
                   </span>
                   <span className="kh-bench-track" role="cell">
                     <Bar row={row} max={band.max} />
