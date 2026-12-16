@@ -1,18 +1,15 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { CopyAgentPrompt } from 'docs-kit/components';
-import { DocsPage } from 'docs-kit/page';
-import { pageLoader } from 'docs-kit/page.server';
-import { siteMeta } from 'docs-kit/site';
-import type { Route } from './+types/docs';
+import { CopyAgentPrompt } from 'darjeeling/components';
+import { DocsPage } from 'darjeeling/page';
+import { fetchGitHubStars, pageLoader } from 'darjeeling/page.server';
+import type { Route } from 'darjeeling/route';
+import { siteMeta } from 'darjeeling/site';
 import { Brand } from '@/components/brand';
-import { DocsFooter } from '@/components/docs-footer';
-import { DocsTopbar } from '@/components/docs-topbar';
 import { getMDXComponents } from '@/components/mdx';
 import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
 import { docsPages, ogSlugFor, pageByHref } from '@/lib/docs-pages';
-import { getGithubStars } from '@/lib/github-stars.server';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -23,7 +20,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   const [data, ogRenderer, stars] = await Promise.all([
     pageLoader({ params: { slug: def.slug } }),
     readFile('lib/og.tsx'),
-    getGithubStars(),
+    fetchGitHubStars(site.repo),
   ]);
   const ogSlug = ogSlugFor(def.slug);
   const hash = createHash('sha256')
@@ -43,7 +40,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
-export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   const isIntro = loaderData.slug === '';
   const title = isIntro ? `Docs — ${site.name}` : `${loaderData.title} — ${site.name}`;
@@ -61,36 +58,33 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
   );
 }
 
-export default function Docs({ loaderData }: Route.ComponentProps) {
+export default function Docs({ loaderData }: Route.ComponentProps<typeof loader>) {
   useSectionParam();
   const isIntro = loaderData.slug === '';
   const crumbs = loaderData.breadcrumbs;
   return (
-    <div className="kyber-docs-bp">
-      <DocsTopbar href={loaderData.href} />
-      <DocsPage
-        data={loaderData}
-        brand={<Brand />}
-        pages={docsPages(loaderData.href)}
-        pageTitle={loaderData.navTitle}
-        star={false}
-        titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
-        footer={<DocsFooter path={loaderData.path} initialStars={loaderData.stars} />}
-        before={
-          <>
-            {isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : null}
-            <div className="kyber-doc-kicker" aria-label="Section">
-              {crumbs.map((c, i) => (
-                <span key={`${c}-${i}`} className="kyber-doc-kicker-seg">
-                  {i > 0 ? <span className="kyber-doc-kicker-sep" aria-hidden="true">/</span> : null}
-                  <span>{c}</span>
-                </span>
-              ))}
-            </div>
-          </>
-        }
-        components={getMDXComponents()}
-      />
-    </div>
+    <DocsPage
+      data={loaderData}
+      brand={<Brand />}
+      pages={docsPages(loaderData.href)}
+      pageTitle={loaderData.navTitle}
+      nav={[
+        { label: 'Docs', href: '/docs', active: true },
+        { label: 'Whitepaper', href: '/whitepaper' },
+      ]}
+      titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
+      eyebrow={
+        <span aria-label="Section">
+          {crumbs.map((c, i) => (
+            <span key={`${c}-${i}`} className="kyber-doc-kicker-seg">
+              {i > 0 ? <span className="kyber-doc-kicker-sep" aria-hidden="true">/</span> : null}
+              <span>{c}</span>
+            </span>
+          ))}
+        </span>
+      }
+      before={isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : undefined}
+      components={getMDXComponents()}
+    />
   );
 }

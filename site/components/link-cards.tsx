@@ -1,4 +1,4 @@
-import Link from 'fumadocs-core/link';
+import { Link } from 'darjeeling/components';
 import type { ReactNode } from 'react';
 
 export type CardIconName =

@@ -3,29 +3,21 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "react-router dev",
-    "build": "react-router typegen && tsc && react-router build && node scripts/build-section-cards.mjs && node docs-kit/src/check-links.mjs build/client && node docs-kit/src/check-headings.mjs build/client && node docs-kit/src/sync.mjs . --check",
+    "dev": "vite",
+    "build": "tsc && vite build && node scripts/build-section-cards.mjs && darjeeling-check-links build/client && darjeeling-check-headings build/client && node darjeeling/sync.mjs . --check",
     "start": "vite preview --outDir build/client --port 3411",
-    "sync": "node docs-kit/src/sync.mjs . --check"
+    "sync": "node darjeeling/sync.mjs . --check"
   },
   "dependencies": {
-    "@react-router/node": "8.5.0",
     "@vercel/analytics": "^2.0.1",
-    "docs-kit": "link:./docs-kit",
-    "fumadocs-core": "16.15.1",
-    "fumadocs-mdx": "15.3.1",
-    "fumadocs-twoslash": "3.3.1",
-    "fumadocs-ui": "16.15.1",
-    "isbot": "^5.2.2",
+    "darjeeling": "file:./darjeeling",
     "lucide-react": "^0.511.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "react-router": "8.5.0",
     "shiki": "4.4.3"
   },
   "devDependencies": {
     "@mdx-js/mdx": "3.1.1",
-    "@react-router/dev": "8.5.0",
     "@shikijs/twoslash": "4.4.3",
     "@tailwindcss/vite": "^4.1.0",
     "@types/mdx": "^2.0.13",
@@ -36,12 +28,5 @@
     "tailwindcss": "^4.1.0",
     "typescript": "^5.9.0",
     "vite": "8.3.4"
-  },
-  "devEngines": {
-    "packageManager": {
-      "name": "nub",
-      "version": "^0.10.0",
-      "onFail": "ignore"
-    }
   }
 }

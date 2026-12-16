@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { DocsTwoslashOptions } from 'docs-kit/mdx';
+import type { DocsTwoslashOptions } from 'darjeeling/mdx';
 
 /**
  * Twoslash configuration for Kyber's docs: mounts `kybersql` directly from `../kybersql/src` so

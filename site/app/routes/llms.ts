@@ -1,4 +1,4 @@
-import { markdownOf, sitePageSlugs } from 'docs-kit/page.server';
+import { markdownOf, sitePageSlugs } from 'darjeeling/page.server';
 import { transformDocSource } from './markdown';
 
 export async function loader() {

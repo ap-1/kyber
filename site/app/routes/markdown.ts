@@ -1,7 +1,7 @@
 // Page-as-Markdown route (`/<slug>.md`), extending docs-kit's default markdown route so
 // custom MDX components (LinkCards, whitepaper footnotes, diagrams, benchmark cards) render
 // as clean CommonMark instead of raw JSX.
-import { markdownOf } from 'docs-kit/page.server';
+import { markdownOf } from 'darjeeling/page.server';
 import site from '@/docs.config';
 
 const WHITEPAPER_BLOCKS: Record<string, string> = {

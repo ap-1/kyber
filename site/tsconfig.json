@@ -14,11 +14,9 @@
     "isolatedModules": true,
     "jsx": "react-jsx",
     "paths": {
-      "@/*": ["./*"],
-      "collections/*": ["./.source/*"]
-    },
-    "rootDirs": [".", "./.react-router/types"]
+      "@/*": ["./*"]
+    }
   },
-  "include": ["**/*.ts", "**/*.tsx", ".react-router/types/**/*"],
-  "exclude": ["node_modules", "scripts"]
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules", "scripts", "darjeeling"]
 }

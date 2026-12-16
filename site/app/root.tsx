@@ -1,10 +1,9 @@
 import './global.css';
 import { Analytics } from '@vercel/analytics/react';
-import { DocsErrorBoundary } from 'docs-kit/components';
-import { DocsDocument } from 'docs-kit/document';
+import { DocsErrorBoundary } from 'darjeeling/components';
+import { DocsDocument } from 'darjeeling/document';
+import type { Route } from 'darjeeling/route';
 import type { ReactNode } from 'react';
-import { Outlet } from 'react-router';
-import type { Route } from './+types/root';
 import geistLatin from '../assets/fonts/geist-latin.woff2?url';
 import geistMonoLatin from '../assets/fonts/geist-mono-latin.woff2?url';
 
@@ -44,10 +43,14 @@ const themeIcons = `try {
 const staticIcons =
   '<link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" href="/icon.svg" type="image/svg+xml" sizes="any">';
 
-export function Layout({ children }: { children: ReactNode }) {
+export default function Root({ children }: { children: ReactNode }) {
   return (
     <DocsDocument
       search={{ index: '/search.json' }}
+      tabs={{
+        lang: ['sql', 'typescript', 'python', 'go', 'rust'],
+        'rust-driver': ['sqlx', 'tokio-postgres'],
+      }}
       head={
         <>
           <script dangerouslySetInnerHTML={{ __html: themeIcons }} />
@@ -56,16 +59,8 @@ export function Layout({ children }: { children: ReactNode }) {
       }
     >
       {children}
-    </DocsDocument>
-  );
-}
-
-export default function App() {
-  return (
-    <>
-      <Outlet />
       <Analytics />
-    </>
+    </DocsDocument>
   );
 }
 

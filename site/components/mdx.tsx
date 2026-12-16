@@ -1,8 +1,6 @@
-import { AgentPrompt as BaseAgentPrompt, docsMdxComponents } from 'docs-kit/components';
-import { Tabs as FumadocsTabs } from 'fumadocs-ui/components/tabs';
+import { AgentPrompt as BaseAgentPrompt, docsMdxComponents } from 'darjeeling/components';
 import type { MDXComponents } from 'mdx/types';
-import { useEffect, useRef, type ComponentProps, type ComponentPropsWithoutRef, type ReactNode } from 'react';
-import { Heading } from './heading';
+import type { ComponentPropsWithoutRef, ReactNode } from 'react';
 import {
   ArchitectureDiagram,
   DeltaBenchChart,
@@ -30,22 +28,9 @@ function Code(props: ComponentPropsWithoutRef<'code'>) {
   return <code {...props} className={props.className ? `${props.className} kd-code-long` : 'kd-code-long'} />;
 }
 
-/** Marks persisted tab groups for docs-kit's prepaint script so language choices restore without flash. */
-function Tabs({ groupId, persist, ...props }: ComponentProps<typeof FumadocsTabs>) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const root = ref.current;
-    if (!root || !groupId) return;
-    root.setAttribute('data-tabs-ready', '');
-  }, [groupId]);
-  const marks = groupId ? { 'data-tab-group': groupId, ...(persist ? { 'data-tab-persist': '' } : {}) } : {};
-  return <FumadocsTabs ref={ref} groupId={groupId} persist={persist} {...marks} {...props} />;
-}
-
 export function getMDXComponents(components?: MDXComponents): MDXComponents {
   return docsMdxComponents({
     code: Code,
-    Tabs,
     AgentPrompt,
     LinkCards,
     LinkCard,
@@ -58,9 +43,6 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
     MatcherScaleChart,
     NetworkBytesChart,
     RelatedWorkTable,
-    h2: (props: ComponentPropsWithoutRef<'h2'>) => <Heading as="h2" {...props} />,
-    h3: (props: ComponentPropsWithoutRef<'h3'>) => <Heading as="h3" {...props} />,
-    h4: (props: ComponentPropsWithoutRef<'h4'>) => <Heading as="h4" {...props} />,
     ...components,
   });
 }

@@ -1,9 +1,9 @@
-import { loadPage } from 'docs-kit/page';
-import { pageLoader } from 'docs-kit/page.server';
-import { siteMeta } from 'docs-kit/site';
+import { loadPage } from 'darjeeling/page';
+import { pageLoader } from 'darjeeling/page.server';
+import type { Route } from 'darjeeling/route';
+import { siteMeta } from 'darjeeling/site';
 import { AlertTriangle, Info } from 'lucide-react';
 import { use, useEffect, useState, type ReactNode } from 'react';
-import type { Route } from './+types/whitepaper';
 import newsreaderLatin from '../../assets/fonts/newsreader-latin.woff2?url';
 import { Brand } from '@/components/brand';
 import { sectionLinkUrl } from '@/components/heading';
@@ -25,7 +25,7 @@ export async function loader() {
   return { ...data, image };
 }
 
-export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   return siteMeta(
     { ...site, ogAlt: 'Kyber Whitepaper: A reactivity engine for live queries in Postgres' },
@@ -126,7 +126,7 @@ function WpHeading({
   );
 }
 
-export default function Whitepaper({ loaderData }: Route.ComponentProps) {
+export default function Whitepaper({ loaderData }: Route.ComponentProps<typeof loader>) {
   useSectionParam();
   const files = use(loadPage(loaderData.path));
   const toc = files.flatMap((file) => file.toc).filter((item) => item.depth <= 2);

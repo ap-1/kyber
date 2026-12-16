@@ -1,4 +1,4 @@
-import { defineSite } from 'docs-kit/site';
+import { defineSite } from 'darjeeling/site';
 
 export default defineSite({
   name: 'Kyber',
@@ -8,7 +8,13 @@ export default defineSite({
   description: 'Live queries for Postgres 14 to 19. A Postgres extension and postgres.js-compatible driver that push typed row events on every commit.',
   author: { name: 'Colin McDonnell', url: 'https://github.com/colinhacks' },
   x: { creator: '@colinhacks' },
-  footer: '© 2026 Pullfrog, Inc. · MIT License',
+  nav: [
+    { label: 'Docs', href: '/docs' },
+    { label: 'Whitepaper', href: '/whitepaper' },
+  ],
+  editBase: 'https://github.com/reylosql/kyber/blob/main/site/content/docs',
+  variadic: true,
+  footer: '© 2026 Pullfrog, Inc. · MIT',
   color: '#0e0e0e',
   ogAlt: 'Kyber: live queries for Postgres.',
   pages: [

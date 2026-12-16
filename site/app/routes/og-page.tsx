@@ -1,9 +1,10 @@
-import { source } from 'docs-kit/page.server';
+import { source } from 'darjeeling/page.server';
 import { pageBySlug, slugFromOgParam } from '@/lib/docs-pages';
 import { ogCard } from '@/lib/og';
 
-export async function loader({ params }: { params: { slug?: string } }) {
-  const slug = params.slug ? slugFromOgParam(params.slug) : undefined;
+export async function loader({ params, request }: { params: { slug?: string }; request: Request }) {
+  const param = params.slug ?? /\/og\/([^/]+)\.png$/.exec(new URL(request.url).pathname)?.[1];
+  const slug = param ? slugFromOgParam(param) : undefined;
   if (slug === undefined) throw new Response('Not found', { status: 404 });
   const def = pageBySlug(slug);
   const page = source.getPage(slug ? [slug] : []);

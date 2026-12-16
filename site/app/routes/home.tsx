@@ -1,5 +1,5 @@
-import { siteMeta, structuredData } from 'docs-kit/site';
-import type { Route } from './+types/home';
+import { siteMeta, structuredData } from 'darjeeling/site';
+import type { Route } from 'darjeeling/route';
 import orbitron from '../../assets/fonts/orbitron.woff2?url';
 import { HomeLanding } from '@/components/home-landing';
 import site from '@/docs.config';
@@ -17,7 +17,7 @@ export async function loader() {
   };
 }
 
-export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   return siteMeta(
     { ...site, ogAlt: 'Kyber: Live queries for Postgres.' },
@@ -32,7 +32,7 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
   );
 }
 
-export default function Home({ loaderData }: Route.ComponentProps) {
+export default function Home({ loaderData }: Route.ComponentProps<typeof loader>) {
   const json = structuredData(site, loaderData.description);
   return (
     <>

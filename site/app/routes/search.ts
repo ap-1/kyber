@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { source } from 'docs-kit/page.server';
-import { searchIndex } from 'docs-kit/search';
+import { source } from 'darjeeling/page.server';
+import { searchIndex } from 'darjeeling/search';
 import { DOC_PAGES, slugToUrl } from '@/lib/docs-pages';
 
 export async function loader() {

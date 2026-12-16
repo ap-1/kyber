@@ -1,6 +1,4 @@
 node_modules
-.react-router
-.source
 build
 *.tsbuildinfo
 .DS_Store

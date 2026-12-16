@@ -1,5 +1,5 @@
 import type { ComponentProps } from 'react';
-import type { DocsPage } from 'docs-kit/page';
+import type { DocsPage } from 'darjeeling/page';
 
 export type PageList = NonNullable<ComponentProps<typeof DocsPage>['pages']>;
 
@@ -131,6 +131,7 @@ export function docsPages(current: string): PageList {
     group.items.push({
       title: page.title,
       href: page.href,
+      ...(children !== undefined ? { expandable: true } : {}),
       ...(open ? { items: children.map((c) => ({ title: c.title, href: c.href })) } : {}),
     });
   }
