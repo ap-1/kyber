@@ -102,7 +102,17 @@ board.onPeers(renderPeers);
 addEventListener('keydown', (e) => {
   if (e.code !== 'KeyD' || e.metaKey || e.ctrlKey || e.altKey) return;
   e.preventDefault();
-  if (!e.repeat) board.press();
+  if (!e.repeat) {
+    app.toggleAttribute('data-key-draw', true);
+    board.press();
+  }
 });
-addEventListener('keyup', (e) => e.code === 'KeyD' && board.release());
-addEventListener('blur', () => board.release());
+addEventListener('keyup', (e) => {
+  if (e.code !== 'KeyD') return;
+  app.removeAttribute('data-key-draw');
+  board.release();
+});
+addEventListener('blur', () => {
+  app.removeAttribute('data-key-draw');
+  board.release();
+});

@@ -152,6 +152,8 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   }, [outputLines.length, tab]);
 
   // Holding D draws from the pointer (matching draw.kybersql.com). Capture phase runs before
+  const [keyDrawing, setKeyDrawing] = useState(false);
+
   // Fumadocs's global `d` theme-toggle hotkey so pressing D on the homepage never flips the theme.
   useEffect(() => {
     if (!board) return;
@@ -164,12 +166,21 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
       if (e.code !== 'KeyD' || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (!e.repeat) board.press();
+      if (!e.repeat) {
+        setKeyDrawing(true);
+        board.press();
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'KeyD') board.release();
+      if (e.code === 'KeyD') {
+        setKeyDrawing(false);
+        board.release();
+      }
     };
-    const onBlur = () => board.release();
+    const onBlur = () => {
+      setKeyDrawing(false);
+      board.release();
+    };
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
@@ -272,6 +283,10 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 Draw or click to commit rows to Postgres
               </div>
             )}
+
+            <div className="kd-key-hint" data-active={keyDrawing || undefined} aria-hidden="true">
+              Hold <kbd>D</kbd> to draw
+            </div>
           </div>
         </section>
 
