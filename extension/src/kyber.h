@@ -245,6 +245,7 @@ extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id
 extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern int kyber_decoder_novel(struct LogicalDecodingContext *ctx, int64 id, StringInfo readset);
 extern bool kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
+extern bool kyber_decoder_watches_key(struct LogicalDecodingContext *ctx, int64 id, Oid relid, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
 extern bool kyber_term_fault(int code);
@@ -554,6 +555,7 @@ extern bool kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc);
 extern int kyber_delta_visible_ncols(DeltaPlan *plan);
 extern int kyber_delta_extra_ncols(DeltaPlan *plan);
 extern struct PlannedStmt *kyber_delta_seed_stmt(DeltaPlan *plan, SPIPlanPtr spi);
+extern struct PlannedStmt *kyber_delta_reserve_stmt(DeltaPlan *plan, struct PlannedStmt *stmt, int max_rows, int short_by, int *window, int *ahead);
 extern int kyber_delta_nsec(DeltaPlan *plan);
 extern Oid kyber_delta_sec_relid(DeltaPlan *plan, int sec_idx);
 extern int kyber_delta_sec_rels(DeltaPlan *plan, int sec_idx, const Oid **relids);
@@ -743,6 +745,29 @@ typedef struct DeltaAdd
 	char	  **sec_keys;
 } DeltaAdd;
 
+/*
+ * A row a run read past its window (kyber_delta_reserve_stmt): its key and its two sort values, the score and the key's own, and nothing else of it. A window a change leaves short takes the rows just past it from these, each read again under its key at the change's snapshot (kyber_probe_merge).
+ */
+typedef struct DeltaSpare
+{
+	char	   *key;
+	Datum		sort[2];
+	bool		sortnull[2];
+} DeltaSpare;
+
+/* The most keys a turn may probe and still keep or use a reserve: each is weighed against the reserve's rows. */
+#define KYBER_RESERVE_MAX_KEYS 128
+
+extern int kyber_delta_reserve_left(DeltaEval *ev, const DeltaRows *held, int nkeys, const KyberProbed *keys, const DeltaSpare *reserve, int nreserve, int *vacant);
+
+/* A turn's part of the reserve, for kyber_probe_merge: the rows still just past the window, the first `nprobed` of them probed again under their keys after the turn's own. */
+typedef struct DeltaFill
+{
+	const DeltaSpare *spare;
+	int			usable;			/* how many of the reserve's first rows the turn leaves just past the window (kyber_delta_reserve_left) */
+	int			nprobed;
+} DeltaFill;
+
 /* What a probe's rows do to the result held, worked out without touching it: the rows held that go, by their places ascending and their slots, and the rows that come, by where they go. */
 typedef struct DeltaMerge
 {
@@ -755,9 +780,12 @@ typedef struct DeltaMerge
 	uint64		xor;
 	uint64		first;
 	uint64		last;
+	int			short_by;		/* how many rows a full window was left short of, which only a run or the reserve fills; 0 for none */
+	int			promoted;		/* of those, how many came from the reserve, its first */
+	int			reserve_left;	/* how many of the reserve's rows after those are still just past the window */
 } DeltaMerge;
 
-extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, DeltaMerge *out, StringInfo edits, List **touched);
+extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, const DeltaFill *fill, DeltaMerge *out, StringInfo edits, List **touched);
 extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRows *rows, int *capacity);
 #ifdef KYBER_PROBATION
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes, int *from);

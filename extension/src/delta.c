@@ -25,11 +25,13 @@
 #include "access/xact.h"
 #include "catalog/index.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_language.h"
+#include "catalog/pg_opclass.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
@@ -4445,6 +4447,172 @@ kyber_delta_seed_stmt(DeltaPlan *p, SPIPlanPtr plan)
 }
 
 /*
+ * A column a read past the window may return: a plain column of the table, of a type the run's receiver need not print to keep the row's key and sort values (rows_receive). Nothing of such a row is computed but what the scan hands over, and nothing of it is printed or detoasted until a probe reads it again under its key.
+ */
+static bool
+reserve_column(Node *node)
+{
+	Var		   *var;
+
+	if (!IsA(node, Var))
+		return false;
+	var = (Var *) node;
+	if (var->varattno <= 0 || var->varlevelsup != 0)
+		return false;
+	switch (var->vartype)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case TEXTOID:
+		case VARCHAROID:
+		case TIMESTAMPTZOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+reserve_columns(List *tlist)
+{
+	ListCell   *lc;
+
+	foreach(lc, tlist)
+		if (!reserve_column((Node *) lfirst_node(TargetEntry, lc)->expr))
+			return false;
+	return true;
+}
+
+/* Whether an ORDER BY item sorts a column by the integer comparison of its type, as the index column of `opclass` orders it. */
+static bool
+reserve_order(SortGroupClause *sc, Var *var, Oid opclass)
+{
+	RegProcedure fn = get_opcode(sc->sortop);
+
+	if (var->vartype == INT4OID)
+		return opclass == INT4_BTREE_OPS_OID && (fn == F_INT4LT || fn == F_INT4GT);
+	if (var->vartype == INT8OID)
+		return opclass == INT8_BTREE_OPS_OID && (fn == F_INT8LT || fn == F_INT8GT);
+	return false;
+}
+
+/* A window smaller than this keeps nothing past it: a run of it costs little more than a probe. */
+#define RESERVE_MIN_WINDOW 128
+/* Nor one larger than this, which was not measured. */
+#define RESERVE_MAX_WINDOW 100000
+
+/*
+ * The run's statement made to read past its window, or NULL: the same plan, its LIMIT `*ahead` more than the window's `*window`, the rows past the window kept only as their keys and sort values (DeltaSpare). A window a change leaves short (`short_by`, as kyber_probe_merge found it) then takes the rows just past it from these, rather than from a run.
+ *
+ * Only a statement whose rows past the window cost what its window's do, and raise nothing its window's did not: one table, read whole in its ORDER BY's order by a btree index of the score and the key, both integers compared by their types' own operators, that key the table's replica identity and the result's last sort column, every column a plain one of a type kept without being printed (reserve_column), and nothing else: no filter, policy, join, sublink, function, lock, OFFSET or ties. The executor reads the rows past the window as it reads the window's, through the same index, so the read set the run registers covers them: their keys are among those its scan returned, and its watermark is the last of them (observer.c). A plan that is anything else reads no further than its window.
+ */
+PlannedStmt *
+kyber_delta_reserve_stmt(DeltaPlan *p, PlannedStmt *stmt, int max_rows, int short_by, int *window, int *ahead)
+{
+	Query	   *q = p->query;
+	Plan	   *plan = stmt->planTree;
+	Limit	   *limit;
+	Plan	   *scan;
+	Const	   *count;
+	RangeTblEntry *rte;
+	SortGroupClause *by_score;
+	SortGroupClause *by_key;
+	Var		   *score;
+	Var		   *key;
+	Oid			indexid;
+	Relation	table;
+	Relation	index;
+	int64		n;
+	int			extra;
+	bool		ok;
+
+	/* The classification: a total order of the score, then the visible key, over one table's rows. */
+	if (q == NULL || short_by <= 0 || p->limit == NULL || !IsA(p->limit, Const) || !p->window_total ||
+		p->nsort != 2 || p->nkeys != 1 || p->nsec != 0 || p->grouped || p->windowed || p->keyless ||
+		p->maintain != NULL || p->outer != 0 || p->ndriving != 1 ||
+		p->keycols[0] < 0 || p->keycols[0] >= p->visible_ncols || p->sortcol[1] != p->keycols[0] ||
+		p->sortcol[0] < 0 || p->sortcol[0] >= p->ncols || p->sortcol[0] == p->keycols[0] ||
+		!p->target_byval[p->sortcol[0]] || !p->target_byval[p->keycols[0]] ||
+		(p->keytypes[0] != INT4OID && p->keytypes[0] != INT8OID))
+		return NULL;
+	/* The query: its ORDER BY, LIMIT and columns, and nothing else. */
+	if (q->commandType != CMD_SELECT || q->utilityStmt != NULL || q->hasAggs || q->hasWindowFuncs ||
+		q->hasTargetSRFs || q->hasSubLinks || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE ||
+		q->hasForUpdate || q->hasRowSecurity || q->cteList != NIL || q->groupClause != NIL ||
+		q->groupingSets != NIL || q->havingQual != NULL || q->windowClause != NIL || q->distinctClause != NIL ||
+		q->setOperations != NULL || q->rowMarks != NIL || q->limitOffset != NULL ||
+		q->limitOption != LIMIT_OPTION_COUNT || list_length(q->rtable) != 1 || q->jointree == NULL ||
+		q->jointree->quals != NULL || list_length(q->jointree->fromlist) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef) || list_length(q->sortClause) != 2 ||
+		!reserve_columns(q->targetList))
+		return NULL;
+	rte = linitial_node(RangeTblEntry, q->rtable);
+	if (rte->rtekind != RTE_RELATION || rte->relid != p->relid || rte->relkind != RELKIND_RELATION ||
+		rte->securityQuals != NIL || rte->tablesample != NULL)
+		return NULL;
+	by_score = linitial_node(SortGroupClause, q->sortClause);
+	by_key = lsecond_node(SortGroupClause, q->sortClause);
+	score = (Var *) get_sortgroupclause_expr(by_score, q->targetList);
+	key = (Var *) get_sortgroupclause_expr(by_key, q->targetList);
+	if (!IsA(score, Var) || !IsA(key, Var) || key->varattno != p->keyatts[0] || key->vartype != p->keytypes[0] ||
+		score->varattno == key->varattno || by_score->sortop != p->sortop[0] || by_key->sortop != p->sortop[1])
+		return NULL;
+	/* The plan: a LIMIT of a constant over a scan of that index alone, every column a plain one. */
+	if (stmt->commandType != CMD_SELECT || stmt->hasModifyingCTE || stmt->subplans != NIL || stmt->rowMarks != NIL ||
+		!IsA(plan, Limit) || plan->qual != NIL || plan->initPlan != NIL || !reserve_columns(plan->targetlist))
+		return NULL;
+	limit = (Limit *) plan;
+	if (limit->limitOffset != NULL || limit->limitOption != LIMIT_OPTION_COUNT || limit->limitCount == NULL ||
+		!IsA(limit->limitCount, Const) || outerPlan(plan) == NULL)
+		return NULL;
+	count = (Const *) limit->limitCount;
+	if (count->constisnull || count->consttype != INT8OID)
+		return NULL;
+	n = DatumGetInt64(count->constvalue);
+	if (n != kyber_delta_limit_const(p) || n < RESERVE_MIN_WINDOW || n > RESERVE_MAX_WINDOW)
+		return NULL;
+	/* What was measured: a small window takes a few rows more, a large one more again, and most where a change left it many short. */
+	extra = n < 512 ? 32 : (n >= 2048 && short_by >= 8 ? 512 : 128);
+	/* Every row the executor returns counts toward the run's rows (run_attempt). */
+	if (max_rows > 0 && n + extra > max_rows)
+		return NULL;
+	scan = outerPlan(plan);
+	if (scan->qual != NIL || scan->initPlan != NIL || outerPlan(scan) != NULL || innerPlan(scan) != NULL ||
+		!reserve_columns(scan->targetlist))
+		return NULL;
+	if (IsA(scan, IndexScan) && ((IndexScan *) scan)->indexqual == NIL && ((IndexScan *) scan)->indexorderby == NIL)
+		indexid = ((IndexScan *) scan)->indexid;
+	else if (IsA(scan, IndexOnlyScan) && ((IndexOnlyScan *) scan)->indexqual == NIL && ((IndexOnlyScan *) scan)->indexorderby == NIL)
+		indexid = ((IndexOnlyScan *) scan)->indexid;
+	else
+		return NULL;
+	/* The catalog: a heap table with no policies and every change logged, and a btree of the score and the key, ordered by their integer classes. The run holds the table's lock already, and its index's as its executor starts. */
+	table = table_open(p->relid, AccessShareLock);
+	index = index_open(indexid, AccessShareLock);
+	ok = table->rd_rel->relkind == RELKIND_RELATION && !table->rd_rel->relrowsecurity &&
+		table->rd_rel->relam == HEAP_TABLE_AM_OID && table->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
+		index->rd_rel->relam == BTREE_AM_OID && index->rd_index->indrelid == p->relid &&
+		index->rd_index->indnkeyatts == 2 &&
+		index->rd_index->indkey.values[0] == score->varattno && index->rd_index->indkey.values[1] == key->varattno &&
+		heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL) &&
+		heap_attisnull(index->rd_indextuple, Anum_pg_index_indexprs, NULL) &&
+		reserve_order(by_score, score, get_index_column_opclass(indexid, 1)) &&
+		reserve_order(by_key, key, get_index_column_opclass(indexid, 2));
+	index_close(index, AccessShareLock);
+	table_close(table, AccessShareLock);
+	if (!ok)
+		return NULL;
+	/* A copy of its own: the plan cache's is shared, and the next run reads as far as its own does. */
+	stmt = copyObject(stmt);
+	((Const *) ((Limit *) stmt->planTree)->limitCount)->constvalue = Int64GetDatum(n + extra);
+	*window = (int) n;
+	*ahead = extra;
+	return stmt;
+}
+
+/*
  * Whether reading past a run's window can fail where the run did not. A run that stopped at its
  * LIMIT evaluated nothing of the rows after it, and the read past evaluates the next row's filters,
  * joins and sort values, which a function that raises on its arguments' values can fail on: a
@@ -8371,6 +8539,70 @@ place_cmp(void *arg, int32 slot)
 	return cmp;
 }
 
+/*
+ * How much of a reserve (DeltaSpare) a turn's probes leave standing: how many of its first rows are still the rows just past the window once the probes' rows are merged, and in `*vacant` how many places the window is left short, both as kyber_probe_merge places each row. The reserve's rows are the ones a run read just past the window, kept by every turn since, so the only rows that can come before one of them are those a turn names:
+ *
+ * - a key held in the window whose row is gone, or comes back at or before the window's last row, leaves the reserve as it was, its place a vacancy or not;
+ * - a row that comes back past the window's last row, held or not, comes before every reserve row it sorts before, so the reserve stops at the first of those, and at a reserve row's own key, whatever its row became;
+ * - a row that comes into the window from outside it pushes the window's last row past it, a row the reserve does not hold, and so does a key with more than one row, or a row under another key than its own: no reserve is left.
+ *
+ * Every row from the window's last to the last reserve row left is the read set's (kyber_delta_reserve_stmt), so a turn names any row that comes among them.
+ */
+int
+kyber_delta_reserve_left(DeltaEval *ev, const DeltaRows *h, int nkeys, const KyberProbed *keys, const DeltaSpare *reserve, int nreserve, int *vacant)
+{
+	DeltaPlan  *p = ev->plan;
+	int32		last;
+	int			left = nreserve;
+	int			k;
+	int			i;
+
+	*vacant = 0;
+	if (nreserve <= 0 || h->nrows == 0 || h->index == NULL || p->nsort != 2 || nkeys > KYBER_RESERVE_MAX_KEYS)
+		return 0;
+	last = held_at(&h->index->order, h->nrows - 1);
+	for (k = 0; k < nkeys && left > 0; k++)
+	{
+		const KyberProbed *pk = &keys[k];
+		bool		held = kyber_delta_holds(h, pk->key);
+
+		if (pk->nrows > 1 || (pk->nrows == 1 && strcmp(pk->keys[0], pk->key) != 0))
+			return 0;
+		if (pk->nrows == 1)
+		{
+			PlaceArg	pa = {ev, h, pk->sort, pk->sortnull};
+
+			if (place_cmp(&pa, last) <= 0)
+			{
+				if (!held)
+					return 0;
+				continue;
+			}
+		}
+		if (held)
+			(*vacant)++;
+		/* A held row that is gone comes before no reserve row. */
+		if (held && pk->nrows == 0)
+			continue;
+		for (i = 0; i < left; i++)
+		{
+			int			cmp = 0;
+			int			c;
+
+			if (strcmp(reserve[i].key, pk->key) == 0)
+				break;
+			if (pk->nrows == 0)
+				continue;
+			for (c = 0; c < 2 && cmp == 0; c++)
+				cmp = ApplySortComparator(pk->sort[c], pk->sortnull[c], reserve[i].sort[c], reserve[i].sortnull[c], &ev->ssup[c]);
+			if (cmp <= 0)
+				break;
+		}
+		left = i;
+	}
+	return left;
+}
+
 typedef struct AddOrder
 {
 	DeltaEval  *ev;
@@ -8609,10 +8841,10 @@ add_at_cmp(const void *a, const void *b)
 }
 
 /*
- * What these keys' probes do to the result held, worked out without touching it, and the edits that say so, in order: every row held under a key probed for, or under the key of a row that came back, goes, and what came back goes where the statement's own comparators put it, or with no ORDER BY where bag_replace does; under each key probed for, a row that came back as it was stays where it is (keep_identical). Equal values under them mean a run alone says which comes first. Beyond a full window nothing is held: a row after where its last stood stays out, and when fewer rows than the window are left at or before that place, only a run can find the rest. False when only a run can answer; nothing is then changed, and kyber_delta_apply makes the rest so when the query's turn writes it.
+ * What these keys' probes do to the result held, worked out without touching it, and the edits that say so, in order: every row held under a key probed for, or under the key of a row that came back, goes, and what came back goes where the statement's own comparators put it, or with no ORDER BY where bag_replace does; under each key probed for, a row that came back as it was stays where it is (keep_identical). Equal values under them mean a run alone says which comes first. Beyond a full window nothing is held but a reserve (`fill`, NULL for none): a row after where its last stood stays out, and when fewer rows than the window are left at or before that place, the rest are the reserve's first rows where the turn left them standing and probed them again, after `keys`, else only a run can find them. False when only a run can answer; nothing is then changed, and kyber_delta_apply makes the rest so when the query's turn writes it.
  */
 bool
-kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *h, DeltaMerge *out, StringInfo edits, List **touched)
+kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *h, const DeltaFill *fill, DeltaMerge *out, StringInfo edits, List **touched)
 {
 	DeltaPlan  *p = ev->plan;
 	const HeldOrder *order = &h->index->order;
@@ -8754,9 +8986,40 @@ placed:
 		add[i].at = add[i].at - g + i;
 	}
 	total = h->nrows - ngone + nadd;
-	/* Fewer rows than the window at or before where its last stood: what comes next is beyond what is held. */
+	/*
+	 * A full window left short: the rows that come next are beyond what is held. They are the reserve's first rows where the turn left those just past the window (kyber_delta_reserve_left) and probed them again under their keys after its own, each as the run that read past the window found it; else only a run can find them.
+	 */
 	if (full && total < window)
-		return false;
+	{
+		int			need = (int) window - total;
+
+		out->short_by = need;
+		/*
+		 * A run's diff moves a row whose columns all stayed as they were (edits_json), where a merge takes it out and puts it back. With the score not among the columns, a row that came back to another place can be such a row, and only a run says which edits it is.
+		 */
+		if (fill == NULL || stride != 2 || fill->usable < need || fill->nprobed < need ||
+			(nadd > 0 && p->sortcol[0] >= p->visible_ncols))
+			return false;
+		add = repalloc(add, sizeof(DeltaAdd) * (nadd + need));
+		for (i = 0; i < need; i++)
+		{
+			const KyberProbed *pk = &keys[nkeys + i];
+			const DeltaSpare *spare = &fill->spare[i];
+			int			c;
+
+			if (pk->nrows != 1 || strcmp(pk->key, spare->key) != 0 || strcmp(pk->keys[0], spare->key) != 0)
+				return false;
+			for (c = 0; c < stride; c++)
+				if (ApplySortComparator(pk->sort[c], pk->sortnull[c], spare->sort[c], spare->sortnull[c], &ev->ssup[c]) != 0)
+					return false;
+			fill_add(p, &add[nadd], pk, 0);
+			add[nadd++].at = total++;
+		}
+		out->promoted = need;
+	}
+	/* What is left of the reserve after the rows the window took: none where rows were pushed past the window, which the reserve does not hold. */
+	if (fill != NULL && full && own && total == window)
+		out->reserve_left = fill->usable - out->promoted;
 	/* Past the window, the last rows as merged stay out, held or come. */
 	if (window >= 0 && total > window)
 	{

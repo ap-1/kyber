@@ -2442,6 +2442,7 @@ typedef struct LiveResult
 	int			workers;		/* the parallel workers its plans launched, whose time it took too */
 	bool		depends_held;	/* the capture held every relation its plans named (kyber_capture_depends_shape) */
 	bool		calls_bodies;	/* a plan called a function with a body of its own */
+	int			ahead;			/* the rows it read past its window (kyber_delta_reserve_stmt), whose keys and sort values follow its rows' in keys, sort and sortnull */
 } LiveResult;
 
 /*
@@ -2472,6 +2473,13 @@ typedef struct KeptResult
 	uint64		delta_gen;
 	bool		bag;			/* its statement has no ORDER BY: its rows are a multiset, in no order a run need return them in */
 	Size		bytes;			/* at least its rows' text: the last run's, and every row a change added since, none taken off for what changes removed */
+	/*
+	 * On the delta path, the rows just past a full window, as the last run read them past it and the turns since have left them (kyber_delta_reserve_left): reserve[0] the first of them, nreserve of them, in a context of their own, which the budget counts as the query's. `reserve_gen` tells this reserve from any other, for a turn worked out against it. NULL for none.
+	 */
+	MemoryContext reserve_cxt;
+	DeltaSpare *reserve;
+	int			nreserve;
+	uint64		reserve_gen;
 } KeptResult;
 
 /*
@@ -2563,6 +2571,8 @@ typedef struct LiveQuery
 	uint64		ring_complete_xid;	/* the first full xid whose ring frame holds every row it writes of the tables its last run depended on (ring_keep_watches); 0 for none */
 	Oid		   *ring_pending_rels;	/* the tables ring_pending_watch lists it under while a run is owed it, NULL for none */
 	int			nring_pending_rels;
+	int			short_by;		/* the most rows a change left its full window short of, which only a run filled: its runs read past the window, and keep a reserve (kyber_delta_reserve_stmt); 0 until then */
+	bool		reserve_over;	/* a reserve took the worker past its budget: its runs read no further than their window */
 } LiveQuery;
 
 /* The most tables a query's probes may have read since its last run that the ring holds no keys of (DeltaQuery.ring_probed): past them, its turn is a run's. */
@@ -7802,6 +7812,8 @@ typedef struct RowsDest
 #endif
 	int			nsort;
 	int			nsec;
+	int			window;			/* a run that reads past its window (kyber_delta_reserve_stmt): the window's rows, which come as any run's do; 0 for none */
+	int			ahead;			/* and the most rows past it, each kept as its key and sort values alone */
 	bool		has_visible_ncols;
 	int			visible_ncols;	/* when has_visible_ncols: serialize only first visible_ncols, seed from full slot */
 	char	  **colnames;		/* what every run of this receiver shares: a family's are of one plan */
@@ -7993,6 +8005,37 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 		return false;
 	}
 	MemoryContextReset(d->row);
+	/*
+	 * A row past the window, which no client is shown: its key and sort values, and nothing printed or detoasted. A key that cannot be made, or a classification that sorts by anything but the two, ends the read there, and the run keeps no reserve.
+	 */
+	if (d->window > 0 && r->nrows == d->window)
+	{
+		int			at = r->nrows + r->ahead;
+		int			room = d->window + d->ahead;
+
+		if (d->seed == NULL || d->nsort != 2 || d->nsec != 0 || r->seed_failed || r->ahead >= d->ahead)
+		{
+			r->ahead = 0;
+			MemoryContextSwitchTo(old);
+			return false;
+		}
+		MemoryContextSwitchTo(d->keep);
+		if (r->ahead == 0 && room > d->room)
+		{
+			r->keys = repalloc(r->keys, sizeof(char *) * room);
+			r->sort = repalloc(r->sort, sizeof(Datum) * 2 * room);
+			r->sortnull = repalloc(r->sortnull, sizeof(bool) * 2 * room);
+		}
+		if (!kyber_delta_seed_row(d->seed, slot, &r->keys[at], &r->sort[2 * at], &r->sortnull[2 * at], NULL))
+		{
+			r->ahead = 0;
+			MemoryContextSwitchTo(old);
+			return false;
+		}
+		r->ahead++;
+		MemoryContextSwitchTo(old);
+		return true;
+	}
 	slot_getallattrs(slot);
 	initStringInfo(&row);
 	appendStringInfoChar(&row, '[');
@@ -10621,6 +10664,18 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				if (using_core_ring && !in_delta_check)
 					KyberWatchBeginRecord((uint64) q->id, MyDatabaseId);
 #endif
+				/*
+				 * A full window a change left short, which only a run filled: its runs read past the window where the plan lets them (kyber_delta_reserve_stmt), and the next change that leaves it short takes the rows from what they read. The plan read is a copy of the kept plan's, in the batch's memory; not a check's, which changes nothing, nor on the commit ring, whose watermark is a filter of its own.
+				 */
+				if (dest.seed != NULL && q->short_by > 0 && !q->reserve_over && seed_cplan != NULL && !using_core_ring && !in_delta_check &&
+					(seed_stmt != NULL || list_length(seed_cplan->stmt_list) == 1))
+				{
+					PlannedStmt *ahead = kyber_delta_reserve_stmt(dest.seed, seed_stmt != NULL ? seed_stmt : linitial_node(PlannedStmt, seed_cplan->stmt_list),
+																q->max_rows, q->short_by, &dest.window, &dest.ahead);
+
+					if (ahead != NULL)
+						seed_stmt = ahead;
+				}
 				if (seed_stmt != NULL)
 				{
 					QueryDesc  *sqd = CreateQueryDesc(seed_stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
@@ -10635,6 +10690,10 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					ExecutorFinish(sqd);
 					ExecutorEnd(sqd);
 					FreeQueryDesc(sqd);
+					/* The rows past the window follow its last in the statement's own order, or none is kept. */
+					if (dest.result->ahead > 0 &&
+						(dest.result->nrows != dest.window || !kyber_delta_rows_ordered(dest.seed, dest.result->nrows + dest.result->ahead, dest.result->sort, dest.result->sortnull)))
+						dest.result->ahead = 0;
 					if (seed_cplan != NULL)
 						ReleaseCachedPlan(seed_cplan, CurrentResourceOwner);
 				}
@@ -11597,6 +11656,18 @@ refuse_too_big(Sub *s, Size len)
 
 static DeltaRows rows_of(KeptResult *r);
 
+/* Lets go of the rows a result keeps past its window. */
+static void
+drop_reserve(KeptResult *kept)
+{
+	if (kept->reserve_cxt != NULL)
+		MemoryContextDelete(kept->reserve_cxt);
+	kept->reserve_cxt = NULL;
+	kept->reserve = NULL;
+	kept->nreserve = 0;
+	kept->reserve_gen++;
+}
+
 /*
  * Lets go of the delta path's seeds a result holds. Its keyed hashes stay, which a run's diff reads by
  * place: put back in the result's order where changes left the rows in other slots, unless the caller
@@ -11605,6 +11676,8 @@ static DeltaRows rows_of(KeptResult *r);
 static void
 drop_seeds(KeptResult *kept, bool reorder)
 {
+	/* The reserve serves only the rows it follows. */
+	drop_reserve(kept);
 	if (kept->seed_cxt == NULL)
 		return;
 	if (kept->index != NULL && reorder)
@@ -11680,6 +11753,23 @@ keep_result(LiveQuery *q, LiveResult *result)
 		kept->digests = palloc(sizeof(uint64) * kept->capacity);
 		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
 		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, result->sec_keys, &kept->keys, &kept->sort, &kept->sortnull, &kept->sec_keys);
+		/* The rows the run read past its window, in a context of their own, which a query past the budget lets go of first (finish_run). */
+		if (result->ahead > 0 && kyber_delta_nsort(q->kept->delta) == 2)
+		{
+			kept->reserve_cxt = AllocSetContextCreate(q->cxt, "kyber delta reserve", ALLOCSET_SMALL_SIZES);
+			MemoryContextSwitchTo(kept->reserve_cxt);
+			kept->reserve = palloc(sizeof(DeltaSpare) * result->ahead);
+			for (i = 0; i < result->ahead; i++)
+			{
+				int			at = result->nrows + i;
+
+				kept->reserve[i].key = pstrdup(result->keys[at]);
+				memcpy(kept->reserve[i].sort, &result->sort[2 * at], sizeof(Datum) * 2);
+				memcpy(kept->reserve[i].sortnull, &result->sortnull[2 * at], sizeof(bool) * 2);
+			}
+			kept->nreserve = result->ahead;
+			MemoryContextSwitchTo(kept->seed_cxt);
+		}
 		kept->delta_gen = result->delta_gen;
 		kept->bag = kyber_delta_nsort(q->kept->delta) == 0;
 	}
@@ -12797,6 +12887,7 @@ typedef struct DeltaOutcome
 	double		elapsed_ms;		/* what its probes and merge took, with its share of what the batch's probes shared */
 	double		delayed_ms;		/* of that, its part of the time the machine kept the worker from the CPU (run_delay_us): kyber.rerun_max_share charges the rest */
 	bool		family;			/* its rows came from a family probe (probe_family) */
+	uint64		reserve_gen;	/* the reserve its merge was worked out against (KeptResult.reserve_gen) */
 } DeltaOutcome;
 
 /* A statement's text hashed, as the list of those off the path knows it. */
@@ -13180,6 +13271,16 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
+	/* The reserve the turn was worked out against, less the rows the window took from it, and those the turn left out of place; any other turn leaves none. */
+	if (r->reserve != NULL && o->reserve_gen == r->reserve_gen && o->merge.reserve_left > 0 &&
+		o->merge.promoted + o->merge.reserve_left <= r->nreserve)
+	{
+		r->reserve += o->merge.promoted;
+		r->nreserve = o->merge.reserve_left;
+		r->reserve_gen++;
+	}
+	else
+		drop_reserve(r);
 	r->bytes += o->edits.len;
 	rows_put(r, &held);
 #if HAVE_KYBER_CORE
@@ -14517,6 +14618,13 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	{
 		keep_result(q, result);
 		budget_charge(q);
+		/* The rows read past the window are the first a query past the budget lets go of: they only spare it runs, and its runs read no further than the window from then on. */
+		if (q->result->reserve_cxt != NULL && budget_limit() > 0 && budget_used() > budget_limit())
+		{
+			drop_reserve(q->result);
+			q->reserve_over = true;
+			budget_charge(q);
+		}
 		if (grew && result->keys && budget_limit() > 0 && budget_used() > budget_limit())
 		{
 			drop_seeds(q->result, true);
@@ -16509,6 +16617,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			ListCell   *cc;
 			KyberProbed *keys = NULL;
 			int			nprobed;
+			KyberProbed *own_keys = NULL;	/* the turn's own keys, then the reserve's rows probed after them; NULL before that pass */
+			int			nown = 0;
+			DeltaFill	fill = {NULL, 0, 0};
+			bool		reserve_turn;
 			bool		answered = true;
 			uint64		folds_before = folds;
 			instr_time	moving;
@@ -17248,6 +17360,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					answered = false;
 				}
 			}
+			/* A turn that can keep a reserve or take rows from it: the driving table's changes alone, under a key of one column, on logical decoding, as many as a reserve is weighed against. */
+			reserve_turn = answered && m->result->reserve != NULL && !using_core_ring && dctx != NULL && !fam && !capture && kept == NULL &&
+				!joined && !any_sec_visible && nkeys == 1 && nprobed > 0 && nprobed <= KYBER_RESERVE_MAX_KEYS;
+probe_reserve:
 			/* Many keys of one column go to one executor as an array, and each row it returns goes under its own key (group_probed). A group is probed or folded apart. */
 			batch_run = !fam && OidIsValid(batch_type) && !kyber_delta_grouped(k->delta) && nprobed >= PROBE_BATCH_MIN;
 			if (batch_run && bqd == NULL)
@@ -17543,6 +17659,44 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					}
 				}
 			}
+			/*
+			 * A full window the turn leaves short takes the rows just past it from the reserve its last run read past it (DeltaSpare), where the turn leaves them the rows just past it (kyber_delta_reserve_left): each probed again under its key, as the turn's own keys were, on the same executors at the same snapshot, so that the window takes the row Postgres returns for it now. A turn that probes nothing of a row it cannot account for keeps what is left of the reserve; any other lets it go (delta_finish). A row taken must be one whose later change reaches the query by its key (kyber_decoder_watches_key): it left the range the run read through its key alone.
+			 */
+			if (own_keys != NULL)
+			{
+				keys = own_keys;
+				nprobed = nown + fill.nprobed;
+			}
+			else if (answered && reserve_turn && m->result->nreserve > 0)
+			{
+				DeltaRows	held = rows_of(m->result);
+				int			vacant;
+
+				fill.spare = m->result->reserve;
+				fill.usable = kyber_delta_reserve_left(ev, &held, nprobed, keys, m->result->reserve, m->result->nreserve, &vacant);
+				if (vacant > 0 && vacant <= fill.usable)
+				{
+					for (i = 0; i < vacant; i++)
+						if (fill.spare[i].sortnull[1] || !kyber_decoder_watches_key(dctx, m->id, relid, fill.spare[i].key))
+							break;
+					if (i == vacant)
+					{
+						own_keys = palloc0(sizeof(KyberProbed) * (nprobed + vacant));
+						memcpy(own_keys, keys, sizeof(KyberProbed) * nprobed);
+						nown = nprobed;
+						fill.nprobed = vacant;
+						keys = own_keys + nown;
+						nprobed = vacant;
+						/* The key's value is its sort value: the key is the last sort column (kyber_delta_reserve_stmt). */
+						for (i = 0; i < vacant; i++)
+						{
+							keys[i].key = fill.spare[i].key;
+							keys[i].values[0] = fill.spare[i].sort[1];
+						}
+						goto probe_reserve;
+					}
+				}
+			}
 #if RING_PROBE_WATCHES
 			if (recording && !answered)
 				KyberWatchAbortRecord();
@@ -17567,7 +17721,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				o->snapshot_number = snapshot_number;
 				o->family = fam;
 				initStringInfo(&o->edits);
-				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed, keys, &held, &o->merge, &o->edits, &o->touched) &&
+				o->reserve_gen = m->result->reserve_gen;
+				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed - fill.nprobed, keys, &held, fill.spare != NULL ? &fill : NULL, &o->merge, &o->edits, &o->touched) &&
 					(m->max_rows <= 0 || o->merge.nrows <= m->max_rows) &&
 					(m->max_bytes <= 0 || m->result->bytes + o->edits.len <= (Size) m->max_bytes) &&
 					m->result->bytes + o->edits.len < kyber_delivery_limit())
@@ -17579,6 +17734,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					if (kept != NULL)
 						m->delta->moved_at = snapshot_number;
 				}
+				/* A full window the turn left short: its runs read past it from now on. */
+				if (o->merge.short_by > m->short_by)
+					m->short_by = o->merge.short_by;
 				MemoryContextSwitchTo(cxt);
 				if (!fam)
 					disarm_rerun_limits();
