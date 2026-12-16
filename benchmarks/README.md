@@ -494,6 +494,44 @@ Network traffic is independent of RTT and write durability. On a 5,000-player ta
 - **Cloud Firestore:** Sends a single-document delta on an in-place rename, but resets the watch target and re-streams all 1,000 documents when a `limit(1000)` rank shift changes the matched count.
 - **Neon Realtime:** Transfers full `rows` replacement events on every ordered query change (`ORDER BY` disables incremental diff mode in `@neon/realtime` 0.2.3; an unordered `WHERE` query on the same table receives 405.4 B `upsert` diffs).
 
+## Supabase Broadcast with query refetch
+
+The main self-hosted tables above pair Supabase Broadcast with custom client-side top-K patching and an in-memory room join. Many apps instead fire a minimal `realtime.send` trigger with only an invalidation key and re-run their prepared SQL query on each broadcast (at most one refetch in flight, coalesced).
+
+We measured that plain pattern across three workloads on the same two-VM `c3-standard-4` setup (0.71 ms median VPC TCP RTT, [env-broadcast-refetch.json](./data/env-broadcast-refetch.json)).
+
+### Top-10 leaderboard (8 concurrent writers)
+
+Three rotated rounds of four seconds per rate (`maxPending = 64`), plus 60 isolated writes (2.53 ms median, 2.77 ms p95):
+
+| Offered/s | Writes sent | Delivered % | Updates/s | Median from send (ms) | Reply to result (ms) | Median gap (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 240 | 100% | 100.0% | 240.0 | 2.28 | 0.89 | 4.17 |
+| 480 | 100% | 99.9% | 479.3 | 2.23 | 0.88 | 2.08 |
+| 960 | 100% | 98.4% | 943.9 | 2.15 | 0.85 | 1.03 |
+| 1,920 | 100% | 72.8% | 1,396.8 | 1.98 | 0.40 | 0.68 |
+
+Sending only `{league: 7}` skips `to_jsonb(new)` serialization and snapshot checks on the write path. Plain refetch runs faster than hand-patched Broadcast at 1,920 writes a second while still trailing Kyber.
+
+### 1,000-room join and 1,000-row wire bandwidth
+
+Broadcast sends only the changed author ID on a rename. The client must either run a custom reverse-lookup query (`SELECT DISTINCT room WHERE author = $1`) before refetching the three affected rooms or refetch every subscribed room:
+
+| Workload | Samples | Median (ms) | p95 (ms) | Write reply (ms) | Reply to result (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000-room join (SQL-routed, 3 rooms) | 300 | 3.54 | 4.09 | 1.46 | 2.07 |
+| 1,000-room join (refetch all 1,000 rooms) | 15 | 32.31 | 39.16 | 1.51 | 30.76 |
+
+On the 5,000-player leaderboard, [leaderboard.mjs](../kybersql/bench/rooms/leaderboard.mjs) (`refetch` mode) re-runs the full 1,000-row query after each broadcast:
+
+| Operation | Writes | Bytes per change | Median (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000-row demote | 75 | 36,142.4 | 3.02 | 3.41 |
+| 1,000-row rename | 25 | 36,052.9 | 3.89 | 4.45 |
+
+- **Routing code vs. fan-out:** Without a hand-written reverse-lookup query, refetching all 1,000 rooms raises median latency roughly ninefold.
+- **Full-result wire traffic:** Re-running a 1,000-row query on every change transfers 36.1 KB per update, compared with 195.9 B for Kyber's server-side diff.
+
 ## Unwatched-table Postgres overhead
 
 To measure the tax of loading `kyber` on ordinary writes, [overhead.mjs](../kybersql/bench/rooms/overhead.mjs) updates an unrelated 1,000-row table across four Postgres 18.7 configurations. Each of three rotated rounds runs 200 isolated writes and 1,000 writes a second for four seconds on `c3-standard-4`:
@@ -572,6 +610,9 @@ gzip -dc benchmarks/data/notify-self-hosted.jsonl.gz | node kybersql/bench/rooms
 gzip -dc benchmarks/data/leaderboard-hosted.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
 gzip -dc benchmarks/data/rooms-hosted.jsonl.gz | node kybersql/bench/rooms/summary.mjs
 gzip -dc benchmarks/data/wire-hosted.jsonl.gz | node kybersql/bench/rooms/wire-summary.mjs
+gzip -dc benchmarks/data/broadcast-refetch-multiwriter.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
+gzip -dc benchmarks/data/broadcast-refetch-rooms.jsonl.gz | node kybersql/bench/rooms/summary.mjs
+gzip -dc benchmarks/data/broadcast-refetch-wire.jsonl.gz | node kybersql/bench/rooms/wire-summary.mjs
 ```
 
 Re-run the two-VM isolated self-hosted suite across two Linux machines with Docker (or use `./benchmarks/run-self-hosted.sh ./bench-out` on a single machine):

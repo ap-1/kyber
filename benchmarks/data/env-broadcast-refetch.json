@@ -1,0 +1,24 @@
+{
+  "measuredAt": "2026-12-16T02:05:13Z",
+  "topology": "two-vm-dedicated-db",
+  "vpcTcpRtt": {
+    "samples": 50,
+    "minMs": 0.59,
+    "p50Ms": 0.71,
+    "p95Ms": 0.89
+  },
+  "clientCpu": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "dbCpu": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "postgres": "postgres (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)",
+  "realtimeImage": "public.ecr.aws/supabase/realtime@sha256:35e99d3f1cbba5aa5585e8ac3cf70ecc54909ee4aee0626effed93c60fb41439",
+  "node": "v26.15.0",
+  "rounds": 3,
+  "writers": 8,
+  "maxPending": 64,
+  "pacedSeconds": 4,
+  "rooms": 1000,
+  "routedRenames": 100,
+  "allRoomsRenames": 15,
+  "wireSize": 1000,
+  "wireWrites": 25
+}

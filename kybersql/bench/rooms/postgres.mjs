@@ -44,7 +44,7 @@ export async function open(mode, id) {
   const query = `select m.id, a.name, m.body ${from} where m.room = $1 order by m.id`;
   const options = { onnotice: () => {}, connect_timeout: 15 };
   const writer = postgres(url, { ...options, max: 1 });
-  const reader = postgres(url, { ...options, max: 4 });
+  const reader = postgres(url, { ...options, max: mode === "broadcast-refetch-all" ? 16 : 4 });
   let service;
   let count;
   let seeded = false;
@@ -65,15 +65,58 @@ export async function open(mode, id) {
           await tx.unsafe(`grant select on public.${author} to anon`);
           await tx.unsafe(`alter publication supabase_realtime add table public.${author}`);
         }
-        if (mode === "broadcast") {
+        if (mode === "broadcast" || mode === "broadcast-refetch-routed" || mode === "broadcast-refetch-all") {
+          const payload = mode === "broadcast" ? "to_jsonb(new)" : "jsonb_build_object('id', new.id)";
           await tx.unsafe(`create function public.${id}() returns trigger language plpgsql as $$
-            begin perform realtime.send(to_jsonb(new), 'rename', '${id}', false); return new; end $$`);
+            begin perform realtime.send(${payload}, 'rename', '${id}', false); return new; end $$`);
           await tx.unsafe(`create trigger rename_author after update on public.${author} for each row execute function public.${id}()`);
         }
       });
       seeded = true;
     },
     async listen(emit, fail) {
+      if (mode === "broadcast-refetch-routed" || mode === "broadcast-refetch-all") {
+        let closed = false;
+        const last = new Map();
+        const affectedQuery = `select distinct room from public.${message} where author = $1`;
+        const emitIfChanged = (room, rows) => {
+          const plain = rows.map(({ id: rid, name, body }) => ({ id: rid, name, body }));
+          const key = JSON.stringify(plain);
+          if (last.get(room) === key) return;
+          last.set(room, key);
+          emit(room, plain);
+        };
+        service = await feed("broadcast", id, author, async (payload) => {
+          if (closed) return;
+          try {
+            if (mode === "broadcast-refetch-routed") {
+              const touched = await reader.unsafe(affectedQuery, [payload.id], { prepare: true });
+              await Promise.all(touched.map(async ({ room }) => {
+                const rows = await reader.unsafe(query, [room], { prepare: true });
+                if (!closed) emitIfChanged(room, rows);
+              }));
+            } else {
+              await Promise.all(Array.from({ length: count }, async (_, room) => {
+                const rows = await reader.unsafe(query, [room], { prepare: true });
+                if (!closed) emitIfChanged(room, rows);
+              }));
+            }
+          } catch (err) {
+            if (!closed) fail(err);
+          }
+        }, fail, "rename");
+        const origClose = service.close;
+        service.close = () => { closed = true; return origClose(); };
+        await service.ready;
+        const all = await reader.unsafe(`select m.room, m.id, a.name, m.body ${from} order by m.room, m.id`);
+        const byRoom = new Map(Array.from({ length: count }, (_, r) => [r, []]));
+        for (const r of all) byRoom.get(r.room)?.push({ id: r.id, name: r.name, body: r.body });
+        for (const [room, rows] of byRoom) {
+          last.set(room, JSON.stringify(rows));
+          emit(room, rows);
+        }
+        return;
+      }
       if (mode === "changes" || mode === "broadcast") {
         // The writer stays idle until both the subscription and this read are ready.
         let apply;
@@ -121,7 +164,9 @@ export async function open(mode, id) {
         await reader.end();
         if (seeded) {
           await writer.unsafe(`drop table public.${message}, public.${author}`);
-          if (mode === "broadcast") await writer.unsafe(`drop function public.${id}()`);
+          if (mode === "broadcast" || mode === "broadcast-refetch-routed" || mode === "broadcast-refetch-all") {
+            await writer.unsafe(`drop function public.${id}()`);
+          }
         }
       } finally {
         await writer.end();

@@ -274,10 +274,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const includeSerial = process.env.BENCH_NO_SERIAL !== "1";
   const writerCount = Number(process.env.BENCH_WRITERS ?? "1");
   const maxPending = Number(process.env.BENCH_MAX_PENDING ?? "64");
-  if (!["kyber", "neon", "changes", "broadcast", "convex", "firestore"].includes(mode) ||
+  if (!["kyber", "neon", "changes", "broadcast", "broadcast-refetch", "convex", "firestore"].includes(mode) ||
       ![count, seconds, writerCount, maxPending, ...rates].every((x) => Number.isSafeInteger(x) && x > 0) ||
       writerCount > 64 || maxPending > 1024 || seconds > 60 || count > 1000 || rates.length > 16 || rates.some((x) => x > 20000)) {
-    throw new Error("Usage: node race.mjs kyber|neon|changes|broadcast|convex|firestore [count] [seconds] [rates]");
+    throw new Error("Usage: node race.mjs kyber|neon|changes|broadcast|broadcast-refetch|convex|firestore [count] [seconds] [rates]");
   }
   if (mode === "neon" && (!process.env.NEON_REALTIME_SECRET || !process.env.NEON_REALTIME_URL)) {
     throw new Error("Missing NEON_REALTIME_SECRET or NEON_REALTIME_URL");
@@ -384,13 +384,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
             await tx.unsafe(`grant select on ${table} to anon`);
             await tx.unsafe(`alter publication supabase_realtime add table ${table}`);
           }
-          if (mode === "broadcast") {
+          if (mode === "broadcast" || mode === "broadcast-refetch") {
+            const payload = mode === "broadcast"
+              ? `jsonb_build_object('id', new.id, 'league', new.league, 'score', new.score, 'tx', pg_current_xact_id()::text)`
+              : `jsonb_build_object('league', new.league)`;
             await tx.unsafe(`create function public.${run}() returns trigger language plpgsql as $$
               begin
-                perform realtime.send(
-                  jsonb_build_object('id', new.id, 'league', new.league, 'score', new.score, 'tx', pg_current_xact_id()::text),
-                  'score', '${run}', false
-                );
+                perform realtime.send(${payload}, 'score', '${run}', false);
                 return new;
               end $$`);
             await tx.unsafe(`create trigger changed after update on ${table} for each row execute function public.${run}()`);
@@ -531,9 +531,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
               inFlight = false;
             }
           };
-          service = await feed("changes", run, run, (row) => {
+          service = await feed(mode === "broadcast-refetch" ? "broadcast" : "changes", run, run, (row) => {
             if (row.league === league) void refetch();
-          }, fail);
+          }, fail, "score");
           const origClose = service.close;
           service.close = () => {
             closed = true;
@@ -557,7 +557,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           await service?.close();
           if (seeded) {
             await writer.unsafe(`drop table ${table}`);
-            if (mode === "broadcast") await writer.unsafe(`drop function if exists public.${run}()`);
+            if (mode === "broadcast" || mode === "broadcast-refetch") await writer.unsafe(`drop function if exists public.${run}()`);
           }
         } finally {
           await Promise.all([reader.end(), writer.end()]);

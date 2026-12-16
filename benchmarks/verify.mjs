@@ -483,7 +483,83 @@ for (const [mode, re] of Object.entries(nfyMap)) {
   }
 }
 
-// 8. Hosted RTT table
+// 8. Supabase Broadcast with query refetch (self-hosted two-VM supplement)
+const envBref = readJson("env-broadcast-refetch.json");
+assert.equal(envBref.topology, "two-vm-dedicated-db");
+assert.ok(envBref.vpcTcpRtt?.p50Ms > 0, "Missing Broadcast-refetch VPC RTT");
+
+const brefMw = summarizeLeaderboard(
+  readJsonlGz("broadcast-refetch-multiwriter.jsonl.gz"),
+  ["broadcast-refetch"],
+  "broadcast-refetch multiwriter",
+  { expectedIso: 20 },
+);
+const tBrefMw = tables.get("Supabase Broadcast with query refetch > Top-10 leaderboard (8 concurrent writers)")[0].rows;
+for (const rate of mwRates) {
+  const g = brefMw.groups.get(`paced:8:${rate}:broadcast-refetch`);
+  const row = tBrefMw.find((r) => r["Offered/s"] === fmtInt(rate));
+  assert.ok(row, `Missing broadcast-refetch row for ${rate}`);
+  eq(row["Writes sent"], `${Math.round(100 * g.writes / g.offered)}%`, `bref mw ${rate} sent`);
+  eq(row["Delivered %"], `${fmtNum(100 * g.send.length / g.offered, 1)}%`, `bref mw ${rate} deliv`);
+  eq(row["Updates/s"], fmtNum(g.send.length * 1000 / g.duration, 1), `bref mw ${rate} ups`);
+  eq(row["Median from send (ms)"], fmtNum(percentiles(g.send).p50, 2), `bref mw ${rate} p50`);
+  eq(row["Reply to result (ms)"], fmtNum(percentiles(g.reply).p50, 2), `bref mw ${rate} reply`);
+  eq(row["Median gap (ms)"], fmtNum(percentiles(g.gaps).p50, 2), `bref mw ${rate} gap`);
+}
+
+const brefRmRaw = readJsonlGz("broadcast-refetch-rooms.jsonl.gz");
+const brefRmByMode = new Map();
+for (const r of brefRmRaw) {
+  assert.equal(r.rooms, 1000, "bref rooms: expected 1000 rooms");
+  assert.equal(r.samples.length, r.writes, "bref rooms: sample count mismatch");
+  assert.equal(r.extraSnapshots, 0, `bref rooms ${r.mode}: unexpected extra snapshots`);
+  if (!brefRmByMode.has(r.mode)) brefRmByMode.set(r.mode, { send: [], write: [], ack: [] });
+  const g = brefRmByMode.get(r.mode);
+  for (const s of r.samples) {
+    assert.equal(new Set(s.arrivals.map((a) => a.room)).size, 3, "bref rooms: expected 3 distinct rooms");
+    g.send.push(s.fromSend);
+    g.write.push(s.ack - s.sent);
+    g.ack.push(s.fromAck);
+  }
+}
+const [tBrefRm, tBrefWire] = tables.get("Supabase Broadcast with query refetch > 1,000-room join and 1,000-row wire bandwidth");
+for (const [mode, label] of [
+  ["broadcast-refetch-routed", "1,000-room join (SQL-routed, 3 rooms)"],
+  ["broadcast-refetch-all", "1,000-room join (refetch all 1,000 rooms)"],
+]) {
+  const g = brefRmByMode.get(mode);
+  const row = tBrefRm.rows.find((r) => r.Workload === label);
+  assert.ok(row, `Missing broadcast-refetch rooms row: ${label}`);
+  eq(row.Samples, String(g.send.length), `bref rooms ${mode} samples`);
+  eq(row["Median (ms)"], fmt(percentiles(g.send).p50), `bref rooms ${mode} p50`);
+  eq(row["p95 (ms)"], fmt(percentiles(g.send).p95), `bref rooms ${mode} p95`);
+  eq(row["Write reply (ms)"], fmt(percentiles(g.write).p50), `bref rooms ${mode} write`);
+  eq(row["Reply to result (ms)"], fmt(percentiles(g.ack).p50), `bref rooms ${mode} ack`);
+}
+
+const brefWireRaw = readJsonlGz("broadcast-refetch-wire.jsonl.gz");
+for (const [op, label] of [["demote", "1,000-row demote"], ["rename", "1,000-row rename"]]) {
+  const rs = brefWireRaw.filter((r) => (r.operation ?? "demote") === op && r.size === 1000 && r.mode === "refetch");
+  assert.ok(rs.length > 0, `Missing broadcast-refetch wire runs for ${op}`);
+  let writes = 0;
+  let received = 0;
+  const send = [];
+  for (const r of rs) {
+    assert.equal(r.samples.length, r.writes, `bref wire ${op}: sample mismatch`);
+    assert.equal(r.repeats ?? 0, 0, `bref wire ${op}: unexpected repeats`);
+    writes += r.writes;
+    received += r.received;
+    for (const s of r.samples) send.push(s.fromSend);
+  }
+  const row = tBrefWire.rows.find((r) => r.Operation === label);
+  assert.ok(row, `Missing broadcast-refetch wire row: ${label}`);
+  eq(row.Writes, String(writes), `bref wire ${op} writes`);
+  eq(row["Bytes per change"], fmtNum(received / writes, 1), `bref wire ${op} bytes`);
+  eq(row["Median (ms)"], fmtNum(percentiles(send).p50, 2), `bref wire ${op} p50`);
+  eq(row["p95 (ms)"], fmtNum(percentiles(send).p95, 2), `bref wire ${op} p95`);
+}
+
+// 9. Hosted RTT table
 const tRtt = tables.get("Reproduction > Hosted environment")[0].rows;
 const rttRows = [
   ["Kyber VM (Postgres TLS)", "kyberPostgres"],
