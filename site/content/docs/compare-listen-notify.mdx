@@ -1,0 +1,67 @@
+---
+title: Kyber vs. LISTEN/NOTIFY & Polling
+description: Compare Kyber with Postgres LISTEN/NOTIFY and polling, covering commit-lock serialization benchmarks, payload caps, and read-replica support.
+---
+
+<p className="dk-subheader">Built-in triggers, polling, and WAL-driven live queries</p>
+
+Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them; this page covers the write-concurrency, routing, and replica limits where Kyber fits better:
+
+| | Polling | `LISTEN`/`NOTIFY` | Kyber |
+| --- | --- | --- | --- |
+| Postgres extension required | No | No | Yes (Postgres 14–19) |
+| Commit-path serialization lock | None | Global exclusive lock across `fsync` | None (asynchronous WAL decode) |
+| Delivery payload | Full query result per tick | 8,000-byte signal (app refetches) | Typed row events (`added`, `changed`, `removed`) |
+| Read-replica support | Yes | No (refused during recovery) | Yes (Postgres 16+ physical standbys) |
+| Missed updates on disconnect | Self-heals on next poll | Lost unless app adds replay/resync | Resyncs to current state on reconnect |
+
+## Polling
+
+Refetching on a timer (such as TanStack Query's `refetchInterval`, paired with invalidation after your own writes) needs no extra infrastructure and works on any Postgres host. If two to ten seconds of staleness is acceptable for other users' changes, polling is usually the right call.
+
+Every connected client reruns its query on each tick even when nothing changed. Database load scales with `clients × poll_rate`, and freshness stays bounded by the timer.
+
+## LISTEN/NOTIFY
+
+Postgres `LISTEN`/`NOTIFY` pushes signals without polling, using triggers that call `pg_notify()`. Even with minimal payloads and no unnecessary refetches, three Postgres limits cap scale.
+
+### Commit-lock serialization
+
+During commit, `PreCommit_Notify()` acquires a cluster-wide exclusive lock so notifications arrive in commit order. Holding that lock across WAL `fsync` defeats group commit. [Recall.ai](https://recall.ai/blog/postgres-listen-notify-does-not-scale) hit this write ceiling in production, and [DBOS](https://dbos.dev/blog/postgres-listen-notify-scalability) works around it by batching notifications outside individual transactions.
+
+In `notify-compare.mjs` on a `c3-standard-4` VM (`fsync` and `synchronous_commit` enabled), concurrent writers update disjoint rows with no application refetches:
+
+- **Plain Postgres (`wal_level = replica`):** Stock Postgres with no triggers or extension, matching primary write capacity when Kyber runs on a standby.
+- **Kyber (1,000 live queries):** Preloaded on the primary watching 1,000 live queries on the updated table, with no triggers.
+- **Bare `NOTIFY` trigger (no refetch):** Stock Postgres with a minimal `AFTER UPDATE` trigger calling `pg_notify` with `NEW.id::text`, drained by one listener.
+
+Median committed writes per second across three four-second rounds:
+
+| Configuration | 1 writer | 8 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 1,741 | 6,346 | 25,543 | 34,396 |
+| Kyber (1,000 live queries) | 1,505 | 6,701 | 18,039 | 20,775 |
+| Bare `NOTIFY` trigger (no refetch) | 1,611 | 1,767 | 1,654 | 1,520 |
+
+Median commit latency (ms) on the same runs:
+
+| Configuration | 1 writer | 8 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 0.53 | 1.10 | 1.18 | 1.68 |
+| Kyber (1,000 live queries) | 0.62 | 1.08 | 1.53 | 2.66 |
+| Bare `NOTIFY` trigger (no refetch) | 0.56 | 4.28 | 19.08 | 35.78 |
+
+Because Kyber decodes committed WAL asynchronously off the commit path, Postgres keeps group commit active while 1,000 live queries deliver updates. Raw results and scripts are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
+
+### Routing, payload limits, and replicas
+
+Beyond commit serialization, `LISTEN`/`NOTIFY` leaves routing and recovery in application code:
+
+- Postgres caps `pg_notify()` payloads at 8,000 bytes, so apps emit row IDs from triggers and maintain custom invalidation routing (which gets brittle on multi-table joins, top-K demotions, and per-user RLS).
+- Postgres refuses `LISTEN` on a streaming standby during recovery, and drops signals emitted while a listener is disconnected unless you layer replay logic on top. Kyber runs on Postgres 16+ [physical standbys](/docs/replicas) and resyncs subscribers on reconnect.
+
+An unbounded append-only event stream is one case where `LISTEN`/`NOTIFY` or direct logical decoding fits better. Live queries hold a bounded result set (100,000 rows by default), so an event log needs a sliding window query instead.
+
+## Choosing
+
+Keep polling when a few seconds of lag are fine, and keep `LISTEN`/`NOTIFY` on managed hosts that restrict C extensions or for low-concurrency invalidation and job wakeups. Adopt Kyber when concurrent writers hit `PreCommit_Notify()` serialization, when views need live joins, top-K lists, or per-user [RLS identities](/docs/identities), or when live reads belong on a [physical standby](/docs/replicas).

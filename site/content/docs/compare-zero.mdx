@@ -1,0 +1,50 @@
+---
+title: Kyber vs. Zero
+description: Compare Rocicorp Zero's local-first ZQL sync engine and SQLite replica with Kyber's in-Postgres live SQL queries.
+---
+
+<p className="dk-subheader">Local-first ZQL sync and in-Postgres live SQL</p>
+
+[Zero](https://zero.rocicorp.dev/docs/when-to-use) is a local-first sync engine built for sub-frame, interactive web applications. Kyber adds live queries inside Postgres without introducing a replica store or a second query language.
+
+## Architecture
+
+Zero and Kyber make opposite choices on where data is replicated and where queries execute:
+
+| Dimension | Zero | Kyber |
+| --- | --- | --- |
+| Architecture | `zero-cache` replicates Postgres tables into a SQLite replica and syncs to browsers over WebSockets | In-Postgres C extension decodes WAL and serves row diffs over standard Postgres connections |
+| Query language | ZQL (TypeScript query builder) | Full Postgres SQL (any deterministic `SELECT`) |
+| Execution site | Browser memory/IndexedDB + `zero-cache` IVM | Postgres planner and executor |
+| Offline & optimistic UI | Built in: instant local reads and custom optimistic mutators | Your backend owns browser state and transport |
+| Access control | Backend query and custom mutator endpoints | Postgres roles and row-level security (`sql.as()`) |
+| Extra data store | SQLite replica managed by `zero-cache` | None; Postgres remains the sole store |
+| Hosting | Beside any Postgres offering logical replication | Any vanilla Postgres 14–19 you control or Docker (`ghcr.io/reylosql/kyber:18`) |
+
+## Execution model
+
+Zero replicates synced Postgres tables into `zero-cache` (backed by SQLite) and pushes incremental query results into browser memory. Filter changes, sorts, and optimistic writes execute locally within a single frame while custom mutators reconcile writes with your server.
+
+Kyber keeps one database and runs every live query inside Postgres. There is no SQLite replica to size or hydrate, and no browser cache budget to manage. Your server receives row events (`added`, `changed`, `removed`) and forwards updates over WebSockets or SSE.
+
+## Query language
+
+To run the same query in the browser and in `zero-cache`, Zero defines **ZQL**, a TypeScript query builder for filters, relationships, ordering, and limits.
+
+Kyber runs Postgres's own SQL engine, so live queries use everything already in your database:
+
+- Arbitrary `JOIN`s, `GROUP BY` aggregates, `HAVING`, window functions, and CTEs.
+- Views, generated columns, immutable/stable SQL functions, and `JSONB` operators.
+- Postgres extensions such as `PostGIS` and `pgvector`, plus database constraints and triggers.
+
+For applications whose core views depend on Postgres-specific SQL, running queries inside Postgres avoids duplicating query logic across SQL and ZQL.
+
+## Access control and operations
+
+Zero puts access control in backend query and mutator endpoints rather than Postgres RLS, and adds `zero-cache` with its SQLite replica beside Postgres. Because `zero-cache` runs outside Postgres, it works on managed hosts that expose logical replication ([Managed Postgres providers](/docs/deploy#managed-postgres-providers)).
+
+Kyber runs inside Postgres with no extra service. Passing `{ role, settings }` to `sql.as()` enforces native Postgres roles and RLS per subscriber, and pointing `watchUrl` at a Postgres 16+ physical standby moves the worker and crash boundary off the primary ([Read replicas](/docs/replicas)).
+
+## Choosing
+
+Zero fits collaborative apps where sub-frame local filtering, offline reads, and instant optimistic mutations are central, or deployments on managed Postgres hosts that restrict C extensions. Kyber fits server-driven Postgres apps that need full SQL and native RLS without operating a second store.

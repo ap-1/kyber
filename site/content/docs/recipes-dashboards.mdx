@@ -1,0 +1,270 @@
+---
+title: Dashboards & aggregates
+description: Incremental grouped aggregates, single-row KPIs, window functions, DISTINCT queries, and REPLICA IDENTITY FULL sizing in Postgres.
+---
+
+<p className="dk-subheader">Incrementally maintained aggregates, partitioned windows, and live leaderboards in Postgres</p>
+
+Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`) by holding Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reading them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Kyber delegates every step to Postgres itself.
+
+## Leaderboard schema and query
+
+Create an index on the grouping column and group by plain table columns:
+
+```sql
+CREATE TABLE scores (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  player text NOT NULL,
+  points int NOT NULL
+);
+
+CREATE INDEX ON scores (player);
+```
+
+Watch the top ten players with `player` as a tie-breaker (leave `sum(points)` uncast as `bigint` if totals can exceed 2.1B):
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+SELECT 1 + floor(random() * 9e18)::bigint AS channel \gset
+
+SELECT id, epoch FROM kyber.subscribe(
+  :channel,
+  'SELECT player, sum(points)::int AS total
+   FROM scores
+   GROUP BY player
+   ORDER BY total DESC, player
+   LIMIT 10'
+) \gset
+
+SELECT seq, body FROM kyber.next(:channel, 0, 5000, :epoch)
+WHERE sub = :id ORDER BY seq LIMIT 1 \gset
+\echo :body
+
+SELECT seq, body FROM kyber.next(:channel, :seq, 60000, :epoch)
+WHERE sub = :id;
+
+SELECT kyber.unsubscribe(:id);
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+// ---cut---
+type Leader = { player: string; total: number };
+
+const board = await sql<Leader[]>`
+  select player, sum(points)::int as total
+  from scores
+  group by player
+  order by total desc, player
+  limit 10
+`.watch({ key: (row) => row.player });
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+import os
+import secrets
+import psycopg
+
+channel = secrets.randbelow(2**63 - 1) + 1
+query = """
+  select player, sum(points)::int as total
+  from scores
+  group by player
+  order by total desc, player
+  limit 10
+"""
+
+with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
+    sub_id, epoch, _lease = db.execute(
+        "select id, epoch, lease from kyber.subscribe(%s, %s)",
+        (channel, query),
+    ).fetchone()
+    try:
+        after = 0
+        while True:
+            for seq, sub, body in db.execute(
+                "select seq, sub, body from kyber.next(%s, %s, 5000, %s)",
+                (channel, after, epoch),
+            ):
+                after = seq
+                if sub == sub_id:
+                    print(body)
+    finally:
+        db.execute("select kyber.unsubscribe(%s)", (sub_id,))
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func watchLeaderboard(ctx context.Context) error {
+	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	defer db.Close(ctx)
+
+	channel := rand.Int64N(math.MaxInt64) + 1
+	const query = `
+		select player, sum(points)::int as total
+		from scores
+		group by player
+		order by total desc, player
+		limit 10`
+
+	var subID, epoch, lease, after int64
+	err = db.QueryRow(ctx,
+		"select id, epoch, lease from kyber.subscribe($1, $2)",
+		channel, query,
+	).Scan(&subID, &epoch, &lease)
+	if err != nil {
+		return err
+	}
+	defer db.Exec(ctx, "select kyber.unsubscribe($1)", subID)
+
+	for {
+		rows, err := db.Query(ctx,
+			"select seq, sub, body from kyber.next($1, $2, 5000, $3)",
+			channel, after, epoch,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var seq, sub int64
+			var body string
+			if err := rows.Scan(&seq, &sub, &body); err != nil {
+				rows.Close()
+				return err
+			}
+			after = max(after, seq)
+			if sub == subID {
+				fmt.Println(body)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+}
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use tokio_postgres::{Client, Error};
+
+async fn watch_leaderboard(db: &Client) -> Result<(), Error> {
+    let channel = rand::random_range(1..=i64::MAX);
+    let query = "
+        select player, sum(points)::int as total
+        from scores
+        group by player
+        order by total desc, player
+        limit 10";
+
+    let sub = db
+        .query_one(
+            "select id, epoch, lease from kyber.subscribe($1, $2)",
+            &[&channel, &query],
+        )
+        .await?;
+    let sub_id: i64 = sub.try_get("id")?;
+    let epoch: i64 = sub.try_get("epoch")?;
+
+    let mut after = 0_i64;
+    let res: Result<(), Error> = async {
+        loop {
+            for row in db
+                .query(
+                    "select seq, sub, body from kyber.next($1, $2, 5000, $3)",
+                    &[&channel, &after, &epoch],
+                )
+                .await?
+            {
+                after = after.max(row.try_get("seq")?);
+                if row.try_get::<_, i64>("sub")? == sub_id {
+                    println!("{}", row.try_get::<_, &str>("body")?);
+                }
+            }
+        }
+    }
+    .await;
+
+    let _ = db.execute("select kyber.unsubscribe($1)", &[&sub_id]).await;
+    res
+}
+```
+
+</Tab>
+</Tabs>
+
+For single-row ungrouped KPI queries like `select count(*)::int as n from scores`, pass `key: () => 0` in `kybersql` (or key the single row by a constant in a [protocol client](/docs/clients/protocol)) so updates emit `changed` instead of `removed` plus `added`.
+
+## Aggregate execution paths
+
+Aggregate shapes follow three worker paths:
+
+| Query shape | Worker path | Design note |
+| --- | --- | --- |
+| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances over 1 table or 2–5 inner-joined tables (no RLS) | **Maintained in memory** | Updates only touched groups without scanning them |
+| `min` and `max` over byte-equal types (`int`, `text`, `uuid`, `timestamptz`, `numeric(p,s)`) | **Maintained** while extremum stays | Re-reads the group only when the current min or max leaves |
+| Aggregates over outer joins, RLS policies, or with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types | **Probed by group** | Re-reads only the groups touched by the commit (up to 4 secondary joined tables, 5 total) |
+| `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on one table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
+| Aggregates over views, unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, grouping expressions, `GROUPING SETS` | **Full rerun** | Avoid views on grouped watches; declare scale (`numeric(12,2)`) or add a unique `ORDER BY` to keep it incremental |
+
+Under Postgres's default replica identity (primary key only), WAL omits old values of non-PK grouping columns on updates and deletes, so Kyber keeps a row-to-group map up to `kyber.delta_members` (`100,000` rows by default). Past 100,000 rows, switch to full replica identity when updates or deletes touch non-PK grouping columns so WAL carries the full old row with zero map memory:
+
+```sql
+ALTER TABLE scores REPLICA IDENTITY FULL;
+```
+
+## Window functions and DISTINCT
+
+Window functions probe per partition when every window uses `PARTITION BY` over plain columns of the driving table. Top-N per group inside a subquery or CTE stays on the delta path:
+
+```sql
+SELECT room, id, body
+FROM (
+  SELECT room, id, body,
+         row_number() OVER (PARTITION BY room ORDER BY sent_at DESC, id DESC) AS rn
+  FROM messages
+) ranked
+WHERE rn <= 3
+ORDER BY room, rn;
+```
+
+Window functions and `DISTINCT` follow these rules on the delta path:
+
+| Shape | Worker path | Requirement |
+| --- | --- | --- |
+| `rank`, `dense_rank`, `percent_rank`, `cume_dist` | **Probed by partition** | `PARTITION BY` over plain columns of the driving table |
+| `row_number`, `ntile`, `lag`, `lead`, `first_value`, `ROWS` frames, float `sum`, `string_agg` | **Probed by partition** | Single table; `PARTITION BY` and `ORDER BY` cover a unique index on validated `NOT NULL` columns |
+| Any window without `PARTITION BY` | **Full rerun** | Add a partition column or keep the result small |
+| `SELECT DISTINCT` over driving-table columns | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over those columns |
+| `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
+
+Share one live subscription per dashboard view across connected clients ([Scaling & fan-out](/docs/scaling)), and review `kyber.max_worker_memory` and `kyber.rerun_timeout` in [Production](/docs/deploy/production) before putting heavy grouped queries online.

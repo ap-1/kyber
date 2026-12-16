@@ -1,0 +1,48 @@
+/**
+ * Maps legacy single-page `/docs#<id>` anchors to their new multi-page routes so existing
+ * bookmarks, READMEs, HN/X links, and copied agent prompts continue to land on the right section.
+ */
+const MOVED: Record<string, string> = {
+  'live-queries': '/docs/live-queries',
+  'row-identity-and-key': '/docs/live-queries#row-identity-and-key',
+  'handle-batches-and-options': '/docs/live-queries#handle-batches-and-options',
+  'throttled-updates': '/docs/live-queries#throttled-updates',
+  'read-your-writes': '/docs/live-queries#read-your-writes',
+  'shared-subscriptions': '/docs/live-queries#shared-subscriptions',
+  'identities-and-rls': '/docs/identities',
+  'read-replicas': '/docs/replicas',
+  'replica-reads': '/docs/replicas#replica-reads',
+  'live-queries-on-a-standby': '/docs/replicas#live-queries-on-a-standby',
+  'fan-out': '/docs/scaling',
+  'shared-rooms-and-feeds': '/docs/scaling#shared-rooms-and-feeds',
+  'high-frequency-state': '/docs/scaling#high-frequency-state',
+  'ephemeral-state': '/docs/ephemeral-state',
+  'tracked-unlogged-tables': '/docs/ephemeral-state#tracked-unlogged-tables',
+  'loss-windows': '/docs/ephemeral-state#loss-windows',
+  'coalesced-writes': '/docs/ephemeral-state#coalesced-writes',
+  'expiry-and-connections': '/docs/ephemeral-state#expiry-and-connections',
+  recipes: '/docs/recipes',
+  'feeds-chat-and-activity-logs': '/docs/recipes/feeds-chat',
+  'dashboards-and-aggregates': '/docs/recipes/dashboards',
+  'presence-and-live-cursors': '/docs/recipes/presence',
+  driver: '/docs/clients/typescript',
+  'typed-sql-imports': '/docs/clients/typescript#typed-sql-imports',
+  'exact-values-tracing-and-safety-options': '/docs/clients/typescript#exact-values-tracing-and-safety-options',
+  'driver-examples': '/docs/clients',
+  protocol: '/docs/clients/protocol',
+  'sql-functions': '/docs/clients/protocol#sql-functions',
+  'channels-leases-and-epochs': '/docs/clients/protocol#channels-leases-and-epochs',
+  'delivery-bodies-and-digests': '/docs/clients/protocol#delivery-bodies-and-digests',
+  'conformance-vectors': '/docs/clients/protocol#conformance-vectors',
+  'how-it-works': '/docs/how-it-works',
+  'the-delta-path-and-verification': '/docs/how-it-works#the-delta-path-and-verification',
+  'refused-constructs': '/docs/how-it-works#refused-constructs',
+  production: '/docs/deploy/production',
+  'access-control-and-per-role-bounds': '/docs/deploy/production#access-control-and-per-role-bounds',
+  'post-quantum-tls': '/docs/deploy/production#post-quantum-tls',
+  'sizing-and-monitoring': '/docs/deploy/production#sizing-and-monitoring',
+  alternatives: '/docs/compare',
+  faq: '/docs/faq',
+};
+
+export const movedAnchorsScript = `(function(){var h=location.hash.slice(1);if(!h)return;var m=${JSON.stringify(MOVED)}[h];if(m)location.replace(m);})()`;

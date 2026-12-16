@@ -1,0 +1,232 @@
+---
+title: Presence & live cursors
+description: Build 60 Hz multiplayer cursors and presence on Postgres using tracked unlogged tables, batched jsonb upserts, and adaptive playback.
+---
+
+<p className="dk-subheader">Tracked unlogged tables, batched upserts, and smooth 60 Hz cursor playback on Postgres</p>
+
+The shared canvas at [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) runs every live cursor and stroke through Postgres with no separate pub/sub store.
+
+## Unlogged cursor table
+
+Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table (adapted from [draw's server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts), with `t` widened to `double precision` for sub-millisecond timestamps):
+
+```sql
+CREATE UNLOGGED TABLE cursors (
+  client text PRIMARY KEY,
+  x int NOT NULL,
+  y int NOT NULL,
+  t double precision,
+  color text NOT NULL,
+  width int NOT NULL,
+  no bigint NOT NULL,
+  stroke jsonb,
+  trail jsonb,
+  at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT kyber.track('cursors');
+```
+
+Watch `cursors` (`SELECT client, x, y, t, color, width, no, stroke, trail FROM cursors ORDER BY client`) on one subscription per room and fan updates out to connected viewers. See [Ephemeral state](/docs/ephemeral-state) for `kyber.track()`, `kyber.loss_window()`, and `kyber.expiry()`.
+
+## Batched server writes
+
+Buffer dirty visitors in a map keyed by `client` (at most one row per visitor so `ON CONFLICT (client) DO UPDATE` never sees duplicate keys) and flush in one statement on a 30–50 ms timer:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+INSERT INTO cursors (client, x, y, t, color, width, no, stroke, trail)
+SELECT client, x, y, t, color, width, no, stroke, trail
+FROM jsonb_to_recordset(
+  '[{"client":"c1","x":240,"y":180,"t":1734374400123.4,"color":"#e11d48","width":3,"no":42,"stroke":null,"trail":[[236,178,1734374400107.1],[240,180,1734374400123.4]]}]'::jsonb
+) AS c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
+ON CONFLICT (client) DO UPDATE SET
+  x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+  no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp();
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type CursorWrite = {
+  client: string;
+  x: number;
+  y: number;
+  t: number | null;
+  color: string;
+  width: number;
+  no: number;
+  stroke: [number, number, number?][] | null;
+  trail: [number, number, number][];
+};
+declare const dirtyCursors: Map<string, CursorWrite>;
+// ---cut---
+if (dirtyCursors.size > 0) {
+  const movedCursors = [...dirtyCursors.values()];
+  dirtyCursors.clear();
+  await sql`
+    insert into cursors (client, x, y, t, color, width, no, stroke, trail)
+    select client, x, y, t, color, width, no, stroke, trail
+    from jsonb_to_recordset(${sql.json(movedCursors)})
+      as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
+    on conflict (client) do update set
+      x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+      no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()
+  `;
+}
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+import json
+import os
+import psycopg
+
+UPSERT_CURSORS = """
+  insert into cursors (client, x, y, t, color, width, no, stroke, trail)
+  select client, x, y, t, color, width, no, stroke, trail
+  from jsonb_to_recordset(%s::jsonb)
+    as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
+  on conflict (client) do update set
+    x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+    no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()
+"""
+
+db = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)
+
+def flush_cursors(dirty_cursors: dict[str, dict]) -> None:
+    if not dirty_cursors:
+        return
+    moved = list(dirty_cursors.values())
+    dirty_cursors.clear()
+    db.execute(UPSERT_CURSORS, (json.dumps(moved),))
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type CursorWrite struct {
+	Client string       `json:"client"`
+	X      int          `json:"x"`
+	Y      int          `json:"y"`
+	T      *float64     `json:"t"`
+	Color  string       `json:"color"`
+	Width  int          `json:"width"`
+	No     int64        `json:"no"`
+	Stroke [][3]float64 `json:"stroke"`
+	Trail  [][3]float64 `json:"trail"`
+}
+
+const upsertCursors = `
+	insert into cursors (client, x, y, t, color, width, no, stroke, trail)
+	select client, x, y, t, color, width, no, stroke, trail
+	from jsonb_to_recordset($1::jsonb)
+	  as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
+	on conflict (client) do update set
+	  x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+	  no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()`
+
+func flushCursors(ctx context.Context, db *pgx.Conn, dirty map[string]CursorWrite) error {
+	if len(dirty) == 0 {
+		return nil
+	}
+	moved := make([]CursorWrite, 0, len(dirty))
+	for k, v := range dirty {
+		moved = append(moved, v)
+		delete(dirty, k)
+	}
+	payload, err := json.Marshal(moved)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(ctx, upsertCursors, payload)
+	return err
+}
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use tokio_postgres::{Client, Error};
+
+const UPSERT_CURSORS: &str = "
+    insert into cursors (client, x, y, t, color, width, no, stroke, trail)
+    select client, x, y, t, color, width, no, stroke, trail
+    from jsonb_to_recordset($1::jsonb)
+      as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
+    on conflict (client) do update set
+      x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+      no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()";
+
+async fn flush_cursors(db: &Client, payload_json: &str) -> Result<(), Error> {
+    db.execute(UPSERT_CURSORS, &[&payload_json]).await?;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+Batching writes and keeping one upstream socket avoids request-per-frame jitter:
+
+- **Single-wait 30–50 ms flush:** Batching every dirty visitor caps commits at 20–33/s regardless of room size, and relaying each commit as it lands avoids a second relay wait. On production, 16 ms measured no visible gain over 30 ms because network jitter dominates below 30 ms, while 50 ms cut commits and viewer bandwidth by 40% for ~16 ms more lag.
+- **One upstream WebSocket:** Send pointer batches over one persistent WebSocket (~once per frame, 16 ms) with HTTP POST (`50 ms`) only while disconnected, plus a trailing timer for final stops. Separate POST requests through Cloudflare's tunnel took 60–230 ms unevenly, capping a page posting one at a time at one batch every ~140 ms.
+
+## Sub-millisecond sampling and trails
+
+Stamp every coalesced browser sample on a sub-millisecond clock and carry `t` end to end:
+
+```ts
+function sampled(timeStamp: number): number {
+  return Math.round((performance.timeOrigin + timeStamp) * 10) / 10;
+}
+
+canvas.addEventListener("pointermove", (e) => {
+  for (const s of e.getCoalescedEvents?.() ?? [e]) {
+    queueMove(s.clientX, s.clientY, sampled(s.timeStamp));
+  }
+});
+```
+
+Keep intermediate motion intact across coalesced commits:
+
+- **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail` so intermediate points survive commit coalescing.
+- **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`) as relative `dt` offsets from the frame's `t`, and broadcast removed cursors.
+- **Browser reconnects:** Skip local echoes (`client === myClientId`) and serve a cached `/replay` with `?since=<lastId>` catch-up on reconnect.
+
+## Smooth playback and measured results
+
+Each viewer plays peer cursors on the sender's sampled clock slightly behind real time so network bursts come out as smooth motion:
+
+- **Adaptive delay:** Estimate clock offset from the fastest arrival over the last 5 seconds, then set playback delay to twice the worst recent arrival lateness plus a 10 ms margin (starting at 120 ms). Skip synthetic rest points inserted after pauses so idle cursors never inflate delay. Covering twice recent lateness cut stopped frames by 18% under 300 ms–1 s uplink stalls on production.
+- **Bounded pace and curve:** Advance playback smoothly behind the sender's clock (snapping on the first frame or after a hidden tab, and skipping idle rest gaps) at most 12% faster or slower than real time, easing near the newest point instead of stopping. Evaluate positions along a cubic Hermite curve.
+- **Synced ink:** Render each peer's active stroke only up to the playback cursor's time, placing the cursor position as the stroke tip so drawn ink ends under the cursor. Sweep peers unseen for a few seconds so restarts or crashes never leave ghost cursors behind.
+
+Measured on production (`draw.kybersql.com`) before and after moving from per-batch HTTP POSTs with naive interpolation to the WebSocket, rolling trail, and adaptive cubic playback design:
+
+| Metric | Before | After |
+| --- | --- | --- |
+| End-to-end lag | 333–364 ms | **179–289 ms** |
+| Average distance off true path | 6.3 px | **0.2 px** |
+| Frozen frames per 6 s | 7–15 | **0** |
+
+Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Scaling & fan-out](/docs/scaling)). Past that ceiling, keep per-frame coordinates in the room process's memory and write periodic checkpoints to Postgres for scoreboards and lobbies.

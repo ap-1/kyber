@@ -1,0 +1,173 @@
+---
+title: Kubernetes
+description: Deploy Kyber on Kubernetes with CloudNativePG ImageVolume extension images, declarative Database resources, replica routing, and StatefulSet fallbacks.
+---
+
+<p className="dk-subheader">CloudNativePG ImageVolume extensions, replica offloading, and StatefulSets</p>
+
+Kyber publishes multi-arch CloudNativePG `ImageVolume` extension images (`ghcr.io/reylosql/kyber-cnpg:18-0.1.2` and `:19-0.1.2`) for Postgres 18 and 19, alongside standard Postgres container images for older versions or clusters without `ImageVolume`.
+
+## CloudNativePG with ImageVolume
+
+On CloudNativePG 1.27 or later with Postgres 18+ and the Kubernetes `ImageVolume` feature enabled, attach the `kyber-cnpg` extension image directly to a `Cluster` manifest:
+
+```yaml title="cluster.yaml"
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: app-db
+spec:
+  imageName: ghcr.io/cloudnative-pg/postgresql:18-minimal-trixie
+  instances: 1
+  storage:
+    size: 1Gi
+  postgresql:
+    parameters:
+      wal_level: logical # omit on PostgreSQL 19+
+    extensions:
+      - name: kyber
+        image:
+          reference: ghcr.io/reylosql/kyber-cnpg:18-0.1.2
+```
+
+Prebuilt `ghcr.io/reylosql/kyber-cnpg:<major>` and `<major>-0.1.2` images ship on GHCR for Postgres 18 and 19 (`amd64` and `arm64`). Built against Debian 12 PGDG headers, one image per Postgres major runs on both `bookworm` and `trixie` operand images. To build your own image instead:
+
+```sh
+docker build -f packaging/cnpg/Dockerfile \
+  --build-arg PG_MAJOR=18 \
+  -t <registry>/kyber-cnpg:18 .
+```
+
+## Extension activation
+
+Enable Kyber declaratively with a CloudNativePG `Database` resource, or run `CREATE EXTENSION kyber` directly as a superuser:
+
+```yaml title="database.yaml"
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: app-db-app
+spec:
+  name: app
+  owner: app
+  cluster:
+    name: app-db
+  extensions:
+    - name: kyber
+      version: "0.1.2"
+```
+
+## Upgrades
+
+To upgrade Kyber on a CloudNativePG `ImageVolume` cluster (even without preloading):
+
+1. Update the extension image reference in the `Cluster` manifest (for example, to `ghcr.io/reylosql/kyber-cnpg:18-0.1.2` or `:19-0.1.2`) and wait for CloudNativePG to roll every primary and standby pod onto the new image.
+2. Update `spec.extensions[].version` in each `Database` resource (or run `ALTER EXTENSION kyber UPDATE` in each database).
+
+## Preloading
+
+Add `kyber` to `shared_preload_libraries` only for [ephemeral state](/docs/ephemeral-state) or immediate `DROP DATABASE`:
+
+```yaml title="cluster.yaml"
+spec:
+  postgresql:
+    shared_preload_libraries:
+      - kyber
+```
+
+CloudNativePG performs a rolling restart when `shared_preload_libraries` changes.
+
+## Replica offloading
+
+With two or more instances, CloudNativePG creates a primary service (`app-db-rw`) and a read-only replica service (`app-db-ro`), and manages physical replication slots automatically. Enable `hot_standby_feedback` and bound WAL retention on the cluster:
+
+```yaml title="cluster.yaml"
+spec:
+  instances: 2
+  postgresql:
+    parameters:
+      wal_level: logical # omit on PostgreSQL 19+
+      hot_standby_feedback: "on"
+      max_slot_wal_keep_size: 1GB
+```
+
+Leave `kyber.worker` on in `spec.postgresql.parameters`, since those parameters apply to every instance in the cluster. Point `watchUrl` at the `-ro` service so writes stay on `-rw` and live queries run on the standby:
+
+```ts title="db.ts"
+import { postgres } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!, {
+  // e.g. postgres://app:...@app-db-ro.default.svc.cluster.local:5432/app
+  watchUrl: process.env.DATABASE_RO_URL!,
+});
+```
+
+Idle databases start no worker and hold no slot, so routing all `.watch()` calls to `-ro` keeps the worker off the primary. See [Read replicas](/docs/replicas) for promotion, recovery conflicts, and vacuum behavior.
+
+## Postgres 14–17 and non-ImageVolume clusters
+
+Without `ImageVolume` (or on Postgres 14–17), build a custom operand image or run a standalone `StatefulSet`.
+
+### Custom CloudNativePG operand image
+
+Extend the CloudNativePG operand image by installing the matching `.deb` package from the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2) and returning to the `postgres` UID (`26`):
+
+```dockerfile title="Dockerfile.cnpg"
+FROM ghcr.io/cloudnative-pg/postgresql:17
+USER root
+ADD https://github.com/reylosql/kyber/releases/download/v0.1.2/postgresql-17-kyber_0.1.2-1_amd64.deb /tmp/kyber.deb
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/kyber.deb \
+    && rm -rf /tmp/kyber.deb /var/lib/apt/lists/*
+USER 26
+```
+
+Reference the resulting image in `spec.imageName` and omit `spec.postgresql.extensions`.
+
+### Standalone StatefulSet
+
+Run the official `ghcr.io/reylosql/kyber:18-0.1.2` image directly in a `StatefulSet` backed by a `PersistentVolumeClaim`:
+
+```yaml title="statefulset.yaml"
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kyber-db
+spec:
+  serviceName: kyber-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kyber-db
+  template:
+    metadata:
+      labels:
+        app: kyber-db
+    spec:
+      containers:
+        - name: postgres
+          image: ghcr.io/reylosql/kyber:18-0.1.2
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: app
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kyber-db-secret
+                  key: password
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql # use /var/lib/postgresql/data on Postgres 14-17
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+```
+
+Expose port `5432` internally through a headless or `ClusterIP` Service so application pods connect inside the cluster network.

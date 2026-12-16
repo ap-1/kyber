@@ -1,19 +1,20 @@
 ---
-title: "Ephemeral state"
+title: Ephemeral state
+description: Tracked unlogged tables, bounded loss windows, coalesced writes, and automatic row expiry for cursors, presence, and sessions in Postgres.
 ---
 
-## Ephemeral state
+<p className="dk-subheader">Presence, cursors, and leases in plain Postgres tables</p>
 
 Presence, live cursors, and heartbeats stay in normal Postgres tables that you query and mutate with plain SQL, with no separate in-memory store outside Postgres. Instead of paying a WAL fsync and heap bloat on every tick, Kyber adds four opt-in table knobs backed by Postgres shared memory and background workers:
 
 | Mechanism | Where rows live | What changes | Best for | Requires preload |
 | --- | --- | --- | --- | --- |
-| [Tracked unlogged tables](#tracked-unlogged-tables) | Unlogged table heap; committed rows pass through shared memory to Kyber's worker | Skips row WAL; table empties on a crash | Presence, cursors, and rooms you can rebuild after a crash | Optional (per-row matching with preload) |
-| [Loss windows](#loss-windows) | Normal logged table; WAL flushed on a deadline | Commits return without waiting for disk; crash can drop up to one window | Durable high-write tables that tolerate milliseconds of crash loss | Yes |
-| [Coalesced writes](#coalesced-writes) | Buffered in shared memory per primary key, then flushed to the table as one commit | Collapses many writes to one key into a single row version | Rapid per-key updates like live positions or counters | Yes |
-| [Expiry and connections](#expiry-and-connections) | Regular or unlogged table rows swept by a background worker | Deletes rows past a timestamp or when an app connection drops | Sessions, leases, and socket-bound presence | Yes |
+| [Tracked unlogged tables](/docs/ephemeral-state#tracked-unlogged-tables) | Unlogged table heap; committed rows pass through shared memory to Kyber's worker | Skips row WAL; table empties on a crash | Presence, cursors, and rooms you can rebuild after a crash | Optional (per-row matching with preload) |
+| [Loss windows](/docs/ephemeral-state#loss-windows) | Normal logged table; WAL flushed on a deadline | Commits return without waiting for disk; crash can drop up to one window | Durable high-write tables that tolerate milliseconds of crash loss | Yes |
+| [Coalesced writes](/docs/ephemeral-state#coalesced-writes) | Buffered in shared memory per primary key, then flushed to the table as one commit | Collapses many writes to one key into a single row version | Rapid per-key updates like live positions or counters | Yes |
+| [Expiry and connections](/docs/ephemeral-state#expiry-and-connections) | Regular or unlogged table rows swept by a background worker | Deletes rows past a timestamp or when an app connection drops | Sessions, leases, and socket-bound presence | Yes |
 
-### Tracked unlogged tables
+## Tracked unlogged tables
 
 Postgres `UNLOGGED` tables keep rows in normal heap pages without writing row changes to WAL, so they commit without waiting for disk and empty on a crash. Call `kyber.track()` to install `ALWAYS` capture triggers so live queries can watch them:
 
@@ -33,7 +34,7 @@ At commit, the trigger copies written rows into Postgres shared memory (`kyber.t
 - **Without preload (or when shared memory is full):** The marker names the whole table, so every live query reading that table reruns on commit. Without preload, the commit also waits for the marker's flush, as a commit to a logged table does.
 - **Crash and standby behavior:** A crash empties unlogged tables and shared memory, and clients resubscribe. Postgres only allows reading unlogged tables on the primary; when a host routes live queries to a standby, `kybersql` automatically reroutes queries reading tracked unlogged tables to the primary with `kyber.live = main`.
 
-### Loss windows
+## Loss windows
 
 A loss window keeps a logged table durable across crashes except for a bounded tail of recent commits (`1 ms` to `1 minute`):
 
@@ -49,7 +50,7 @@ Transactions that only touch windowed tables commit with `synchronous_commit = o
 - **Live queries stay crash-safe:** Logical decoding reads only flushed WAL, so commits reach subscribers within the window and delivered states survive a crash.
 - **Failover:** Windowed commits do not wait for synchronous standbys, so failover can lose up to one window.
 
-### Coalesced writes
+## Coalesced writes
 
 When rapid updates hit the same primary key within milliseconds, pass `coalesced => true` on a loss window to buffer writes in Postgres shared memory first:
 
@@ -68,6 +69,8 @@ Within one loss window, Kyber's sweeper lands only the newest row per primary ke
 - **Visibility:** Nobody—including the writer—reads a buffered write until the sweeper commits it to the table.
 - **Shutdown and crash:** A clean shutdown flushes pending writes first; a crash drops the buffer just like an unflushed loss window.
 
+See the rules below for table requirements and supported statements.
+
 <Details summary="Coalesced table rules and statement limits">
 
 - **Table requirements:** Requires a logged table with a non-deferrable primary key, no inheritance, no rules, and preloaded `kyber`.
@@ -77,7 +80,7 @@ Within one loss window, Kyber's sweeper lands only the newest row per primary ke
 
 </Details>
 
-### Expiry and connections
+## Expiry and connections
 
 To delete stale rows automatically, register an indexed `timestamptz` column with `kyber.expiry()`. Kyber's background sweeper deletes expired rows every `kyber.sweep_interval` (`100ms` by default) in normal commits, so live queries emit `removed` events as rows expire:
 
@@ -99,9 +102,33 @@ CREATE TABLE presence (
 );
 ```
 
-Open connections through `sql.openConnection()` in `kybersql`:
+Each app process registers a proxy lease with `kyber.open_proxy()`, renews it before its lapse expires with `kyber.renew_proxy()`, and opens a child row per client socket with `kyber.open_connection()`. Setting `kyber.connection` to the connection token lets `kyber.connection_id()` fill in `connection_id` automatically:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+-- once per app server process (renew before 30s with kyber.renew_proxy(proxy_token))
+select kyber.open_proxy('30 seconds') as proxy_token;
+
+-- once per client socket
+select id, token from kyber.open_connection('<proxy_token>');
+
+-- write presence rows under that connection's token
+begin;
+select set_config('kyber.connection', '<conn_token>', true);
+insert into presence (room, x, y) values ('lobby', 120, 48);
+commit;
+
+-- when the socket closes (cascades to its presence rows)
+select kyber.close_connection('<conn_token>');
+```
+
+</Tab>
+<Tab value="TypeScript">
 
 ```ts
+// kybersql opens and renews the proxy lease automatically
 const conn = await sql.openConnection();
 await sql.as({ settings: conn.settings })`
   insert into presence (room, x, y) values (${room}, ${x}, ${y})
@@ -110,4 +137,68 @@ await sql.as({ settings: conn.settings })`
 socket.on("close", () => conn.close()); // cascades to its presence rows
 ```
 
-Each app server maintains one proxy lease via `kyber.open_proxy()` and renews it automatically every third of `proxyLapse` (30 s by default). Closing a socket deletes its rows at once, and if an app server crashes without renewing, the sweeper deletes the lapsed proxy and Postgres cascades the delete to every connection and presence row beneath it.
+</Tab>
+<Tab value="Python">
+
+```python
+# once at server startup (renew periodically with kyber.renew_proxy(%s))
+(proxy_token,) = db.execute("select kyber.open_proxy('30 seconds')").fetchone()
+
+# once per client socket
+conn_id, conn_token = db.execute(
+    "select id, token from kyber.open_connection(%s)", (proxy_token,)
+).fetchone()
+
+with db.transaction():
+    db.execute("select set_config('kyber.connection', %s, true)", (conn_token,))
+    db.execute("insert into presence (room, x, y) values (%s, %s, %s)", (room, x, y))
+
+# on socket close (cascades to its presence rows)
+db.execute("select kyber.close_connection(%s)", (conn_token,))
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+// once at server startup (renew periodically with kyber.renew_proxy($1))
+var proxyToken string
+db.QueryRow(ctx, "select kyber.open_proxy('30 seconds')").Scan(&proxyToken)
+
+// once per client socket
+var connID, connToken string
+db.QueryRow(ctx, "select id, token from kyber.open_connection($1)", proxyToken).Scan(&connID, &connToken)
+
+tx, _ := db.Begin(ctx)
+tx.Exec(ctx, "select set_config('kyber.connection', $1, true)", connToken)
+tx.Exec(ctx, "insert into presence (room, x, y) values ($1, $2, $3)", room, x, y)
+tx.Commit(ctx)
+
+// on socket close (cascades to its presence rows)
+db.Exec(ctx, "select kyber.close_connection($1)", connToken)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+// once at server startup (renew periodically with kyber.renew_proxy($1))
+let proxy_token: String = db.query_one("select kyber.open_proxy('30 seconds')", &[]).await?.get(0);
+
+// once per client socket
+let row = db.query_one("select id::text, token from kyber.open_connection($1)", &[&proxy_token]).await?;
+let conn_token: String = row.get(1);
+
+let tx = db.transaction().await?;
+tx.execute("select set_config('kyber.connection', $1, true)", &[&conn_token]).await?;
+tx.execute("insert into presence (room, x, y) values ($1, $2, $3)", &[&room, &x, &y]).await?;
+tx.commit().await?;
+
+// on socket close (cascades to its presence rows)
+db.execute("select kyber.close_connection($1)", &[&conn_token]).await?;
+```
+
+</Tab>
+</Tabs>
+
+Renew the proxy lease roughly every third of its lapse (10 seconds for the 30-second default); `kybersql` manages and renews this lease automatically via `proxyLapse`. Closing a socket deletes its rows at once, and if an app server crashes without renewing, the sweeper deletes the lapsed proxy and Postgres cascades the delete to every connection and presence row beneath it.

@@ -1,10 +1,15 @@
 ---
-title: "Driver examples"
+title: More languages
+description: Watch Kyber live queries from Node.js pg, Ruby, Java JDBC, C# Npgsql, PHP PDO, and psql using standard Postgres drivers.
 ---
 
-## Driver examples
+<p className="dk-subheader">Watch live queries from Node.js pg, Ruby, Java, C#, PHP, and psql</p>
 
-Watch Ada's todos with any Postgres driver. For the [Docker setup](#setup), set these variables in the shell that runs the watcher:
+Every language with a standard Postgres driver can subscribe to live queries through `kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`. For full client guides with edit application and RLS setup, see [TypeScript](/docs/clients/typescript), [Python](/docs/clients/python), [Go](/docs/clients/go), and [Rust](/docs/clients/rust).
+
+## Setup
+
+For the [Docker setup](/docs/deploy/docker), export these variables in the shell that runs the watcher:
 
 ```sh
 export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=postgres
@@ -19,54 +24,18 @@ create table kyber_todos (id int primary key, owner text not null, title text no
 insert into kyber_todos values (1, 'ada', 'Draft');
 ```
 
-Start a watcher below. After the first result, run this in the SQL session:
+Start a watcher below, then run this update in the SQL session after the first result arrives:
 
 ```sql
 update kyber_todos set title = title || '!' where id = 1;
 ```
 
-Each watcher prints the initial result and one change, then unsubscribes. The TypeScript client returns decoded rows. The other drivers print the JSON that Postgres sends over the [Kyber protocol](#protocol).
+## Watchers
 
-<Tabs className="driver-tabs" items={["TypeScript", "Node.js", "Python", "Go", "Rust", "Ruby", "Java", "C#", "PHP", "SQL"]}>
-<Tab value="TypeScript" id="driver-typescript">
+Each watcher prints the initial result and one change as JSON from the [SQL protocol](/docs/clients/protocol), then unsubscribes:
 
-Install Kyber's TypeScript client for Node 24 or later:
-
-```sh
-npm install kybersql@0.1.2
-```
-
-Save the watcher as `live.ts`:
-
-```ts twoslash title="live.ts"
-// @hover: live, batch
-import { postgres } from "kybersql";
-
-const sql = postgres(process.env.DATABASE_URL!);
-const owner = "ada";
-
-try {
-  await using live = await sql.watch`
-    select id, title from kyber_todos where owner = ${owner} order by id
-  `;
-  console.log(live.initialData);
-  for await (const batch of live.batches()) {
-    console.log(batch.value);
-    break;
-  }
-} finally {
-  await sql.end();
-}
-```
-
-Start the watcher:
-
-```sh
-node live.ts
-```
-
-</Tab>
-<Tab value="Node.js" id="driver-node">
+<Tabs className="driver-tabs" items={["Node.js (pg)", "Ruby", "Java", "C#", "PHP", "SQL (psql)"]}>
+<Tab value="Node.js (pg)" id="driver-node">
 
 Install node-postgres:
 
@@ -116,192 +85,6 @@ Start the watcher:
 
 ```sh
 node live.mjs
-```
-
-</Tab>
-<Tab value="Python" id="driver-python">
-
-Install Psycopg 3 in a virtual environment:
-
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install 'psycopg[binary]'
-```
-
-Save the watcher as `live.py`. Use autocommit so the subscription commits before the first read:
-
-```python title="live.py"
-import secrets
-import psycopg
-
-channel = secrets.randbelow(2**63 - 1) + 1
-query = "select id, title from kyber_todos where owner = $1 order by id"
-
-with psycopg.connect(autocommit=True) as db:
-    sub_id, epoch = db.execute(
-        "select id, epoch from kyber.subscribe(%s, %s, %s)",
-        (channel, query, ["ada"]),
-    ).fetchone()
-    try:
-        after = seen = 0
-        while seen < 2:
-            for seq, sub, body in db.execute(
-                "select seq, sub, body from kyber.next(%s, %s, 10000, %s)",
-                (channel, after, epoch),
-            ):
-                after = seq
-                if sub != sub_id:
-                    continue
-                print(body)
-                seen += 1
-                if seen == 2:
-                    break
-    finally:
-        db.execute("select kyber.unsubscribe(%s)", (sub_id,))
-```
-
-Start the watcher:
-
-```sh
-.venv/bin/python live.py
-```
-
-</Tab>
-<Tab value="Go" id="driver-go">
-
-Create a Go module and install pgx:
-
-```sh
-mkdir kyber-go && cd kyber-go
-go mod init example.com/kyber-go
-go get github.com/jackc/pgx/v5
-```
-
-Save the watcher as `main.go`:
-
-```go title="main.go"
-package main
-
-import (
-	"context"
-	"fmt"
-	"math"
-	"math/rand/v2"
-	"os"
-
-	"github.com/jackc/pgx/v5"
-)
-
-func check(err error) {
-	if err != nil {
-		panic(err)
-	}
-}
-
-func main() {
-	ctx := context.Background()
-	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
-	check(err)
-	defer db.Close(ctx)
-
-	channel := rand.Int64N(math.MaxInt64) + 1
-	const query = "select id, title from kyber_todos where owner = $1 order by id"
-	const subscribe = "select id, epoch from kyber.subscribe($1, $2, array[$3])"
-	var id, epoch, after int64
-	check(db.QueryRow(ctx, subscribe, channel, query, "ada").Scan(&id, &epoch))
-	defer db.Exec(ctx, "select kyber.unsubscribe($1)", id)
-
-	const next = "select seq, sub, body from kyber.next($1, $2, 10000, $3)"
-	for received := 0; received < 2; {
-		rows, err := db.Query(ctx, next, channel, after, epoch)
-		check(err)
-		for received < 2 && rows.Next() {
-			var seq, sub int64
-			var body string
-			check(rows.Scan(&seq, &sub, &body))
-			after = max(after, seq)
-			if sub != id {
-				continue
-			}
-			fmt.Println(body)
-			received++
-		}
-		rows.Close()
-		check(rows.Err())
-	}
-}
-```
-
-Start the watcher:
-
-```sh
-go run .
-```
-
-</Tab>
-<Tab value="Rust" id="driver-rust">
-
-Create a Rust project and install tokio-postgres:
-
-```sh
-cargo new --vcs none kyber-rust
-cd kyber-rust
-cargo add tokio@1 --features macros,rt-multi-thread
-cargo add tokio-postgres@0.7 rand@0.10
-```
-
-Replace `src/main.rs` with this watcher for a local Postgres without TLS:
-
-```rust title="src/main.rs"
-use tokio_postgres::{Client, Error, NoTls};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let url = std::env::var("DATABASE_URL")?;
-    let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
-    let (result, closed) = tokio::join!(watch(db), connection);
-    result?;
-    closed?;
-    Ok(())
-}
-
-async fn watch(db: Client) -> Result<(), Error> {
-    let channel = rand::random_range(1..=i64::MAX);
-    let query = "select id, title from kyber_todos where owner = $1 order by id";
-    let subscribe = "select id, epoch from kyber.subscribe($1, $2, array[$3])";
-    let sub = db.query_one(subscribe, &[&channel, &query, &"ada"]).await?;
-    let id: i64 = sub.try_get("id")?;
-    let epoch = sub.try_get("epoch")?;
-
-    let result = read(&db, channel, id, epoch).await;
-    db.execute("select kyber.unsubscribe($1)", &[&id]).await?;
-    result
-}
-
-async fn read(db: &Client, channel: i64, id: i64, epoch: i64) -> Result<(), Error> {
-    let next = "select seq, sub, body from kyber.next($1, $2, 10000, $3)";
-    let mut after = 0_i64;
-    let mut received = 0;
-    loop {
-        for row in db.query(next, &[&channel, &after, &epoch]).await? {
-            after = after.max(row.try_get("seq")?);
-            if row.try_get::<_, i64>("sub")? != id {
-                continue;
-            }
-            println!("{}", row.try_get::<_, &str>("body")?);
-            received += 1;
-            if received == 2 {
-                return Ok(());
-            }
-        }
-    }
-}
-```
-
-Start the watcher:
-
-```sh
-cargo run
 ```
 
 </Tab>
@@ -535,7 +318,7 @@ php live.php
 ```
 
 </Tab>
-<Tab value="SQL" id="driver-psql">
+<Tab value="SQL (psql)" id="driver-psql">
 
 Save the watcher as `live.sql`. In `psql`, `\gset` stores a single result row as variables:
 
@@ -568,4 +351,4 @@ psql -XqAt -f live.sql
 </Tab>
 </Tabs>
 
-For a long-running client, handle [lease loss and worker restarts](#channels-leases-and-epochs) and verify the [digest](#delivery-bodies-and-digests) after each result.
+For a long-running client, handle [lease loss and worker restarts](/docs/clients/protocol#channels-leases-and-epochs) and verify the [digest](/docs/clients/protocol#delivery-bodies-and-digests) after each result.

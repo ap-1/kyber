@@ -1,0 +1,60 @@
+---
+title: Kyber vs. Electric
+description: Compare Electric's HTTP shape sync and local-first browser stores with Kyber's in-Postgres live SQL queries.
+---
+
+<p className="dk-subheader">HTTP shape sync for browser caches and server-side live SQL</p>
+
+[Electric](https://electric.ax/docs/guides/shapes) and Kyber sit at different layers of the stack. Electric is a local-first sync engine that streams Postgres table shapes over HTTP into browser caches. Kyber is an in-database live-query engine that runs arbitrary Postgres `SELECT` queries inside Postgres and delivers row diffs to your backend.
+
+## Architecture
+
+Where state lives and where queries execute separates the two designs:
+
+| Dimension | Electric | Kyber |
+| --- | --- | --- |
+| Primary layer | Client-side sync engine (often paired with TanStack DB) | Server-side Postgres extension and driver |
+| Runtime topology | Separate Elixir service reading logical replication + HTTP shape logs | In-Postgres C worker over standard Postgres connections |
+| Fan-out model | HTTP long-polling cacheable behind standard CDNs | Backend holds live queries and pushes over WebSockets or SSE |
+| Query scope | Single-table shapes (`WHERE` clauses + subqueries on related tables) | Any deterministic Postgres `SELECT` (joins, aggregates, window functions, CTEs) |
+| Joins & aggregates | Run in the client store (such as TanStack DB) | Run by Postgres's planner and executor |
+| Offline & optimistic UI | Supported via client local stores and mutation sync | Your app handles browser state and optimistic UI |
+| Access control | [Auth proxy](https://electric.ax/docs/guides/auth) in front of shape endpoints | Native Postgres roles and RLS via `sql.as()` |
+| Postgres hosting | Any Postgres host offering logical replication (RDS, Neon, Supabase) | Any vanilla Postgres 14–19 you control or Docker (`ghcr.io/reylosql/kyber:18`) |
+
+## Shapes and SQL
+
+Electric syncs **shapes**: the rows of a single Postgres table filtered by a `WHERE` clause, including subqueries over related tables. Once those rows reach the browser (commonly inside TanStack DB), client-side JavaScript joins, sorts, and aggregates them locally.
+
+Kyber runs the query inside Postgres itself. Any `SELECT` Postgres can plan becomes a live subscription without shipping base tables to clients:
+
+```sql
+select c.id, c.name, count(t.id) as open_tasks
+from categories c
+left join tasks t on t.category_id = c.id and t.status = 'open'
+where c.workspace_id = $1
+group by c.id, c.name
+order by open_tasks desc, c.id
+limit 20
+```
+
+When a commit updates `tasks`, Kyber matches the change against executor read sets inside Postgres and sends only the changed output rows (`added`, `changed`, `removed`) to your server.
+
+## CDN fan-out, offline reads, and optimistic writes
+
+Electric's HTTP shape logs enable patterns outside a database driver's scope:
+
+- **CDN-collapsed fan-out:** Cloudflare, Fastly, or CloudFront collapse identical long-poll requests at the edge when thousands of browsers watch the same shape.
+- **Local-first UX:** Synced rows live in browser storage, so view switches are instant, reads survive offline periods, and optimistic mutations render immediately.
+
+Kyber runs inside your backend like any Postgres driver. Your server opens live queries over normal Postgres connections and pushes updates to browsers over your existing WebSocket, SSE, or RPC layer (see [Scaling & fan-out](/docs/scaling)).
+
+## Access control and hosting
+
+Electric does not run Postgres row-level security per browser user. Instead, you deploy an authorization proxy in front of Electric's HTTP API that validates the user's session and controls which shapes and parameters that client may subscribe to.
+
+Kyber enforces access control with Postgres's own roles and RLS policies through `sql.as({ role, settings })`, sharing one tracked query across subscribers with matching identities. Because Electric runs as a separate service beside Postgres, it works today on managed hosts that expose logical replication while restricting C extensions (see [Managed Postgres providers](/docs/deploy#managed-postgres-providers)).
+
+## Choosing
+
+Pick Electric when you want browser-side local stores (such as TanStack DB), offline reads, optimistic mutations, CDN-collapsed fan-out, or a managed Postgres host that blocks custom extensions. Pick Kyber when you want server-side SQL joins, aggregates, window functions, and native Postgres RLS straight from your database driver without running a separate sync service or auth proxy.

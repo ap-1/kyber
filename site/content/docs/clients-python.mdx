@@ -1,0 +1,160 @@
+---
+title: Python (psycopg)
+description: Watch Kyber live queries from Python with Psycopg 3, apply incremental row edits in memory, handle worker restarts and lease loss, and pass RLS settings.
+---
+
+<p className="dk-subheader">Watch live queries from Python with Psycopg 3</p>
+
+Connect with Psycopg 3 using `autocommit=True` so subscriptions and `kyber.next()` acknowledgements commit immediately instead of holding an idle transaction open. Every delivery arrives as JSON over your existing Postgres connection.
+
+## Setup
+
+Install Psycopg 3 in a virtual environment and set `DATABASE_URL` (for the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`):
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install 'psycopg[binary]'
+export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
+```
+
+Create a sample table in a separate `psql` session:
+
+```sql
+create table kyber_todos (id int primary key, owner text not null, title text not null);
+create index on kyber_todos (owner);
+insert into kyber_todos values (1, 'ada', 'Draft');
+```
+
+## Applying deliveries in memory
+
+The first delivery carries a whole result (`cols` and `rows`); subsequent deliveries carry incremental `edits` (`a` insert, `r` remove, `m` move) applied in order to the local row list:
+
+```python title="apply.py"
+def apply_delivery(rows: list[list[str | None]], payload: dict) -> list[list[str | None]]:
+    if "error" in payload:
+        raise RuntimeError(f"{payload.get('code', '')}: {payload['error']}")
+    if "rows" in payload:
+        return payload["rows"]
+    for op in payload.get("edits", ()):
+        kind = op[0]
+        if kind == "r":
+            rows.pop(op[1])
+        elif kind == "a":
+            rows.insert(op[1], op[2])
+        elif kind == "m":
+            rows.insert(op[2], rows.pop(op[1]))
+    return rows
+```
+
+Non-fatal `warning` payloads carry neither `rows` nor `edits` and leave the current list unchanged.
+
+## Watching a query with reconnects
+
+Save this watcher as `live.py` to subscribe, apply each delivery, and resubscribe automatically on `sub = 0` worker restarts (`epoch`) or lease loss (`expired`):
+
+```python title="live.py"
+import json
+import os
+import secrets
+import psycopg
+
+QUERY = "select id, title from kyber_todos where owner = $1 order by id"
+
+
+def apply_delivery(rows: list[list[str | None]], payload: dict) -> list[list[str | None]]:
+    if "error" in payload:
+        raise RuntimeError(f"{payload.get('code', '')}: {payload['error']}")
+    if "rows" in payload:
+        return payload["rows"]
+    for op in payload.get("edits", ()):
+        kind = op[0]
+        if kind == "r":
+            rows.pop(op[1])
+        elif kind == "a":
+            rows.insert(op[1], op[2])
+        elif kind == "m":
+            rows.insert(op[2], rows.pop(op[1]))
+    return rows
+
+
+def subscribe(db: psycopg.Connection, channel: int, params: list[str]) -> tuple[int, int, int]:
+    row = db.execute(
+        "select id, epoch, lease from kyber.subscribe(%s, %s, %s)",
+        (channel, QUERY, params),
+    ).fetchone()
+    assert row is not None
+    return row
+
+
+def main() -> None:
+    channel = secrets.randbelow(2**63 - 1) + 1
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
+        sub_id, epoch, told = subscribe(db, channel, ["ada"])
+        rows: list[list[str | None]] = []
+        after = 0
+        try:
+            while True:
+                batch = db.execute(
+                    "select seq, sub, body from kyber.next(%s, %s, 10000, %s)",
+                    (channel, after, epoch),
+                ).fetchall()
+                for seq, sub, body in batch:
+                    after = max(after, seq)
+                    msg = json.loads(body)
+                    if sub == 0:
+                        if "failed" in msg:
+                            raise RuntimeError(msg["failed"])
+                        if msg.get("expired") and msg.get("epoch") == epoch and msg["told"] > told:
+                            told = msg["told"]
+                            rows = []
+                            sub_id, epoch, lease = subscribe(db, channel, ["ada"])
+                            told = max(told, lease)
+                            break
+                        if "waiting" not in msg and msg.get("epoch") not in (None, epoch):
+                            epoch = msg["epoch"]
+                            after = told = 0
+                            rows = []
+                            sub_id, epoch, told = subscribe(db, channel, ["ada"])
+                            break
+                    elif sub == sub_id:
+                        rows = apply_delivery(rows, msg)
+                        print(rows)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            db.execute("select kyber.unsubscribe(%s)", (sub_id,))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Start the watcher, then run an `UPDATE` or `INSERT` against `kyber_todos` in `psql`:
+
+```sh
+.venv/bin/python live.py
+```
+
+## Row-level security with settings and roles
+
+Pass session settings as a flat `list[str]` of alternating key and value pairs (`text[]`, not `jsonb`), and pass `as_role` through `quote_ident(%s)::regrole` so the worker evaluates row-level security policies under that role:
+
+```python
+claims = json.dumps({"sub": "ada", "role": "authenticated"})
+settings = ["TimeZone", "UTC", "request.jwt.claims", claims]
+
+sub_id, epoch, lease = db.execute(
+    """
+    select id, epoch, lease from kyber.subscribe(
+      %s,
+      'select id, title from kyber_todos order by id',
+      null,
+      %s::text[],
+      quote_ident(%s)::regrole
+    )
+    """,
+    (channel, settings, "authenticated"),
+).fetchone()
+```
+
+For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or multiplex multiple subscriptions on one channel, see the [SQL protocol](/docs/clients/protocol).

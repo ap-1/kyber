@@ -1,0 +1,104 @@
+---
+title: Compare
+description: How Kyber compares with polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Electric, Drizzle Pulse, Zero, Convex, Hasura, and streaming IVM engines.
+---
+
+<p className="dk-subheader">How Kyber compares with other ways to keep Postgres views current</p>
+
+Most applications do not need live queries. Start with a simpler option when it fits your latency and hosting constraints.
+
+## Choosing another tool
+
+Pick another approach over Kyber when your constraints match one of these cases:
+
+| Situation | Consider |
+| --- | --- |
+| Your managed Postgres provider restricts C extensions (RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) | A hosted feature or external service. Managed providers gate extensions behind allowlists; Kyber runs on any vanilla Postgres 14–19 you control or via Docker (`ghcr.io/reylosql/kyber:18`). You can upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945), [PlanetScale](https://ps-extensions.io), and [Pigsty](https://github.com/pgsty/pigsty/issues/821). |
+| A few seconds of staleness is acceptable | Polling on a timer, or refetching after your own writes. |
+| You want data synced into a browser store with offline reads or optimistic writes | A local-first sync engine such as [Electric](/docs/compare/electric) or [Zero](/docs/compare/zero). |
+| You want reactivity, auth, and storage bundled in one platform and are not tied to Postgres | [Convex](/docs/compare/convex). |
+| You maintain heavy analytics over outer joins, subqueries, or simultaneously changing multi-table joins | A dedicated streaming IVM engine such as [Materialize or Feldera](/docs/compare/ivm). |
+| You need an unbounded append-only event stream | Logical decoding or `LISTEN`/`NOTIFY`. A live query holds a bounded result set (100,000 rows by default) and tracks sliding windows instead. |
+| No third-party C code may run on your primary | Run Kyber on a Postgres 16+ physical standby ([Read replicas](/docs/replicas)), or run an external service. |
+
+## Side-by-side matrix
+
+Architecture and query scope across tools:
+
+| Tool | Trigger | Delivers | Query model | Runs in | Access control | Browser client |
+| --- | --- | --- | --- | --- | --- | --- |
+| Polling | Timer | Full result | Any SQL | Your app | Postgres / app | Yours |
+| `LISTEN`/`NOTIFY` | Push | 8 KB signal | Any SQL (app reruns) | Any Postgres | Postgres / app | Yours |
+| [Supabase Realtime](https://supabase.com/docs/guides/realtime/postgres-changes) | Push / poll | Table row changes | Single-table column filters | Supabase Realtime service | JWTs + per-subscriber RLS | Yes |
+| [Neon Realtime](https://neon.com/docs/realtime/overview) | Push | Query results | Read-only deterministic SQL | Neon managed service | Sealed capability tokens | Yes |
+| [Electric](https://electric.ax/docs/guides/shapes) | HTTP long-poll | Table shapes | Single-table `WHERE` + subqueries | External sync service | Auth proxy you run | Yes |
+| [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) | Push (WAL) | Table row changes | Single-table column filters | Library in your Node server | Your app | Yours |
+| [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Push | Client-side store | ZQL | `zero-cache` + SQLite replica | Backend query/mutator endpoints | Yes |
+| [Convex](https://docs.convex.dev/understanding/) | Push | Query results | TypeScript functions | Convex database & runtime | In query/mutation functions | Yes |
+| [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Timer (1 s default) | Query results | GraphQL | External GraphQL service | Hasura permission rules | Yes |
+| Materialize / Feldera | Push (streaming) | Incremental views | Streaming SQL | Separate stateful cluster | Engine roles / app | Yours |
+| **Kyber** | **Push (WAL)** | **Row events** | **Any `SELECT`** | **Postgres extension** | **Postgres roles & RLS** | **Yours (server-side driver)** |
+
+## Detailed comparisons
+
+Guides for individual tools:
+
+<LinkCards>
+  <LinkCard
+    icon="supabase"
+    title="Supabase Realtime"
+    href="/docs/compare/supabase"
+    description="Postgres Changes and Broadcast triggers beside in-Postgres live SQL, RLS scaling, and measured latency."
+  />
+  <LinkCard
+    icon="electric"
+    title="Electric"
+    href="/docs/compare/electric"
+    description="HTTP shape logs, CDN fan-out, and local browser stores beside server-side live SQL."
+  />
+  <LinkCard
+    icon="zero"
+    title="Zero"
+    href="/docs/compare/zero"
+    description="Local-first ZQL sync with a SQLite replica beside full Postgres SQL with no second store."
+  />
+  <LinkCard
+    icon="convex"
+    title="Convex"
+    href="/docs/compare/convex"
+    description="Integrated reactive TypeScript BaaS beside keeping Postgres, SQL, and your existing backend."
+  />
+  <LinkCard
+    icon="neon"
+    title="Neon Realtime"
+    href="/docs/compare/neon"
+    description="Managed live SQL with capability tokens on Neon beside native Postgres roles and RLS."
+  />
+  <LinkCard
+    icon="drizzle"
+    title="Drizzle Pulse"
+    href="/docs/compare/drizzle-pulse"
+    description="Node-side logical replication filters on single tables beside joins, aggregates, and top-K queries."
+  />
+  <LinkCard
+    icon="ivm"
+    title="Materialize & Feldera"
+    href="/docs/compare/ivm"
+    description="External streaming dataflow clusters for heavy analytics beside in-database OLTP live queries."
+  />
+  <LinkCard
+    icon="postgres"
+    title="LISTEN/NOTIFY & Polling"
+    href="/docs/compare/listen-notify"
+    description="Built-in Postgres triggers, commit-lock serialization, and timed refetches beside WAL-driven live queries."
+  />
+</LinkCards>
+
+## Requirements
+
+Adopting Kyber replaces external sync infrastructure with a few concrete Postgres requirements:
+
+- Install the C extension for your Postgres version (14 through 19) and run `CREATE EXTENSION kyber` in each database.
+- Set `wal_level = logical` on Postgres 14 through 18 (requires one restart). Postgres 19 activates logical WAL automatically on the first live query.
+- Account for one background worker and one logical replication slot per database that holds active live queries.
+- Decide whether the worker runs on the primary or on a Postgres 16+ physical standby to isolate extension crashes from write traffic. See [Production](/docs/deploy/production) and [Deploying](/docs/deploy).

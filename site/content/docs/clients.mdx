@@ -1,0 +1,34 @@
+---
+title: Clients
+description: Use Kyber live queries from any language with a standard Postgres driver over three SQL functions, or install kybersql in TypeScript.
+---
+
+<p className="dk-subheader">Use Kyber from any language with a standard Postgres driver</p>
+
+Kyber's entire wire API is three SQL functions (`kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`) over an ordinary Postgres connection, with no broker or sidecar to run. The `kybersql` package is optional TypeScript convenience on top of that SQL protocol, not a requirement.
+
+## Guides
+
+Choose the SQL protocol reference or a driver guide for your language:
+
+<LinkCards>
+  <LinkCard title="SQL protocol" href="/docs/clients/protocol" icon="protocol" description="SQL functions, channels, leases, epochs, row edits, FNV-1a digests, and conformance vectors." />
+  <LinkCard title="TypeScript (kybersql)" href="/docs/clients/typescript" icon="code" description="Drop-in postgres.js 4.1 driver with decoded row events, Reylo imports, and Drizzle, Kysely, and Effect adapters." />
+  <LinkCard title="Python (psycopg)" href="/docs/clients/python" icon="code" description="Psycopg 3 live-query watcher, in-memory edit application, reconnect handling, and per-user RLS." />
+  <LinkCard title="Go (pgx)" href="/docs/clients/go" icon="code" description="pgx/v5 live-query loop with context cancellation, slice edit application, and per-user RLS." />
+  <LinkCard title="Rust (tokio-postgres)" href="/docs/clients/rust" icon="code" description="Async tokio-postgres watcher with serde_json edit application, reconnect handling, and per-user RLS." />
+  <LinkCard title="More languages" href="/docs/clients/more" icon="globe" description="Runnable watchers for Node.js pg, Ruby, Java JDBC, C# Npgsql, PHP PDO, and psql." />
+</LinkCards>
+
+## What a client handles
+
+Every driver talks to the same `kyber` SQL schema; `kybersql` automates the client-side state machine that raw SQL drivers implement directly:
+
+| Capability | Standard Postgres driver | `kybersql` (TypeScript) |
+| --- | --- | --- |
+| Initial snapshot | Call `kyber.subscribe()`, then read `cols` and `rows` from `kyber.next()` | Returned immediately on `live.data` as typed objects |
+| Incremental edits | Apply `a`, `r`, and `m` operations from `edits` to your local row array | Applied in memory and emitted as keyed `added`, `changed`, and `removed` events |
+| Reconnects, leases, and epochs | Watch `sub = 0` for `epoch` and `expired` notices and resubscribe | Handled automatically with resync diffs |
+| Per-user RLS (`settings` and `as_role`) | Pass alternating key/value `text[]` pairs and a `regrole` to `kyber.subscribe()` | Scoped via `sql.as({ role, settings })` with pooled reset verification |
+| Digest and sequence checks | Verify monotonic `n` and the 64-bit FNV-1a `digest` on each delivery | Checked on every body with automatic repair on mismatch |
+| Read-your-writes and standbys | Call `kyber.position()` and pass `until_lsn` to `kyber.next()` | Built-in `live.sync()`, `live.awaitTxId()`, and standby split-routing |

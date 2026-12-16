@@ -1,0 +1,108 @@
+---
+title: Linux & VPS
+description: Install Kyber on Debian, Ubuntu, other Linux distributions, or macOS using PGDG deb packages, PGXN, or a PGXS source build.
+---
+
+<p className="dk-subheader">Installing Kyber on Debian, Ubuntu, Linux servers, and macOS</p>
+
+Install Kyber into an existing Postgres 14 through 19 server using a prebuilt Debian package, PGXN, or a PGXS source build.
+
+## Installation
+
+Choose the package format that matches your Postgres installation:
+
+```sh tab="Debian / Ubuntu (.deb)"
+# PGDG Postgres 14-19 on Debian 12/13 or Ubuntu 22.04/24.04 (amd64 or arm64)
+curl -fsSLO https://github.com/reylosql/kyber/releases/download/v0.1.2/postgresql-18-kyber_0.1.2-1_amd64.deb
+sudo apt install ./postgresql-18-kyber_0.1.2-1_amd64.deb
+```
+
+```sh tab="PGXN"
+# 0.1.2 is published with testing status on PGXN
+pgxn install --testing kyber
+```
+
+```sh tab="From source (Linux)"
+# Debian / Ubuntu with PGDG Postgres
+sudo apt-get install -y build-essential postgresql-server-dev-18
+git clone https://github.com/reylosql/kyber.git
+cd kyber
+make -C extension
+sudo make -C extension install
+```
+
+```sh tab="From source (macOS)"
+# Pass Homebrew's pg_config explicitly
+git clone https://github.com/reylosql/kyber.git
+cd kyber
+make -C extension PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
+make -C extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
+```
+
+Browse all `.deb` architectures and Postgres major versions on the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2). When compiling from source for more than one Postgres major version in the same checkout, run `make -C extension clean PG_CONFIG=...` between builds.
+
+To build a PGDG Debian source package (`.dsc`) for an internal APT repository (requires `dpkg-dev`, `debhelper`, and `postgresql-server-dev-all`):
+
+```sh
+packaging/pgdg/build-source.sh
+```
+
+## Postgres configuration
+
+Configure logical WAL and cap WAL retention so a stalled worker cannot fill the disk:
+
+```sh
+sudo -u postgres psql \
+  -c "ALTER SYSTEM SET wal_level = logical" \
+  -c "ALTER SYSTEM SET max_slot_wal_keep_size = '1GB'"
+```
+
+On Postgres 19, omit `wal_level = logical` because Postgres enables logical WAL automatically at the first live query. Reserve one `max_worker_processes` slot and one `max_replication_slots` slot per active database (plus extra workers if using [ephemeral state](/docs/ephemeral-state)).
+
+Add `kyber` to `shared_preload_libraries` (keeping any existing libraries) only for [ephemeral state](/docs/ephemeral-state) or immediate `DROP DATABASE`:
+
+```sh
+sudo -u postgres psql -c "ALTER SYSTEM SET shared_preload_libraries = 'kyber'"
+```
+
+Restart Postgres so the configuration takes effect, then enable Kyber in each database that runs live queries:
+
+```sh
+sudo systemctl restart postgresql
+sudo -u postgres psql -d app -c "CREATE EXTENSION kyber"
+```
+
+Before Postgres 17, run `LOAD 'kyber'` in your session before calling `ALTER SYSTEM SET kyber.…` unless Kyber is preloaded.
+
+## Verification
+
+Check the installed extension version:
+
+```sh
+sudo -u postgres psql -d app -c "SELECT kyber.version()"
+```
+
+A fresh install returns `0.1.2`. To inspect the database worker's live status JSON:
+
+```sh
+sudo -u postgres psql -d app -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
+```
+
+The `worker` field in `kyber.server()` stays `0` until the first live query subscribes, and returns to `0` after the idle timeout once all subscriptions close (5 s by default, or 60 s when preloaded).
+
+## Upgrades
+
+Because Kyber's logical replication slot is temporary, a stopped server holds no slot.
+
+### Kyber upgrades
+
+Install the new `.deb`, PGXN release, or source build. Restart Postgres (even without preloading) so the worker and every session load the new library, then update the extension in each database:
+
+```sh
+sudo systemctl restart postgresql
+sudo -u postgres psql -d app -c "ALTER EXTENSION kyber UPDATE"
+```
+
+### Major Postgres upgrades
+
+Install Kyber for the target Postgres major version, preserve `shared_preload_libraries = 'kyber'` if configured, and run `pg_upgrade` as usual. No temporary slot remains on the stopped old cluster to block the upgrade.

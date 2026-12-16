@@ -1,0 +1,65 @@
+---
+title: Kyber vs. Materialize & Feldera
+description: Compare Kyber with Materialize, Feldera, and pg_ivm for incremental view maintenance on Postgres, covering join deltas, aggregates, and RLS.
+---
+
+<p className="dk-subheader">In-database live queries and external streaming IVM engines</p>
+
+Kyber performs incremental view maintenance inside Postgres, including signed-bag deltas through inner joins. Dedicated streaming engines push incremental execution further at the cost of a separate stateful cluster outside Postgres:
+
+- **Kyber:** A Postgres C extension that maintains live query results in place using Postgres's own tables, indexes, planner, and RLS.
+- **[Materialize](https://materialize.com/docs/fundamentals/concepts/arrangements/):** An external streaming SQL engine built on Timely and Differential Dataflow that shares indexed update histories (arrangements) across derived views.
+- **[Feldera](https://www.feldera.com/):** An external incremental compute engine built on DBSP, an algebraic calculus over weighted streams that compiles SQL pipelines into standalone stateful dataflows.
+- **[`pg_ivm`](https://github.com/sraoss/pg_ivm):** An in-Postgres extension that maintains static materialized views synchronously inside writing transactions via triggers.
+
+## Incremental maintenance in Kyber
+
+On its delta path, Kyber uses Postgres's own tables and indexes as lookup state instead of copying base tables into a second store:
+
+| Query shape | Delta mechanism | Fallback & safety |
+| --- | --- | --- |
+| Keyed rows & window partitions | Injects changed primary keys (`WHERE pk = $key`) ahead of RLS and merges the executor's result | Full rerun when changes exceed the budget |
+| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`) when 1 input changes per turn | Per-group probe or full rerun on cold groups, declined inverses, missing old images, or multi-input writes |
+
+Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribers immediately, and take that statement off the delta path until restart. See the [whitepaper](/whitepaper#single-row-updates) and [Production sizing](/docs/deploy/production#sizing-and-monitoring) for eligibility rules and memory bounds.
+
+## Dedicated streaming engines
+
+Materialize (Timely and Differential Dataflow) and Feldera (DBSP) use different formalisms and are distinct engines. Both maintain a continuous dataflow graph outside Postgres, which covers shapes an in-database worker cannot keep purely incremental.
+
+When two joined tables `R` and `S` both mutate in the same worker turn, the exact inner-join delta includes a cross term:
+
+```text
+ΔJ = ΔR ⋈ S₁ + R₁ ⋈ ΔS − ΔR ⋈ ΔS
+```
+
+Evaluating that cross term needs arranged versions rather than a single lookup against the latest snapshot. Kyber's warm join path handles one changed input per turn and falls back to probes or full reruns when multiple inputs change together; Materialize and Feldera keep multi-input joins incremental continuously.
+
+External streaming engines also handle shapes Kyber leaves on probes or full runs:
+
+- Outer-join aggregates, decorrelated subqueries, and recursive views (`WITH MUTUALLY RECURSIVE` in Materialize, recursive views in Feldera).
+- Derived view DAGs that share indexed intermediate arrangements across downstream queries.
+- Independent compute scaling and disk spill outside Postgres, whereas Kyber runs one serial worker per database within `kyber.max_worker_memory` (or on a PG 16+ [physical standby](/docs/replicas)).
+
+## Workload comparison
+
+Table size rarely decides between them. A large fact table updating one side of an indexed join fits Kyber; a smaller multi-way join where several inputs mutate together favors a streaming engine:
+
+| Workload | Kyber | Materialize / Feldera |
+| --- | --- | --- |
+| Inner-join aggregates (1 changed input/turn, warm state) | Maintained in memory via signed-bag deltas (2–5 tables) | Maintained incrementally via dataflow operators |
+| Simultaneous multi-input join writes | Falls back to group probes/folds or full rerun | Maintained incrementally across inputs |
+| Outer-join aggregates and recursive CTEs | Live via probes or full reruns | Maintained incrementally |
+| Postgres roles and native RLS per subscriber | Enforced directly inside Postgres via `sql.as()` | Handled outside Postgres |
+| Operational surface | Single Postgres extension; no CDC pipeline or second SQL engine | Separate stateful cluster, source connectors, and own SQL engine |
+| Compute scaling and state spill | One worker per database (or PG 16+ standby); in-memory bounds | Independently scaled compute workers with disk spill |
+
+## Trigger-based maintenance with `pg_ivm`
+
+In Postgres, `pg_ivm` maintains materialized views synchronously via `AFTER` triggers inside the writing transaction. That keeps the view consistent at commit time while adding maintenance latency to OLTP writes and providing no push stream to subscribers.
+
+Its supported SQL subset is narrower than Kyber's and disallows aggregates over outer joins, so it is not a fallback for outer-join aggregate pipelines. Use `pg_ivm` when you want a queryable materialized table inside Postgres rather than push delivery.
+
+## Choosing
+
+Pick Materialize or Feldera when multiple joined tables mutate together at sustained write rates, when pipelines rely on outer-join aggregates, recursive views, or shared intermediate DAGs, or when analytical compute needs independent scaling and disk spill. Pick Kyber when live views belong to an OLTP Postgres app that needs arbitrary Postgres SQL and native per-user RLS without running a second database or CDC pipeline.

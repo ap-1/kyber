@@ -1,0 +1,66 @@
+---
+title: Kyber vs. Neon Realtime
+description: Compare Kyber and Neon Realtime for live SQL queries on Postgres, including architecture, row-level security, latency benchmarks, and wire bandwidth.
+---
+
+<p className="dk-subheader">Managed live SQL on Neon and in-Postgres live queries</p>
+
+Both Kyber and [Neon Realtime](https://neon.com/docs/realtime/overview) turn arbitrary read-only SQL queries into live subscriptions without database triggers or a custom query language. The main split is where the engine runs and how access control works:
+
+| | Kyber | Neon Realtime |
+| --- | --- | --- |
+| Where it runs | C extension inside any Postgres 14–19 server | Managed service on Neon (public beta since October 2026) |
+| Browser client | Your server delivers updates to browsers | Managed WebSocket client (`@neon/realtime`) |
+| Access control | Postgres roles and native RLS via `sql.as()` | Backend-sealed short-lived capability tokens (no RLS yet) |
+| Read replicas | Runs on Postgres 16+ physical standbys | Neon compute endpoints |
+| Ordered query diffs | O(1) row diffs regardless of result size | Full `rows` replacement when `ORDER BY` is present (`@neon/realtime` 0.2.3) |
+
+## Deployment and execution
+
+Neon Realtime is built into Neon's managed platform. You run your database on Neon, seal queries on your backend, and let browsers connect directly to Neon's realtime endpoint.
+
+Kyber runs as a C extension inside any vanilla Postgres 14–19 server ([Docker](/docs/deploy/docker), Linux VMs, Kubernetes, or Postgres 16+ [physical standbys](/docs/replicas)), streaming typed row events over ordinary SQL connections. Managed providers such as Neon restrict third-party C extensions behind allowlists (see [Managed Postgres providers](/docs/deploy#managed-postgres-providers)).
+
+## Security model
+
+Neon Realtime does not support Postgres row-level security yet. Instead, your backend signs a parameterized query into a short-lived capability token, and the browser subscribes with that token. Access control lives in the endpoints that mint tokens.
+
+Kyber executes every live query and delta probe under the subscriber's Postgres role and session settings using [`sql.as()`](/docs/identities). Existing RLS policies apply per subscriber inside Postgres, with no parallel authorization rules to keep in sync.
+
+## Latency and throughput
+
+Both engines ran the same leaderboard and 1,000-room join SQL queries in the hosted Northern Virginia suite from a GCP `us-east4-a` client VM over TLS. GCP-to-GCP round-trip time to the Kyber VM (`us-east4-b`) was 0.79 ms, while GCP-to-AWS peering to Neon Realtime (`us-east-1`, 4-CU Postgres 18) was 3.24 ms. Kyber also committed to a single-AZ disk (`fsync = on`, `synchronous_commit = on`), whereas Neon committed across multi-AZ Safekeepers; the `Post-commit lag` column isolates live-query delivery after commit.
+
+Isolated writes (500 leaderboard updates and 500 warm author renames touching 3 of 1,000 rooms):
+
+| Workload | System | TCP RTT (ms) | Median (ms) | Write reply (ms) | Post-commit lag (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Isolated leaderboard | Kyber (cloud VM, TLS) | 0.79 | **1.90** | **1.62** | **0.24** |
+| Isolated leaderboard | Neon Realtime (4 CU, PG 18) | 3.24 | 8.47 | 3.48 | 4.89 |
+| 1,000-room join | Kyber (cloud VM, TLS) | 0.79 | **2.17** | **1.49** | **0.61** |
+| 1,000-room join | Neon Realtime (4 CU, PG 18) | 3.24 | 11.36 | 4.02 | 7.58 |
+
+Under sustained load, live queries coalesce intermediate states rather than dropping data. Delivery ceilings measure the highest offered write rate where distinct verified boards meet each threshold, alongside 8-writer concurrent throughput at 1,920 writes/s:
+
+| Metric | Kyber (cloud VM, TLS) | Neon Realtime (4 CU, PG 18) |
+| --- | ---: | ---: |
+| Scheduled delivery ≥99% | **960 writes/s** | 240 writes/s |
+| Scheduled delivery ≥95% | **1,920 writes/s** | 480 writes/s |
+| 8 writers at 1,920 writes/s | **1,666.7 updates/s** (86.8%) | 325.6 updates/s (17.0%) |
+
+Full trial scripts and raw archives are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
+
+## Wire bandwidth on ordered queries
+
+Network bytes per change are independent of peering RTT and commit durability. On a 5,000-player table, the benchmark demotes or renames the leader under `ORDER BY score DESC, id LIMIT N` over TLS:
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **211.6** | **216.9** | **221.5** | **214.8** | **2.95** |
+| Neon Realtime (4 CU, PG 18) | 2,896.1 | 12,053.2 | 116,820.2 | 116,731.5 | 12.26 |
+
+In `@neon/realtime` 0.2.3, adding `ORDER BY` disables incremental diff mode and sends a full `rows` replacement on each change. On an unordered `WHERE` query over the same table, Neon sends 405.4 B `upsert` diffs instead. Kyber sends O(1) row diffs whether the query is ordered or not.
+
+## Choosing
+
+Pick Neon Realtime if your database already runs on Neon and you want managed browser WebSockets using backend-sealed capability tokens without managing Postgres servers or RLS. Pick Kyber when you control your Postgres instance or standby, rely on native Postgres roles and RLS, or need O(1) wire diffs on ordered queries and higher sustained throughput.

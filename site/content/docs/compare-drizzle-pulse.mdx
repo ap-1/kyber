@@ -1,0 +1,63 @@
+---
+title: Kyber vs. Drizzle Pulse
+description: Compare Kyber and Drizzle Pulse for reactive Postgres in Node.js, including WAL decoding placement, SQL query scope, multi-process fan-out, and Drizzle integration.
+---
+
+<p className="dk-subheader">Node-side logical replication filters and in-database live SQL</p>
+
+[Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) (announced with Drizzle ORM 1.0.0-rc.6 in November 2026) runs inside your Node.js server, consuming Postgres logical replication directly and matching changed rows against single-table column filters. Kyber runs the logical decoder, read-set matcher, and query executor inside Postgres and delivers typed row events over ordinary SQL connections.
+
+## Logical decoding placement
+
+Drizzle Pulse needs no Postgres extension, so it runs on managed hosts that expose logical replication even when custom C extensions are blocked (see [Managed Postgres providers](/docs/deploy#managed-postgres-providers)).
+
+Kyber runs inside any vanilla Postgres 14–19 server, whether in [Docker](/docs/deploy/docker), on a Linux VM, in Kubernetes, or on a Postgres 16+ [physical standby](/docs/replicas). Keeping logical decoding inside Postgres keeps raw table WAL off the application network and evaluates every change with Postgres's own executor before anything leaves the database.
+
+## Query scope and row-level security
+
+The two tools watch different units of state. Drizzle Pulse filters row changes coming off a single table, whereas Kyber tracks the result of an arbitrary SQL query:
+
+| Capability | Kyber | Drizzle Pulse |
+| --- | --- | --- |
+| Single-table column filters | Supported | Supported |
+| Multi-table joins | Evaluated in Postgres | Maintained in application code |
+| Aggregates and window functions | Evaluated in Postgres | Not supported |
+| `ORDER BY ... LIMIT` top-K demotions | Pulls replacement rows from Postgres | Not supported |
+| Postgres row-level security | Native per-subscriber roles via `sql.as()` | Enforced in application code |
+
+When a write drops second place off a 10-row leaderboard, the eleventh-place row never appears in the WAL stream for that commit. A row-level WAL filter cannot produce the replacement row without an application query back to Postgres; Kyber pulls it inside the database and delivers the exact row events.
+
+## Multiple servers and non-Node clients
+
+In Drizzle Pulse, the library inside your Node process consumes Postgres logical replication directly. Scaling across multiple Node instances means opening a separate replication slot per process, or placing a broker in front of one decoder to fan out events.
+
+Kyber keeps one background worker and one temporary logical replication slot per database regardless of how many app servers connect. Identical subscriptions share one rerun inside Postgres, and clients in any language can subscribe via [Scaling & fan-out](/docs/scaling), [Clients](/docs/clients), or the [SQL protocol](/docs/clients/protocol).
+
+## Using Drizzle ORM with Kyber
+
+Choosing Kyber does not require giving up Drizzle. The `kybersql/drizzle` adapter wraps a Drizzle `select` or relational query so `sql.watch` streams rows mapped by Drizzle's own row mappers:
+
+```ts title="drizzle-live.ts"
+import { desc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { postgres } from "kybersql";
+import { live } from "kybersql/drizzle";
+import { todos } from "./schema";
+
+const sql = postgres(process.env.DATABASE_URL!);
+const db = drizzle(sql);
+
+await using open = await sql.watch(
+  live(db.select().from(todos).where(eq(todos.done, false)).orderBy(desc(todos.id)).limit(20))
+);
+
+for await (const event of open) {
+  console.log(event);
+}
+```
+
+Support currently covers `drizzle-orm` 0.45 (see [TypeScript driver](/docs/clients/typescript) for supported query builders and placeholders). On Drizzle 1.0 or for queries outside the adapter, `sql.watch` runs plain SQL alongside Drizzle over the same connection pool.
+
+## Choosing
+
+Pick Drizzle Pulse when your Postgres host restricts C extensions, your backend is Node.js on Drizzle 1.0, and single-table row filters cover what you need. Pick Kyber when you control Postgres and want live joins, aggregates, top-K queries, Postgres RLS via [`sql.as()`](/docs/identities), or multi-process and multi-language fan-out from one replication slot.

@@ -4,6 +4,7 @@
 // Runs via Node 24+ (native TS/JSX stripping isn't used for JSX; we use React.createElement directly
 // so `node scripts/build-section-cards.mjs` runs with zero loader flags in `nub run build`).
 
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -259,10 +260,34 @@ function collectHeadings(html, pageLabel) {
   return items;
 }
 
-const PAGES = [
-  { route: '/docs', label: 'Docs', file: path.join(CLIENT_DIR, 'docs/index.html') },
-  { route: '/whitepaper', label: 'Whitepaper', file: path.join(CLIENT_DIR, 'whitepaper/index.html') },
-];
+function discoverPages() {
+  const found = [];
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir).sort()) {
+      const full = path.join(dir, name);
+      if (statSync(full).isDirectory()) {
+        walk(full);
+      } else if (name === 'index.html') {
+        const rel = '/' + path.relative(CLIENT_DIR, dir).split(path.sep).join('/');
+        if (rel === '/docs' || rel.startsWith('/docs/') || rel === '/whitepaper') {
+          found.push({ route: rel, file: full });
+        }
+      }
+    }
+  };
+  walk(path.join(CLIENT_DIR, 'docs'));
+  const wpFile = path.join(CLIENT_DIR, 'whitepaper/index.html');
+  if (existsSync(wpFile)) found.push({ route: '/whitepaper', file: wpFile });
+  return found;
+}
+
+function pageLabelFromHtml(html, route) {
+  if (route === '/whitepaper') return 'Whitepaper';
+  if (route === '/docs') return 'Docs';
+  const h1 = /<h1\b[^>]*>([\s\S]*?)<\/h1>/.exec(html)?.[1];
+  return h1 ? decodeText(h1).trim() : 'Docs';
+}
 
 async function main() {
   const [wordmark, geist600, geistMono400] = await Promise.all([
@@ -278,12 +303,14 @@ async function main() {
   await rm(SECTIONS_IMG_DIR, { recursive: true, force: true });
   await mkdir(SECTIONS_IMG_DIR, { recursive: true });
 
+  const PAGES = discoverPages();
   const index = Object.create(null);
   let total = 0;
 
   for (const page of PAGES) {
     const html = await readFile(page.file, 'utf8');
-    const headings = collectHeadings(html, page.label);
+    const label = pageLabelFromHtml(html, page.route);
+    const headings = collectHeadings(html, label);
     const cards = Object.create(null);
 
     // Render in small batches so memory stays flat while staying fast (~2-3s total).

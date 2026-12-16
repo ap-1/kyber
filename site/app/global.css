@@ -218,148 +218,103 @@ html #nd-page .prose td:first-child code {
   }
 }
 
-/* ── Single-page /docs layout: top bar + docs left, table of contents right ── */
-.kd-docs-nav {
-  border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-background);
+/* ── Overview link cards (`<LinkCards>` / `<LinkCard>`, components/link-cards.tsx) ── */
+.kyber-link-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
 }
 
-.kd-docs-nav-inner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  max-width: calc(var(--dk-column) + 4rem + 268px);
-  margin: 0 auto;
-  padding: 0 1.25rem;
-  height: 3.5rem;
-}
-
-@media (min-width: 80rem) {
-  .kd-docs-nav-inner {
-    padding: 0 2rem;
+@media (max-width: 38rem) {
+  .kyber-link-cards {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
-.kd-docs-nav-links {
+.kyber-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.9375rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-card);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.kyber-link-card:hover {
+  border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.kyber-link-card:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.kyber-link-card-head {
   display: flex;
   align-items: center;
-  gap: 1.25rem;
-  font-size: 0.875rem;
+  gap: 0.5rem;
 }
 
-.kd-docs-nav-links a {
-  color: var(--color-fd-muted-foreground);
-  text-decoration: none;
-  transition: color 0.14s ease;
-}
-
-.kd-docs-nav-links a:hover,
-.kd-docs-nav-links a[aria-current='page'] {
-  color: var(--color-fd-headings);
-}
-
-.kd-docs-theme-btn {
-  display: inline-grid;
-  place-items: center;
-  width: 1.875rem;
-  height: 1.875rem;
-  padding: 0;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-fd-muted-foreground);
-  cursor: pointer;
-}
-
-.kd-docs-theme-btn:hover {
-  color: var(--color-fd-headings);
-  border-color: var(--color-fd-muted-foreground);
-}
-
-.kd-docs-theme-btn svg {
-  width: 0.875rem;
-  height: 0.875rem;
-}
-
-.kd-docs-gh-link {
+.kyber-card-icon {
   display: inline-flex;
   align-items: center;
-  gap: 0.375rem;
-  height: 1.875rem;
-  padding: 0 0.75rem 0 0.625rem;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 0.375rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 999px;
-  font-size: 0.75rem;
+  background: var(--color-fd-background);
+  color: var(--color-fd-foreground);
+  translate: 0 -0.3px;
+  flex: none;
+}
+
+.kyber-card-icon svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  display: block;
+}
+
+.kyber-card-icon svg.is-stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.kyber-link-card-title {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
   font-weight: 500;
-  line-height: 1rem;
-  color: var(--color-fd-headings) !important;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
 }
 
-.kd-docs-gh-link:hover {
-  border-color: var(--color-fd-muted-foreground);
+.kyber-link-card-arrow {
+  margin-inline-start: auto;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0;
+  flex: none;
+  transition: opacity 120ms, transform 120ms;
 }
 
-.kd-docs-gh-link svg {
-  width: 0.8125rem;
-  height: 0.8125rem;
-  /* ink-align: 13px Octocat sat +0.69px low beside 12px "GitHub" cap band, dark and light. */
-  translate: 0 -0.625px;
+.kyber-link-card:hover .kyber-link-card-arrow {
+  opacity: 1;
+  transform: translateX(2px);
 }
 
-@media (max-width: 30rem) {
-  .kd-docs-nav-inner {
-    gap: 0.5rem;
-    padding: 0 1rem;
-  }
-
-  .kd-docs-nav .kyber-brand-wordmark {
-    height: 1.25rem;
-  }
-
-  .kd-docs-nav-links {
-    gap: 0.625rem;
-    font-size: 0.8125rem;
-  }
-
-  .kd-docs-gh-link {
-    width: 1.875rem;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .kd-docs-gh-link span {
-    display: none;
-  }
-
-  .kd-docs-gh-link svg {
-    translate: none;
-  }
-}
-
-/* Replace DocsShell's LEFT_TOC grid with a clean two-column docs-left, TOC-right layout. */
-.kd-docs-single #nd-docs-layout {
-  --fd-layout-width: calc(var(--dk-column) + 4rem + var(--fd-toc-width)) !important;
-  grid-template:
-    "toc-popover toc-popover toc-popover toc-popover"
-    ". main toc ." 1fr
-    / minmax(0, 1fr) minmax(0, calc(var(--dk-column) + 4rem)) var(--fd-toc-width) minmax(0, 1fr) !important;
-}
-
-@media (max-width: 79.99rem) {
-  .kd-docs-single #nd-docs-layout {
-    grid-template:
-      "toc-popover"
-      "main" 1fr
-      / minmax(0, 1fr) !important;
-  }
-}
-
-/* Hide DocsShell's redundant TopRow, TocHeader brand, and duplicate TOC theme switch. */
-.kd-docs-single #nd-docs-layout > [class*='[grid-area:header]'],
-.kd-docs-single #nd-toc > .mb-6,
-.kd-docs-single #nd-toc [data-theme-toggle] {
-  display: none !important;
+.kyber-link-card-desc {
+  margin: 0;
+  font-size: 0.84375rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* ── Option C (Obsidian + Subtle Purple Plasma Rim) on /docs agent-prompt CTAs ─ */
@@ -410,11 +365,495 @@ html #nd-page .prose td:first-child code {
     0 0 26px -6px rgb(153 51 255 / 0.6);
 }
 
+/* ── Blueprint Rails docs chrome (Option A: direct sibling of kybersql.com homepage) ── */
+.kyber-docs-topbar {
+  display: none;
+}
+
+@media (min-width: 64rem) {
+  .kyber-docs-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: block;
+    height: 3.5rem;
+    border-bottom: 1px solid var(--color-fd-border);
+    background: color-mix(in oklab, var(--color-fd-background) 62%, transparent);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+  }
+
+  .kyber-docs-topbar-inner {
+    position: relative;
+    max-width: calc(var(--fd-sidebar-width, 268px) + var(--dk-column, 42rem) + 4rem + var(--fd-toc-width, 240px));
+    height: 100%;
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+  }
+
+  /* Precision 11px '+' drafting crosshairs centered on the outer rail intersections */
+  .kyber-docs-topbar-inner::before,
+  .kyber-docs-topbar-inner::after {
+    content: '';
+    position: absolute;
+    bottom: -6px;
+    width: 11px;
+    height: 11px;
+    pointer-events: none;
+    z-index: 41;
+    background:
+      linear-gradient(var(--color-fd-muted-foreground), var(--color-fd-muted-foreground)) center / 11px 1px no-repeat,
+      linear-gradient(var(--color-fd-muted-foreground), var(--color-fd-muted-foreground)) center / 1px 11px no-repeat;
+    opacity: 0.58;
+  }
+
+  .kyber-docs-topbar-inner::before {
+    left: -6px;
+  }
+
+  .kyber-docs-topbar-inner::after {
+    right: -6px;
+  }
+
+  .kyber-docs-topbar .kyber-brand-wordmark {
+    height: 1.3125rem;
+  }
+
+  .kyber-docs-topnav {
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+    font-size: 0.84375rem;
+    line-height: 1;
+  }
+
+  .kyber-docs-topnav a {
+    color: var(--color-fd-muted-foreground);
+    text-decoration: none;
+    transition: color 120ms;
+  }
+
+  .kyber-docs-topnav a:hover,
+  .kyber-docs-topnav a[aria-current='page'] {
+    color: var(--color-fd-headings);
+  }
+
+  .kyber-docs-topbar-right {
+    margin-inline-start: auto;
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+  }
+
+  .kyber-docs-topbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .kyber-docs-theme {
+    display: inline-grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--color-fd-border);
+    background: transparent;
+    color: var(--color-fd-muted-foreground);
+    cursor: pointer;
+    transition: border-color 120ms, color 120ms, background-color 120ms;
+  }
+
+  .kyber-docs-theme:hover {
+    color: var(--color-fd-headings);
+    border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+    background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+  }
+
+  .kyber-docs-theme svg {
+    width: 0.9375rem;
+    height: 0.9375rem;
+  }
+
+  .kyber-docs-search {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    height: 2rem;
+    min-width: 13rem;
+    padding: 0 0.5rem 0 0.6875rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--color-fd-border);
+    background: var(--color-fd-card);
+    color: var(--color-fd-muted-foreground);
+    font-size: 0.8125rem;
+    cursor: pointer;
+    transition: border-color 120ms, color 120ms;
+  }
+
+  .kyber-docs-search:hover {
+    border-color: color-mix(in oklab, var(--color-fd-primary) 45%, var(--color-fd-border));
+    color: var(--color-fd-foreground);
+  }
+
+  .kyber-docs-search kbd {
+    margin-inline-start: auto;
+    display: inline-flex;
+    gap: 0.125rem;
+    font-family: var(--font-code);
+    font-size: 0.6875rem;
+    line-height: 1;
+    padding: 0.1875rem 0.375rem;
+    border-radius: 0.25rem;
+    border: 1px solid var(--color-fd-border);
+    background: var(--color-fd-background);
+    color: var(--color-fd-muted-foreground);
+  }
+
+  .kyber-docs-star {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    height: 2rem;
+    padding: 0 0.75rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-fd-border);
+    background: transparent;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1;
+    color: var(--color-fd-headings);
+    text-decoration: none;
+    transition: border-color 120ms, background-color 120ms;
+  }
+
+  .kyber-docs-star:hover {
+    border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+    background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+  }
+
+  .kyber-docs-star svg {
+    flex: none;
+    transform: translateY(-0.5px);
+  }
+
+  /* Continuous Blueprint vertical rails framing sidebar | main | TOC */
+  .kyber-docs-bp #nd-docs-layout[data-dk-pages] {
+    --fd-docs-row-1: 3.5rem;
+  }
+
+  .kyber-docs-bp #dk-page-list {
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding: 0 0.875rem;
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-pages-scroll {
+    padding-block-start: 1.5rem;
+    padding-inline-end: 0.125rem;
+  }
+
+  /* Top bar owns brand, theme toggle, and GitHub Star; left sidebar keeps Search ⌘K at top */
+  .kyber-docs-bp #dk-page-list .dk-pages-brand,
+  .kyber-docs-bp #dk-page-list .dk-pages-foot > div:not(.dk-pages-label) {
+    display: none;
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-search-field {
+    margin-bottom: 1rem;
+    border-radius: 0.5rem;
+    background: var(--color-fd-card);
+  }
+}
+
+/* Luminous purple Kyber Open Loop mark across both desktop topbar and mobile TopRow */
+.kyber-docs-bp .kyber-mark-light {
+  fill: #7c3aed;
+}
+
+.dark .kyber-docs-bp .kyber-mark-dark {
+  fill: #b466ff;
+  filter: drop-shadow(0 0 7px rgb(168 85 247 / 0.55));
+}
+
+@media (min-width: 73.5rem) {
+  /* Move Links into right TOC column; topbar already owns GitHub + ThemeToggle */
+  .kyber-docs-bp #dk-page-list .dk-pages-foot {
+    display: none;
+  }
+
+  .kyber-docs-bp #nd-docs-layout[data-dk-pages] #nd-toc {
+    width: var(--fd-toc-width);
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding-top: 1.5rem;
+    padding-inline: 1.125rem;
+    position: sticky;
+  }
+
+  /* Match "On this page" header identically to the petite-caps "Links" header below it */
+  .kyber-docs-bp #nd-toc > h3 {
+    height: 1.5rem;
+    padding-inline-start: 0.75rem;
+    font-variant-caps: all-petite-caps;
+    font-size: 0.90625rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    color: var(--color-fd-headings);
+  }
+
+  .kyber-docs-bp #nd-toc > h3 > svg {
+    display: none;
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > .overflow-auto {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > .dk-toc-star {
+    flex-shrink: 0;
+  }
+}
+
+/* ── Blueprint page header band: whisper 64px drafting grid + purple plasma wash ── */
+.kyber-docs-bp #nd-page {
+  position: relative;
+}
+
+.kyber-docs-bp #nd-page::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11.5rem;
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-position: -1px -1px;
+  mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  -webkit-mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.kyber-docs-bp #nd-page::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11.5rem;
+  background: radial-gradient(ellipse 52% 85% at 18% 0%, rgb(124 58 237 / 0.08), transparent 72%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark .kyber-docs-bp #nd-page::after {
+  background: radial-gradient(ellipse 52% 85% at 18% 0%, rgb(153 51 255 / 0.14), transparent 72%);
+}
+
+.kyber-docs-bp #nd-page > * {
+  position: relative;
+  z-index: 1;
+}
+
+.kyber-doc-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.5rem;
+  font-family: var(--font-code);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-fd-primary);
+}
+
+.kyber-doc-kicker-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.kyber-doc-kicker-sep {
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.55;
+}
+
+/* ── Sidebar section headings: uniform-height petite caps ───────────────────── */
+.dk-pages-label {
+  text-transform: none;
+  font-variant-caps: all-petite-caps;
+  font-size: 0.90625rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  color: var(--color-fd-headings);
+}
+
+/* ── Flat Zod-style sidebar rows: clean unclipped soft pill (no colliding bar/glow) ── */
+.kyber-docs-bp .dk-pages-item {
+  padding-inline: 0.625rem;
+  margin-inline: 0;
+  border-radius: 0.4375rem;
+  min-height: 2rem;
+  font-size: 0.875rem;
+  transition: color 120ms, background-color 120ms;
+}
+
+.kyber-docs-bp .dk-pages-item:hover {
+  background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent);
+}
+
+.kyber-docs-bp .dk-pages-item[aria-current='page'] {
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  background: color-mix(in oklab, var(--dk-accent) 10%, transparent);
+}
+
+.dark .kyber-docs-bp .dk-pages-item[aria-current='page'] {
+  background: rgb(153 51 255 / 0.14);
+}
+
+.kyber-docs-bp .dk-pages-item[aria-current='page']::before {
+  content: none;
+}
+
+.kyber-docs-bp .dk-pages-sub {
+  margin: 0.1875rem 0 0.375rem 0.625rem;
+  padding-inline-start: 0.5rem;
+  border-inline-start: 1px solid var(--color-fd-border);
+}
+
+/* ── Expandable sidebar sections (Recipes, Clients, Deployment, Comparison): right-aligned disclosure chevron ── */
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare'])::after {
+  content: '';
+  margin-inline-start: auto;
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+  background-color: currentColor;
+  opacity: 0.55;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  transform: translateY(0.5px);
+  transition: transform 140ms ease, opacity 120ms ease;
+}
+
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare']):hover::after,
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare'])[aria-current='page']::after,
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare']):has(+ .dk-pages-sub)::after {
+  opacity: 0.92;
+}
+
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare']):has(+ .dk-pages-sub)::after {
+  transform: translateY(0.5px) rotate(90deg);
+}
+
+/* ── Right TOC Links block & subtle plasma active bar ── */
+.kyber-toc-links {
+  flex-shrink: 0;
+  margin-top: 1rem;
+  padding: 0.875rem 0 0 0.75rem;
+  border-top: 1px solid var(--color-fd-border);
+}
+
+.kyber-toc-links .dk-pages-label {
+  margin-bottom: 0.25rem;
+}
+
+.kyber-toc-link {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-height: 1.75rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  transition: color 120ms;
+}
+
+.kyber-toc-link:hover {
+  color: var(--color-fd-foreground);
+}
+
+/* ── Homepage-grade obsidian code frames, editorial hairline tables & callouts ── */
+.dark .kyber-docs-bp #nd-page figure.shiki {
+  background: #0f0f12;
+  border-color: hsl(0 0% 16%);
+  box-shadow: 0 10px 28px -20px rgb(0 0 0 / 0.65);
+}
+
+.dark .kyber-docs-bp #nd-page figure.shiki > div:first-child:not([role='region']) {
+  background: #151519;
+}
+
+.kyber-docs-bp #nd-page .prose table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  overflow: hidden;
+  background: var(--color-fd-card);
+}
+
+.kyber-docs-bp #nd-page .prose table th {
+  border: 0;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-foreground) 3%, var(--color-fd-card));
+  font-family: var(--font-code);
+  font-size: 0.71875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  padding: 0.6875rem 0.875rem;
+}
+
+.kyber-docs-bp #nd-page .prose table td {
+  border: 0;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 72%, transparent);
+  padding: 0.75rem 0.875rem;
+  vertical-align: top;
+}
+
+.kyber-docs-bp #nd-page .prose table tr:last-child td {
+  border-bottom: 0;
+}
+
+.kyber-docs-bp #nd-page .prose table tbody tr:hover td {
+  background: color-mix(in oklab, var(--dk-accent) 3.5%, transparent);
+}
+
+.kyber-docs-bp #nd-page .dk-callout {
+  border-inline-start: 3px solid var(--dk-accent);
+  background: color-mix(in oklab, var(--dk-accent) 4.5%, var(--color-fd-card));
+}
+
+.kyber-docs-bp .kyber-link-card:hover {
+  box-shadow: 0 8px 24px -14px rgb(124 58 237 / 0.32);
+}
+
+.dark .kyber-docs-bp .kyber-link-card:hover {
+  box-shadow: 0 8px 26px -14px rgb(153 51 255 / 0.45);
+}
+
 /* GitHub Light's #E36209 orange drops to 3.34:1 on #fafafa; deepen to WCAG AA 5.15:1 in light mode. */
 html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
   --shiki-light: #b34700 !important;
-}
-
-.kd-docs-single #nd-toc {
-  justify-self: start !important;
 }

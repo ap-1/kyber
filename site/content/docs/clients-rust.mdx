@@ -1,0 +1,260 @@
+---
+title: Rust (tokio-postgres)
+description: Watch Kyber live queries from Rust with tokio-postgres and serde_json, apply incremental row edits, handle restarts and leases, and pass RLS settings.
+---
+
+<p className="dk-subheader">Watch live queries from Rust with tokio-postgres</p>
+
+Use `tokio-postgres` and `serde_json` to run live queries over a standard async Postgres connection. Drive the connection alongside your `kyber.next()` loop and apply each delivery to a local `Vec`.
+
+## Setup
+
+Create a Rust project, add dependencies, and export `DATABASE_URL` (for the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`):
+
+```sh
+cargo new --vcs none kyber-rust
+cd kyber-rust
+cargo add tokio@1 --features macros,rt-multi-thread
+cargo add tokio-postgres@0.7 rand@0.10 serde_json@1
+cargo add serde@1 --features derive
+export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
+```
+
+Create a sample table in a separate `psql` session:
+
+```sql
+create table kyber_todos (id int primary key, owner text not null, title text not null);
+create index on kyber_todos (owner);
+insert into kyber_todos values (1, 'ada', 'Draft');
+```
+
+## Applying deliveries to a Vec
+
+Represent each row as `Vec<Option<String>>` so SQL `NULL` values deserialize as `None`. Each delivery either replaces the vector with `rows` or applies `a`, `r`, and `m` operations from `edits` sequentially:
+
+```rust title="apply.rs"
+use serde::Deserialize;
+use serde_json::Value;
+
+type Row = Vec<Option<String>>;
+
+#[derive(Deserialize)]
+struct Delivery {
+    rows: Option<Vec<Row>>,
+    edits: Option<Vec<Vec<Value>>>,
+    error: Option<String>,
+    code: Option<String>,
+}
+
+fn apply_delivery(state: &mut Vec<Row>, body: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let msg: Delivery = serde_json::from_str(body)?;
+    if let Some(err) = msg.error {
+        return Err(format!("{}: {err}", msg.code.unwrap_or_default()).into());
+    }
+    if let Some(rows) = msg.rows {
+        *state = rows;
+        return Ok(());
+    }
+    if let Some(edits) = msg.edits {
+        for op in edits {
+            match op.first().and_then(Value::as_str) {
+                Some("r") => {
+                    let i = op[1].as_u64().ok_or("missing remove index")? as usize;
+                    state.remove(i);
+                }
+                Some("a") => {
+                    let i = op[1].as_u64().ok_or("missing insert index")? as usize;
+                    let row: Row = serde_json::from_value(op[2].clone())?;
+                    state.insert(i, row);
+                }
+                Some("m") => {
+                    let from = op[1].as_u64().ok_or("missing move source")? as usize;
+                    let to = op[2].as_u64().ok_or("missing move target")? as usize;
+                    let row = state.remove(from);
+                    state.insert(to, row);
+                }
+                _ => return Err("unknown edit op".into()),
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+## Watching a query with reconnects
+
+Replace `src/main.rs` with this watcher for a local Postgres without TLS. It applies deliveries in memory, handles `sub = 0` worker restarts (`epoch`) and lease loss (`expired`), and unsubscribes before exiting:
+
+```rust title="src/main.rs"
+use serde::Deserialize;
+use serde_json::Value;
+use tokio_postgres::{Client, NoTls};
+
+type Row = Vec<Option<String>>;
+type BoxError = Box<dyn std::error::Error>;
+
+const QUERY: &str = "select id, title from kyber_todos where owner = $1 order by id";
+
+#[derive(Deserialize)]
+struct Delivery {
+    rows: Option<Vec<Row>>,
+    edits: Option<Vec<Vec<Value>>>,
+    error: Option<String>,
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Notice {
+    epoch: Option<i64>,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    told: i64,
+    failed: Option<String>,
+    waiting: Option<Value>,
+}
+
+fn apply_delivery(state: &mut Vec<Row>, body: &str) -> Result<(), BoxError> {
+    let msg: Delivery = serde_json::from_str(body)?;
+    if let Some(err) = msg.error {
+        return Err(format!("{}: {err}", msg.code.unwrap_or_default()).into());
+    }
+    if let Some(rows) = msg.rows {
+        *state = rows;
+        return Ok(());
+    }
+    if let Some(edits) = msg.edits {
+        for op in edits {
+            match op.first().and_then(Value::as_str) {
+                Some("r") => {
+                    let i = op[1].as_u64().ok_or("missing remove index")? as usize;
+                    state.remove(i);
+                }
+                Some("a") => {
+                    let i = op[1].as_u64().ok_or("missing insert index")? as usize;
+                    let row: Row = serde_json::from_value(op[2].clone())?;
+                    state.insert(i, row);
+                }
+                Some("m") => {
+                    let from = op[1].as_u64().ok_or("missing move source")? as usize;
+                    let to = op[2].as_u64().ok_or("missing move target")? as usize;
+                    let row = state.remove(from);
+                    state.insert(to, row);
+                }
+                _ => return Err("unknown edit op".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn subscribe(db: &Client, channel: i64, params: &[&str]) -> Result<(i64, i64, i64), BoxError> {
+    let sub = db
+        .query_one(
+            "select id, epoch, lease from kyber.subscribe($1, $2, $3)",
+            &[&channel, &QUERY, &params],
+        )
+        .await?;
+    Ok((sub.try_get("id")?, sub.try_get("epoch")?, sub.try_get("lease")?))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let url = std::env::var("DATABASE_URL")?;
+    let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let (result, closed) = tokio::join!(watch(db), connection);
+    result?;
+    closed?;
+    Ok(())
+}
+
+async fn watch(db: Client) -> Result<(), BoxError> {
+    let channel = rand::random_range(1..=i64::MAX);
+    let params = &["ada"][..];
+    let (mut sub_id, mut epoch, mut told) = subscribe(&db, channel, params).await?;
+    let mut state: Vec<Row> = Vec::new();
+    let mut after = 0_i64;
+
+    let result: Result<(), BoxError> = async {
+        loop {
+            let batch = db
+                .query(
+                    "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
+                    &[&channel, &after, &epoch],
+                )
+                .await?;
+            for row in batch {
+                after = after.max(row.try_get("seq")?);
+                let sub: i64 = row.try_get("sub")?;
+                let body: &str = row.try_get("body")?;
+                if sub == 0 {
+                    let notice: Notice = serde_json::from_str(body)?;
+                    if let Some(failed) = notice.failed {
+                        return Err(failed.into());
+                    }
+                    if notice.expired && notice.epoch == Some(epoch) && notice.told > told {
+                        told = notice.told;
+                        state.clear();
+                        let (new_id, new_epoch, lease) = subscribe(&db, channel, params).await?;
+                        sub_id = new_id;
+                        epoch = new_epoch;
+                        told = told.max(lease);
+                        break;
+                    }
+                    if notice.waiting.is_none() {
+                        if let Some(new_epoch) = notice.epoch.filter(|&e| e != epoch) {
+                            epoch = new_epoch;
+                            after = 0;
+                            told = 0;
+                            state.clear();
+                            (sub_id, epoch, told) = subscribe(&db, channel, params).await?;
+                            break;
+                        }
+                    }
+                } else if sub == sub_id {
+                    apply_delivery(&mut state, body)?;
+                    println!("{state:?}");
+                }
+            }
+        }
+    }
+    .await;
+
+    let _ = db.execute("select kyber.unsubscribe($1)", &[&sub_id]).await;
+    result
+}
+```
+
+Start the watcher, then update `kyber_todos` in `psql`:
+
+```sh
+cargo run
+```
+
+## Row-level security with settings and roles
+
+Pass session settings as a flat `&[&str]` slice of alternating key and value pairs (`text[]`, not `jsonb`), and pass `as_role` through `quote_ident($3)::regrole`:
+
+```rust
+let claims_json = serde_json::json!({
+    "sub": "ada",
+    "role": "authenticated",
+})
+.to_string();
+let settings = &["TimeZone", "UTC", "request.jwt.claims", &claims_json][..];
+
+let sub = db
+    .query_one(
+        "select id, epoch, lease from kyber.subscribe(
+           $1,
+           'select id, title from kyber_todos order by id',
+           null,
+           $2::text[],
+           quote_ident($3)::regrole
+         )",
+        &[&channel, &settings, &"authenticated"],
+    )
+    .await?;
+```
+
+For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or multiplex subscriptions on one channel, see the [SQL protocol](/docs/clients/protocol).

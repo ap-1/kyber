@@ -47,6 +47,7 @@ const staticIcons =
 export function Layout({ children }: { children: ReactNode }) {
   return (
     <DocsDocument
+      search={{ index: '/search.json' }}
       head={
         <>
           <script dangerouslySetInnerHTML={{ __html: themeIcons }} />

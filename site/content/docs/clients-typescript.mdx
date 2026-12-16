@@ -1,0 +1,148 @@
+---
+title: TypeScript (kybersql)
+description: Drop-in postgres.js 4.1 driver with live queries, Reylo Standard Queries, Drizzle, Kysely, Effect SQL, exact codecs, and tracing.
+---
+
+<p className="dk-subheader">A postgres.js 4.1-compatible Node driver with live queries and typed adapters</p>
+
+Everything outside Kyber's live-query, identity, Standard Query, and replica additions is postgres.js 4.1 running unmodified (for [Python](/docs/clients/python), [Go](/docs/clients/go), [Rust](/docs/clients/rust), and [other languages](/docs/clients/more), see [Clients](/docs/clients)):
+
+```ts
+import { postgres } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!);
+await sql.begin(async (tx) => {
+  await tx`insert into todos (owner, title) values (${"ada"}, ${"Ship"})`;
+});
+```
+
+Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.1.1 test suite all work as documented.
+
+## Typed `.sql` imports
+
+Any Standard Query — such as a [Reylo](https://reylo.dev) `.sql` import — runs typed from your database schema via `sql.query()` and `sql.watch()`:
+
+```ts tab="src/main.ts"
+import { postgres } from "kybersql";
+import listTodos from "../queries/list_todos.sql";
+
+const sql = postgres(process.env.DATABASE_URL!);
+
+// inferred return type from your live Postgres schema
+const todos = await sql.query(listTodos, { owner: "ada" });
+
+// row types and primary key are inferred from the .sql query
+await using live = await sql.watch(listTodos, { owner: "ada" });
+
+for await (const event of live) {
+  if (event.kind === "added") console.log(event.newIndex, event.row.title);
+}
+```
+
+```sql tab="queries/list_todos.sql"
+select id, title, done, created_at
+from todos
+where owner = :owner and not done
+order by created_at desc, id
+limit 50
+```
+
+Cardinality comes from the query metadata: `many` emits row events (`added`, `changed`, `removed`), in the order Postgres returns the rows; `one`, `maybeOne`, and `none` emit value `changed` events with `{ value, previous, txids }`.
+
+## Drizzle, Kysely, and Effect
+
+Optional subpath exports adapt Drizzle (`kybersql/drizzle`), Kysely (`kybersql/kysely`), and Effect SQL (`kybersql/effect`) queries to live subscriptions with each library's own row mapping.
+
+<Tabs items={["Drizzle", "Kysely", "Effect"]}>
+<Tab value="Drizzle">
+
+Wrap a Drizzle `select()` or relational query with `live()` from `kybersql/drizzle` (optional peer: `drizzle-orm` 0.45):
+
+```ts
+import { eq, placeholder } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { live } from "kybersql/drizzle";
+
+const db = drizzle(sql, { schema });
+
+await using open = await sql.watch(
+  live(db.select().from(todos).where(eq(todos.done, false)).orderBy(todos.id)),
+);
+await using home = await sql.watch(
+  live(db.query.lists.findFirst({ where: eq(lists.id, 1), with: { todos: true } })),
+);
+
+const inList = db.select().from(todos).where(eq(todos.listId, placeholder("list"))).orderBy(todos.id);
+await using mine = await sql.watch(live(inList, { placeholders: { list: 1 } }));
+```
+
+Drizzle configures its `postgres-js` client to return dates and times as strings; give queries that expect `Date` objects their own `kybersql` client. Unsupported forms (`db.$count()`, prepared queries, writes, `db.execute()`) fail with an explicit error.
+
+</Tab>
+<Tab value="Kysely">
+
+Wrap a Kysely instance with `liveQueries(db)` from `kybersql/kysely` so plugin row mapping applies to live results (optional peer: `kysely` 0.28.17–0.29):
+
+```ts
+import { CamelCasePlugin, Kysely } from "kysely";
+import { PostgresJSDialect } from "kysely-postgres-js";
+import { live, liveQueries } from "kybersql/kysely";
+
+const db = liveQueries(
+  new Kysely<Database>({
+    dialect: new PostgresJSDialect({ postgres: sql }),
+    plugins: [new CamelCasePlugin()],
+  }),
+);
+
+await using latest = await sql.watch(
+  live(db.selectFrom("todos").select(["id", "listId"]).orderBy("id", "desc").limit(10)),
+);
+```
+
+Supports `CamelCasePlugin`, `ParseJSONResultsPlugin`, and SQL-only plugins; writes and other result-mapping plugins fail with an explicit error.
+
+</Tab>
+<Tab value="Effect">
+
+Pass an Effect SQL statement (or a Standard Query such as a Reylo import) to `watch()` from `kybersql/effect` (optional peer: `effect` 4.2.1+) to get a `Stream` on `@effect/sql-pg`'s `SqlClient`:
+
+```ts
+import { Effect, Stream } from "effect";
+import { SqlClient } from "effect/sql";
+import { watch } from "kybersql/effect";
+
+const program = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient; // @effect/sql-pg
+  const todos = watch(sql<Todo>`select id, title from todos where owner = ${owner} order by id`);
+  yield* Stream.runForEach(todos, (rows) => Effect.log(rows));
+});
+```
+
+Live queries run on your existing `PgClient` pool with no second pool, preserve Effect's codecs and row transforms (`transformResultNames`, `transformJson`), and unsubscribe when the stream ends. Give the pool `maxConnections` of 2 or more (the listener holds one connection), watch outside `sql.withTransaction`, and use a client without custom binary `types` codecs.
+
+</Tab>
+</Tabs>
+
+## Exact values, tracing, and safety options
+
+Pass `exact` to preserve microsecond timestamps and 64-bit integers without `Date` or `string` coercion, subscribe to `kybersql:live` for tracing, and configure prepared writes or cancel isolation as needed:
+
+```ts
+import diagnostics from "node:diagnostics_channel";
+import { postgres, exact } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL, {
+  types: exact, // int8 -> BigInt, timestamptz -> ISO UTC string, bytea -> Uint8Array
+  prepareWrites: false, // re-parse parameterized writes after column-type migrations
+  isolateCancels: true, // run .signal() queries on a dedicated connection
+});
+
+diagnostics.subscribe("kybersql:live", (e) => {
+  // { event: "start", query, rows }
+  // { event: "delivery", query, rows, events, txids, resynced }
+  // { event: "error", query, error }
+});
+```
+
+A live query cannot be started inside `sql.begin()`, nor combined with `.values()`, `.raw()`, batches, cursors, `forEach()`, streams, or `describe()`.

@@ -1,0 +1,225 @@
+---
+title: Identities & RLS
+description: Evaluate Postgres roles and row-level security policies per subscriber with kyber.subscribe or sql.as over a shared connection pool.
+---
+
+<p className="dk-subheader">Per-user Postgres roles and row-level security inside the worker</p>
+
+Pass a target role (`as_role`) and session settings (`settings`, as alternating key/value pairs) to `kyber.subscribe()` so Postgres evaluates row-level security policies per subscriber inside the worker. Every language uses the same SQL arguments, and `kybersql` adds `sql.as()` for pooled queries and transactions:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+-- kyber.subscribe(channel, query, params, settings, as_role)
+select id, epoch from kyber.subscribe(
+  42,
+  $$select id, title from todos order by id$$,
+  null,
+  array['request.jwt.claims', '{"sub":"ada"}'],
+  'authenticated'::regrole
+);
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts
+const user = sql.as({
+  role: "authenticated",
+  settings: { "request.jwt.claims": JSON.stringify(claims) },
+});
+
+const rows = await user`select id, title from todos`;
+await user.begin(async (tx) => {
+  await tx`insert into todos (owner, title) values (${claims.sub}, ${"Ship"})`;
+});
+
+await using live = await user.watch<{ id: number; title: string }[]>`
+  select id, title from todos order by id
+`;
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+import json, secrets
+import psycopg
+
+channel = secrets.randbelow(2**63 - 1) + 1
+claims = json.dumps({"sub": "ada"})
+
+with psycopg.connect(DATABASE_URL, autocommit=True) as db:
+    sub_id, epoch = db.execute(
+        "select id, epoch from kyber.subscribe(%s, %s, null, %s, %s::regrole)",
+        (channel, "select id, title from todos order by id", ["request.jwt.claims", claims], "authenticated"),
+    ).fetchone()
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+var subID, epoch int64
+claims := `{"sub":"ada"}`
+err := db.QueryRow(
+	ctx,
+	"select id, epoch from kyber.subscribe($1, $2, null, $3, $4::regrole)",
+	channel,
+	"select id, title from todos order by id",
+	[]string{"request.jwt.claims", claims},
+	"authenticated",
+).Scan(&subID, &epoch)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let claims = r#"{"sub":"ada"}"#;
+let settings = ["request.jwt.claims", claims];
+let sub = db.query_one(
+    "select id, epoch from kyber.subscribe($1, $2, null, $3, $4::regrole)",
+    &[&channel, &"select id, title from todos order by id", &&settings[..], &"authenticated"],
+).await?;
+```
+
+</Tab>
+</Tabs>
+
+The calling role must be allowed to `SET ROLE` to `as_role` (use `quote_ident(name)::regrole` if a role name contains uppercase or special characters). Queries with identical SQL, parameters, role, and settings share a single rerun in the worker: a shared role without per-user settings reruns once for all subscribers, while a role filtered by per-user JWT claims reruns once per distinct user whose read set was touched. For large public rooms, see [Scaling & fan-out](/docs/scaling).
+
+<Details summary="How sql.as() isolates pooled connections">
+
+In `kybersql`, `sql.as()` also isolates ordinary queries and transactions sent over a shared connection pool. Each statement runs inside one implicit transaction with `set_config(..., true)` for every setting, followed immediately on the same connection by `RESET SESSION AUTHORIZATION`, `RESET ALL`, and cleanup of cursors, `LISTEN`s, advisory locks, temporary tables, and SQL-level prepared statements. Statements run on pipelined lanes (up to half of `max` connections) guarded by a per-reset verification token so a cancelled reset closes the connection instead of leaking state to the next caller.
+
+- **Restrictions.** Raw `BEGIN`/`COMMIT`/`ROLLBACK` and `COPY` are refused on an identity client (use `user.begin()`). Settings that alter wire encoding (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`) are refused.
+
+</Details>
+
+## Session, JWT, and revocation lifecycle
+
+Kyber stores the `role` and `settings` passed at subscribe time and replays them on every rerun and automatic reconnect, without reauthenticating. Neither `kybersql` nor `kyber.subscribe()` verifies JWT signatures, enforces token expiry, or checks external revocation lists.
+
+Derive `role` and `settings` on your server from verified credentials rather than forwarding client-supplied claims. Tie each socket's watches to a server-side `AbortController` so your server stops forwarding results on expiry, logout, revocation, disconnect, or account switch:
+
+```ts
+type SocketSession = {
+  controller: AbortController;
+  timer: ReturnType<typeof setTimeout>;
+  version: number;
+};
+
+const sessions = new Map<WebSocket, SocketSession>();
+const latest = new WeakMap<WebSocket, number>();
+
+function teardown(socket: WebSocket) {
+  latest.set(socket, (latest.get(socket) ?? 0) + 1); // invalidate in-flight attaches
+  const current = sessions.get(socket);
+  if (!current) return;
+  clearTimeout(current.timer);
+  current.controller.abort(); // closes every watch tied to this signal
+  sessions.delete(socket);
+}
+
+async function attachSession(socket: WebSocket, token: string) {
+  const version = (latest.get(socket) ?? 0) + 1;
+  latest.set(socket, version);
+
+  let claims: { sub: string; exp: number };
+  try {
+    claims = await verifyJwt(token); // verify signature, exp, and revocation first
+  } catch {
+    if (latest.get(socket) !== version) return;
+    teardown(socket); // failed refresh also closes existing watches
+    socket.close(4401, "Invalid token");
+    return;
+  }
+
+  if (latest.get(socket) !== version) return;
+
+  const msLeft = claims.exp * 1000 - Date.now();
+  if (msLeft <= 0 || socket.readyState !== WebSocket.OPEN) {
+    teardown(socket);
+    socket.close(4401, "Token expired");
+    return;
+  }
+
+  teardown(socket); // stop prior watches before replacing claims or switching accounts
+  latest.set(socket, version);
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    teardown(socket);
+    socket.close(4401, "Token expired");
+  }, msLeft);
+  sessions.set(socket, { controller, timer, version });
+
+  const user = sql.as({
+    role: "authenticated",
+    settings: { "request.jwt.claims": JSON.stringify(claims) },
+  });
+
+  const live = await user<{ id: number; title: string }[]>`
+    select id, title from todos order by id
+  `.watch({ signal: controller.signal });
+
+  if (sessions.get(socket)?.version !== version) {
+    await live.close(); // superseded while subscribing
+    return;
+  }
+
+  // clear previous user data on the client before showing the new snapshot
+  socket.send(JSON.stringify({ type: "reset", rows: live.initialData }));
+
+  for await (const batch of live.batches()) {
+    if (sessions.get(socket)?.version !== version) break;
+    socket.send(JSON.stringify({ type: "batch", events: batch.events }));
+  }
+}
+
+// call teardown(socket) on logout, known revocation, or socket close
+```
+
+Python, Go, and Rust servers own the same lifecycle around `kyber.unsubscribe()`. Keep four details in mind when wiring teardown:
+
+- **Token refresh and account switches.** Verify the replacement token before opening new watches, tear down the session if refresh fails, and clear the prior user's state on the client before sending the new identity's `initialData`.
+- **In-flight deliveries after teardown.** Guard send paths with a session version check or `controller.signal.aborted` so deliveries queued before teardown cannot reach a closed or switched socket.
+- **Breaking out of `for await` does not close a watch.** In `kybersql`, exiting a `for await` loop or dropping a reference to `live` leaves the subscription running; always call `await live.close()`, use `await using`, or pass an `AbortSignal`.
+- **Shared handles are reference-counted.** Identical watches on one `kybersql` client share a server subscription by default (`share: true`), so closing one handle only decrements its local count and does not revoke other handles sharing that subscription.
+
+## Table-backed membership vs. token claims
+
+Policies that query a Postgres table update automatically when that table changes, because Kyber records every scanned relation in the query's read set. Claims stored only inside a static `settings` string stay fixed until your server closes and resubscribes the watch:
+
+| Authorization check | Reacts to a Postgres commit? | What updates it |
+| --- | --- | --- |
+| Membership or permissions table in RLS (`EXISTS (SELECT 1 FROM room_members …)`) | Yes | Deleting or updating a membership row reruns affected watches, even when no protected data row changed |
+| Static JWT claim in `settings` (`request.jwt.claims`) | No | Closing the watch and resubscribing with refreshed `settings` |
+| Wall-clock check in RLS (`expires_at > now()`, `current_timestamp`) | Refused at subscribe time | App-side expiry timer, or deleting expired rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) |
+
+With a membership policy like this, deleting a row from `room_members` removes that room's messages from the user's live query immediately:
+
+```sql
+create policy room_members_only on messages
+  using (
+    exists (
+      select 1 from room_members m
+      where m.room_id = messages.room_id
+        and m.user_id = (nullif(current_setting('request.jwt.claims', true), '')::jsonb->>'sub')
+    )
+  );
+```
+
+Clock passage is not a Postgres commit, so no WAL event fires when a timestamp crosses `now()`. Kyber refuses `now()`, `current_timestamp`, and clock-reading PL/pgSQL helpers inside live RLS policies at subscribe time (`LiveError`, SQLSTATE `0A000`).
+
+Deleting expired session rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) produces an ordinary commit that updates live queries reading that table. Because the sweeper runs on an interval (`100ms` by default) and yields to table locks, enforce exact token expiry in your app server.
+
+## Reconnects, lease expiry, and slot loss
+
+Channel lease expiry, worker restarts, and WAL-slot invalidation are transport and server recovery events, not authentication expiry. When any of these happen, `kybersql` sets `live.status` to `"connecting"`, resubscribes with the original `role` and `settings`, and delivers a full snapshot with `batch.resynced = true`:
+
+- **Channel lease expiry.** If a client stops acknowledging `kyber.next()` for 60 seconds or gets evicted under `kyber.delivery_memory` pressure, the server emits `{"expired":true}` on sub `0` and drops the channel's subscriptions.
+- **Worker restart or slot loss.** If the worker restarts or Postgres invalidates its temporary slot (for example, past `max_slot_wal_keep_size`), the worker `epoch` advances and clients resubscribe to a fresh slot.
+- **No replay of missed commits.** Recovery delivers the post-outage state as a resync batch (`batch.resynced === true` on `live.batches()`), not every intermediate commit from the outage.
+- **Re-check session validity after outages.** Because recovery replays the original `settings` without reauthenticating, verify that the session is still valid on a `resynced` batch unless a server-side expiry timer already aborts the watch.

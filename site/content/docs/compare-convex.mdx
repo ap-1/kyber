@@ -1,0 +1,136 @@
+---
+title: Kyber vs. Convex
+description: Compare Convex's reactive TypeScript backend-as-a-service with Kyber's in-Postgres live queries, including self-hosted and hosted benchmarks.
+---
+
+<p className="dk-subheader">Reactive TypeScript BaaS and live SQL in Postgres</p>
+
+[Convex](https://docs.convex.dev/understanding/) and Kyber use the same runtime read-set invalidation model inside different architectures. Convex is an integrated reactive backend with its own database; Kyber adds live queries to Postgres without leaving Postgres, SQL, or your existing server.
+
+## Architecture
+
+Convex bundles the database, runtime, and client SDK; Kyber stays inside Postgres:
+
+| Dimension | Convex | Kyber |
+| --- | --- | --- |
+| Database | Convex's own document-relational database (SQLite/PG-backed when self-hosted) | Standard Postgres 14–19 |
+| Query model | Reactive TypeScript functions | Any deterministic Postgres `SELECT` |
+| Access control | Written in TypeScript query/mutation functions | Postgres roles and row-level security (`sql.as()`) |
+| Client integration | Built-in React/browser hooks, auth, cron jobs, file storage, actions | Server-side Postgres driver (`kybersql`); your app owns browser transport |
+| Wire protocol | Full JSON snapshot over WebSocket `permessage-deflate` | Row-level diffs (`added`, `changed`, `removed`) over Postgres TCP/TLS |
+| Ecosystem & extensions | Convex components and TypeScript runtime | Full Postgres ecosystem (PostGIS, pgvector, SQL tooling, ORMs, BI tools) |
+| Hosting | Managed multi-AZ Convex Cloud or self-hosted backend | Any vanilla Postgres 14–19 you control or Docker (`ghcr.io/reylosql/kyber:18`) |
+
+## Query model
+
+In Convex, queries are TypeScript functions running directly against Convex's storage engine, paired with browser hooks, auth integrations, scheduled functions, file storage, and multi-AZ managed cloud:
+
+```ts
+export const top = query({
+  args: { run: v.string() },
+  handler: async (ctx, { run }) => {
+    const rows = await ctx.db.query("scores")
+      .withIndex("by_run_points", (q) => q.eq("run", run))
+      .order("desc").take(10);
+    return rows.map(({ id, points }) => ({ id, score: points }));
+  },
+});
+```
+
+Kyber tracks runtime read sets inside unmodified Postgres on standard SQL queries:
+
+```ts
+await using live = await sql.watch`
+  select id, score from scores
+  where league = ${league}
+  order by score desc, id
+  limit 10
+`;
+```
+
+You keep your Postgres schema, constraints, triggers, extensions, and SQL tooling. Kyber's delta path probes changed keys through Postgres's executor and streams row diffs to your backend.
+
+## Measured performance
+
+Results below are from [`benchmarks/README.md`](https://github.com/reylosql/kyber/blob/main/benchmarks/README.md). Self-hosted and hosted results stay in separate tables because they differ in hardware, cross-cloud RTT, and durability.
+
+### Self-hosted leaderboard and multi-writer scaling
+
+Self-hosted trials ran across two GCP `c3-standard-4` VMs over private VPC (0.79 ms median TCP RTT). Kyber ran on Postgres 18.7 (`fsync = on`, `synchronous_commit = on`). Convex ran its self-hosted SQLite backend (`convex` JS 1.51.2), restored from a fresh storage snapshot before each trial.
+
+Isolated writes on a 1,000-player top-10 leaderboard (500 writes across five rotated rounds, 20 ms pause after each verified board):
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
+| Convex | 12.29 | 15.26 | 9.61 | 2.59 |
+
+Scheduled single-writer throughput (percentage of offered writes delivered as distinct verified boards across five rotated rounds):
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **91.5%** |
+| Convex | **100.0%** | **100.0%** | 52.7% | 26.6% | 13.3% | 6.7% |
+
+One `ConvexClient` executes mutations in FIFO order and fills its 64-in-flight cap from 240 writes/s onward. Eight concurrent writers (eight Postgres connections vs. eight independent `ConvexClient` WebSockets, three rotated rounds) remove single-client queueing:
+
+| System (self-hosted, 8 writers) | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **99.4%** | **98.2%** | **87.9%** |
+| Convex | 21.6% | 11.2% | 5.2% | 2.8% |
+
+Self-hosted 1,000-room join (500 warm author renames across five rotated rounds, updating 3 of 1,000 rooms while 997 stay quiet):
+
+| System | Execution | Median (ms) | p95 (ms) | p99 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber | Server SQL join (1,000 subs) | **2.01** | **2.41** | **3.06** | **1.43** | **0.58** |
+| Convex | Server reactive query (1,000 subs) | 26.39 | 29.70 | 32.69 | 9.62 | 16.70 |
+
+### Hosted leaderboard and 1,000-room join
+
+Hosted trials ran over TLS from a GCP `us-east4-a` client VM. Kyber ran on a Postgres 18.7 VM in GCP `us-east4-b` (0.79 ms TCP RTT, single-AZ `fsync`). Convex Cloud ran on Production S16 in AWS `us-east-1` (2.37 ms WSS RTT, multi-AZ quorum commits).
+
+Cross-cloud peering adds 1.5–4 ms and multi-AZ quorums add write commit time. Compare `Reply to board` and `Reply to last room` to isolate post-commit reactive delivery from write durability:
+
+| System (hosted isolated leaderboard) | TCP RTT (ms) | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 0.79 | **1.90** | **3.11** | **1.62** | **0.24** |
+| Convex Cloud (Production S16) | 2.37 | 33.64 | 47.60 | 23.61 | 9.75 |
+
+Hosted 1,000-room join (500 warm author renames across five rotated rounds):
+
+| System (hosted 1,000-room join) | Execution | Median (ms) | p95 (ms) | p99 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | Server SQL join (1,000 subs) | **2.17** | **3.24** | **3.65** | **1.49** | **0.61** |
+| Convex Cloud (Production S16) | Server reactive query (1,000 subs) | 87.08 | 112.43 | 135.52 | 25.62 | 60.09 |
+
+Hosted eight-writer leaderboard delivery (percentage of offered writes delivered as distinct verified boards across three rotated rounds):
+
+| System (hosted, 8 writers) | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **99.9%** | **99.8%** | **99.2%** | **86.8%** |
+| Convex Cloud (Production S16) | 33.0% | 13.7% | 5.4% | 3.8% |
+
+### Wire bandwidth
+
+Network bytes per change are independent of RTT and write durability. On a 5,000-player table where the leader is demoted to zero or renamed in place, inbound socket bytes scale differently across board sizes.
+
+Self-hosted (plain TCP/WS):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber | 188.9 | 191.9 | **195.9** | **188.8** | **2.97** |
+| Convex | **56.7** | **101.9** | 8,128.7 | 8,107.2 | 44.49 |
+
+Hosted (TLS):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 211.6 | 216.9 | **221.5** | **214.8** | **2.95** |
+| Convex Cloud (Production S16) | **56.8** | **101.6** | 8,128.8 | 8,107.5 | 106.37 |
+
+Convex wins on 20- and 100-row boards because WebSocket `permessage-deflate` compresses repeated JSON snapshots inside zlib's 32 KB sliding window. At 1,000 rows (~45 KB uncompressed), Convex jumps to ~8.1 KB per change, while Kyber stays near ~196 B (plain TCP) and ~222 B (TLS).
+
+## Choosing
+
+Pick Convex when you want database, live queries, React hooks, auth, scheduled jobs, and multi-AZ hosting in one managed TypeScript platform and do not need Postgres. Pick Kyber when your data lives in Postgres and you rely on SQL joins, aggregates, RLS, extensions, high write throughput, or O(1) wire diffs on large results.

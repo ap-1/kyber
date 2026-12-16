@@ -739,7 +739,7 @@ export function Footnote({ n, children }: { n: number; children: ReactNode }) {
   );
 }
 
-type RwState = 'yes' | 'partial' | 'no';
+type RwState = 'yes' | 'partial' | 'no' | 'na';
 interface RwCell {
   s: RwState;
   note?: string;
@@ -748,21 +748,20 @@ interface RwRow {
   name: ReactNode;
   plainName: string;
   self?: boolean;
-  cells: [RwCell, RwCell, RwCell, RwCell, RwCell, RwCell];
+  cells: [RwCell, RwCell, RwCell, RwCell, RwCell];
 }
 
-const RW_COLS = ['In PG', 'Any SQL', 'Row diffs', 'PG RLS', 'Managed PG', 'Browser'] as const;
+const RW_COLS = ['In PG', 'Any SQL', 'Row diffs', 'PG RLS', 'Browser'] as const;
 
 const RW_ROWS: RwRow[] = [
   {
     name: 'Oracle CQN / SQL Server QN',
     plainName: 'Oracle CQN / SQL Server QN',
     cells: [
-      { s: 'partial', note: 'In-database inside Oracle or SQL Server, not Postgres' },
+      { s: 'na', note: 'In-database inside Oracle or SQL Server, not Postgres' },
       { s: 'no', note: 'Restricted query subsets (indexed-view rules in SQL Server)' },
       { s: 'no', note: 'Invalidation signal only; the application refetches' },
-      { s: 'no', note: 'Oracle VPD or SQL Server RLS, not Postgres' },
-      { s: 'no', note: 'Oracle or SQL Server only' },
+      { s: 'na', note: 'Oracle VPD or SQL Server RLS, not Postgres' },
       { s: 'no', note: 'Server-side refetch' },
     ],
   },
@@ -774,7 +773,6 @@ const RW_ROWS: RwRow[] = [
       { s: 'yes', note: 'Application chooses which SQL to rerun on each signal' },
       { s: 'no', note: 'Commit-locked signal only (8 KB payload cap)' },
       { s: 'yes', note: 'Evaluated when the application refetches' },
-      { s: 'yes', note: 'Works on any managed or self-hosted Postgres' },
       { s: 'no', note: 'Server-side listener' },
     ],
   },
@@ -786,19 +784,17 @@ const RW_ROWS: RwRow[] = [
       { s: 'no', note: 'Restricted SELECT subset for static materialized views' },
       { s: 'no', note: 'Updates a materialized table synchronously via triggers; no client push' },
       { s: 'no', note: 'Not supported on IVM views' },
-      { s: 'no', note: 'Requires installing an unallowlisted C extension' },
-      { s: 'no', note: 'Queried via SQL' },
+      { s: 'na', note: 'In-database materialized view queried via SQL, not a client transport' },
     ],
   },
   {
-    name: 'Materialize / Feldera (DBSP)',
-    plainName: 'Materialize / Feldera (DBSP)',
+    name: 'Materialize / Feldera',
+    plainName: 'Materialize / Feldera',
     cells: [
       { s: 'no', note: 'Separate stateful streaming cluster' },
       { s: 'yes', note: 'Streaming SQL with full algebraic IVM (Z-sets)' },
       { s: 'yes', note: 'Streams incremental Z-set diffs via SUBSCRIBE' },
       { s: 'no', note: 'No native Postgres RLS evaluation' },
-      { s: 'yes', note: 'Ingests logical replication WAL from managed Postgres' },
       { s: 'no', note: 'Server-side streams' },
     ],
   },
@@ -810,19 +806,17 @@ const RW_ROWS: RwRow[] = [
       { s: 'partial', note: 'Cached SQL subset over partially stateful WAL dataflow' },
       { s: 'no', note: 'Accelerates cached reads rather than pushing live diffs' },
       { s: 'partial', note: 'Limited Postgres RLS support' },
-      { s: 'yes', note: 'Runs beside managed Postgres' },
-      { s: 'no', note: 'Server-side SQL proxy' },
+      { s: 'na', note: 'Server-side SQL read-cache proxy, not a browser client' },
     ],
   },
   {
     name: 'Convex',
     plainName: 'Convex',
     cells: [
-      { s: 'no', note: 'Own database and TypeScript runtime, not Postgres' },
+      { s: 'na', note: 'Own database and TypeScript runtime, not Postgres' },
       { s: 'no', note: 'TypeScript query functions with runtime index-range read sets' },
       { s: 'yes', note: 'Pushes reactive query updates over WebSocket' },
-      { s: 'no', note: 'Authorization lives in TypeScript functions' },
-      { s: 'no', note: 'Does not run against Postgres' },
+      { s: 'na', note: 'Own database; authorization lives in TypeScript functions' },
       { s: 'yes', note: 'Browser WebSocket client with optimistic updates' },
     ],
   },
@@ -834,20 +828,29 @@ const RW_ROWS: RwRow[] = [
       { s: 'no', note: 'Single-table column filters' },
       { s: 'partial', note: 'Streams single-table row changes rather than query diffs' },
       { s: 'yes', note: 'Evaluates RLS per subscriber per event on one thread' },
-      { s: 'yes', note: 'Runs on managed Supabase Postgres' },
       { s: 'yes', note: 'Browser WebSocket client' },
     ],
   },
   {
-    name: 'Electric / Zero',
-    plainName: 'Electric / Zero',
+    name: 'Electric',
+    plainName: 'Electric',
     cells: [
-      { s: 'no', note: 'External sync service (HTTP shape logs or zero-cache SQLite replica)' },
-      { s: 'no', note: 'Single-table Shapes (+ WHERE subqueries) or ZQL' },
-      { s: 'yes', note: 'Streams incremental row/shape diffs' },
-      { s: 'no', note: 'Access control lives in an auth proxy or backend endpoints' },
-      { s: 'yes', note: 'Works alongside managed Postgres with logical replication' },
-      { s: 'yes', note: 'Offline-first local browser store with optimistic writes' },
+      { s: 'no', note: 'External Elixir service serving CDN-cacheable HTTP shape logs' },
+      { s: 'no', note: 'Single-table Shapes (WHERE + subqueries); joins run client-side (e.g. TanStack DB)' },
+      { s: 'partial', note: 'Streams incremental shape row changes rather than arbitrary query diffs' },
+      { s: 'no', note: 'Access control lives in an auth proxy in front of shape endpoints' },
+      { s: 'yes', note: 'HTTP shape sync into browser stores (often paired with TanStack DB for local queries and optimistic UI)' },
+    ],
+  },
+  {
+    name: 'Rocicorp Zero',
+    plainName: 'Rocicorp Zero',
+    cells: [
+      { s: 'no', note: 'External zero-cache service with a SQLite replica beside Postgres' },
+      { s: 'no', note: 'Queries are written in ZQL (TypeScript query builder), not SQL' },
+      { s: 'yes', note: 'Streams incremental ZQL query diffs from zero-cache over WebSocket' },
+      { s: 'no', note: 'Access control lives in backend query and mutator endpoints' },
+      { s: 'yes', note: 'Built-in client store with local ZQL queries and optimistic mutators' },
     ],
   },
   {
@@ -858,7 +861,6 @@ const RW_ROWS: RwRow[] = [
       { s: 'no', note: 'GraphQL subscriptions (cohort-batched 1 s poll default)' },
       { s: 'yes', note: 'Pushes subscription updates over WebSocket' },
       { s: 'no', note: 'Uses Hasura permission rules' },
-      { s: 'yes', note: 'Works against any managed Postgres' },
       { s: 'yes', note: 'Browser GraphQL WebSocket client' },
     ],
   },
@@ -870,7 +872,6 @@ const RW_ROWS: RwRow[] = [
       { s: 'yes', note: 'Deterministic read-only SQL' },
       { s: 'yes', note: 'Streams live query diffs' },
       { s: 'no', note: 'Server-sealed capability tokens; Postgres RLS unsupported' },
-      { s: 'partial', note: 'Managed Neon Postgres only' },
       { s: 'yes', note: 'Browser client with optimistic UI' },
     ],
   },
@@ -883,8 +884,7 @@ const RW_ROWS: RwRow[] = [
       { s: 'yes', note: 'Any deterministic SELECT (joins, aggregates, CTEs, windows)' },
       { s: 'yes', note: 'Runtime read sets + checked probes; row-level diffs over SQL' },
       { s: 'yes', note: 'Per-subscriber role, session settings, and RLS inside Postgres' },
-      { s: 'partial', note: 'Requires installing the C extension (some hosted providers restrict custom extensions)' },
-      { s: 'no', note: 'Server-side by design (kybersql / SQL); backend fans out to clients' },
+      { s: 'no', note: 'Server-side by design (SQL / kybersql); backend fans out to clients' },
     ],
   },
 ];
@@ -892,8 +892,8 @@ const RW_ROWS: RwRow[] = [
 function RwGlyph({ state }: { state: RwState }) {
   if (state === 'yes') {
     return (
-      <svg className="kh-rw-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M3.5 8.5 6.5 11.5 12.5 4.75" />
+      <svg className="kh-rw-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M3.25 8.5 6.5 11.75 12.75 4.5" />
       </svg>
     );
   }
@@ -902,6 +902,13 @@ function RwGlyph({ state }: { state: RwState }) {
       <svg className="kh-rw-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <circle cx="8" cy="8" r="5.25" stroke="currentColor" strokeWidth="1.5" />
         <path d="M8 2.75A5.25 5.25 0 0 0 8 13.25Z" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (state === 'no') {
+    return (
+      <svg className="kh-rw-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M4.25 4.25 11.75 11.75M11.75 4.25 4.25 11.75" />
       </svg>
     );
   }
@@ -914,11 +921,12 @@ function RwGlyph({ state }: { state: RwState }) {
 
 const RW_STATE_LABEL: Record<RwState, string> = {
   yes: 'Supported',
-  partial: 'Partial or conditional',
-  no: 'Not supported or outside scope',
+  partial: 'Partial',
+  no: 'Not supported',
+  na: 'Does not apply',
 };
 
-/** Editorial trade-off matrix for the Related work section using muted ✓ / ◐ / — marks. */
+/** Editorial trade-off matrix for the Related work section using ✓ / ◐ / × / — marks. */
 export function RelatedWorkTable() {
   const [openNote, toggleNote] = useTapNote('.kh-rw-mark');
   return (
@@ -982,13 +990,19 @@ export function RelatedWorkTable() {
           <span className="kh-rw-mark is-partial" aria-hidden="true">
             <RwGlyph state="partial" />
           </span>
-          <span>Partial or conditional</span>
+          <span>Partial</span>
         </span>
         <span className="kh-rw-leg-item">
           <span className="kh-rw-mark is-no" aria-hidden="true">
             <RwGlyph state="no" />
           </span>
-          <span>Not supported or outside scope</span>
+          <span>Not supported</span>
+        </span>
+        <span className="kh-rw-leg-item">
+          <span className="kh-rw-mark is-na" aria-hidden="true">
+            <RwGlyph state="na" />
+          </span>
+          <span>Does not apply</span>
         </span>
         <span className="kh-rw-leg-hint">
           <span className="kh-hover-only">Hover</span>

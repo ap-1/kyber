@@ -553,7 +553,15 @@ button.kh-rw-mark[data-open] {
 }
 
 .kh-rw-mark.is-no {
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 46%, transparent);
+  color: color-mix(in oklab, #b91c1c 62%, var(--color-fd-muted-foreground));
+}
+
+.dark .kh-rw-mark.is-no {
+  color: color-mix(in oklab, #f87171 60%, var(--color-fd-muted-foreground));
+}
+
+.kh-rw-mark.is-na {
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 44%, transparent);
 }
 
 .kh-rw-tip {

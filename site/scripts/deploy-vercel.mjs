@@ -42,12 +42,12 @@ const OUTPUT_CONFIG = {
     {
       src: '^/patterns/?$',
       status: 301,
-      headers: { location: '/docs#recipes' },
+      headers: { location: '/docs/recipes' },
     },
     {
       src: '^/patterns\\.md$',
       status: 301,
-      headers: { location: '/index.md' },
+      headers: { location: '/recipes.md' },
     },
     {
       src: '^/whitepaper/?$',
@@ -74,7 +74,7 @@ const OUTPUT_CONFIG = {
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {
-      src: '^/(docs|whitepaper)/?$',
+      src: '^/(docs(?:/[a-z0-9-]+){0,2}|whitepaper)/?$',
       has: [{ type: 'query', key: 'section' }],
       dest: '/api/section?__page=$1',
     },
@@ -88,10 +88,18 @@ import path from 'node:path';
 
 const DIR = import.meta.dirname;
 const INDEX = JSON.parse(readFileSync(path.join(DIR, 'sections.json'), 'utf8'));
-const PAGES = {
-  '/docs': readFileSync(path.join(DIR, 'pages/docs.html'), 'utf8'),
-  '/whitepaper': readFileSync(path.join(DIR, 'pages/whitepaper.html'), 'utf8'),
-};
+const PAGE_CACHE = new Map();
+
+function loadPageHtml(route) {
+  if (!Object.hasOwn(INDEX, route)) return null;
+  let html = PAGE_CACHE.get(route);
+  if (!html) {
+    const file = path.join(DIR, 'pages', route.slice(1) + '.html');
+    html = readFileSync(file, 'utf8');
+    PAGE_CACHE.set(route, html);
+  }
+  return html;
+}
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -128,7 +136,8 @@ export default function handler(req, res) {
   const paramPage = url.searchParams.get('__page');
   const page = paramPage ? '/' + paramPage.replace(/^\\/+|\\/+$/g, '') : url.pathname.replace(/\\/$/, '') || '/';
 
-  if (!Object.hasOwn(PAGES, page)) {
+  let html = loadPageHtml(page);
+  if (!html) {
     res.statusCode = 404;
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.end('Not found');
@@ -137,7 +146,6 @@ export default function handler(req, res) {
 
   const section = url.searchParams.get('section');
   const cards = INDEX[page];
-  let html = PAGES[page];
   if (section && cards && Object.hasOwn(cards, section)) {
     html = sectionHtml(html, cards[section]);
   }
@@ -161,8 +169,13 @@ try {
 
   await cp(CLIENT_DIR, staticDir, { recursive: true });
   await cp(path.join(BUILD_DIR, 'sections.json'), path.join(funcDir, 'sections.json'));
-  await cp(path.join(CLIENT_DIR, 'docs/index.html'), path.join(pagesDir, 'docs.html'));
-  await cp(path.join(CLIENT_DIR, 'whitepaper/index.html'), path.join(pagesDir, 'whitepaper.html'));
+  const sectionsMap = JSON.parse(await readFile(path.join(BUILD_DIR, 'sections.json'), 'utf8'));
+  for (const route of Object.keys(sectionsMap)) {
+    const srcHtml = path.join(CLIENT_DIR, route.slice(1), 'index.html');
+    const dstHtml = path.join(pagesDir, route.slice(1) + '.html');
+    await mkdir(path.dirname(dstHtml), { recursive: true });
+    await cp(srcHtml, dstHtml);
+  }
 
   await writeFile(path.join(stageDir, '.vercel/project.json'), JSON.stringify(PROJECT_JSON) + '\n');
   await writeFile(path.join(stageDir, '.vercel/output/config.json'), JSON.stringify(OUTPUT_CONFIG, null, 2) + '\n');

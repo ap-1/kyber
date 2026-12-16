@@ -1,8 +1,8 @@
-// Page-as-Markdown route (`/index.md`, `/whitepaper.md`), extending docs-kit's
-// default markdown route so whitepaper custom MDX components (footnotes, diagrams,
-// benchmark cards) render as clean CommonMark instead of raw JSX or dangling colons.
-import site from '@/docs.config';
+// Page-as-Markdown route (`/<slug>.md`), extending docs-kit's default markdown route so
+// custom MDX components (LinkCards, whitepaper footnotes, diagrams, benchmark cards) render
+// as clean CommonMark instead of raw JSX.
 import { markdownOf } from 'docs-kit/page.server';
+import site from '@/docs.config';
 
 const WHITEPAPER_BLOCKS: Record<string, string> = {
   '<ArchitectureDiagram />': [
@@ -42,39 +42,59 @@ const WHITEPAPER_BLOCKS: Record<string, string> = {
     '| 1,000 | 75.2 KB | 0.40 KB | 186x |',
   ].join('\n'),
   '<RelatedWorkTable />': [
-    '| System | In PG | Any SQL | Row diffs | PG RLS | Managed PG | Browser |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-    '| Oracle CQN / SQL Server QN | Partial (in Oracle/SQL Server) | No | No | No | No | No |',
-    '| Postgres LISTEN / NOTIFY | Yes | Yes (manual refetch) | No | Yes (on refetch) | Yes | No |',
-    '| `pg_ivm` | Yes | No | No | No | No | No |',
-    '| Materialize / Feldera (DBSP) | No | Yes (streaming SQL) | Yes | No | Yes | No |',
-    '| ReadySet / Noria | No | Partial | No | Partial | Yes | No |',
-    '| Convex | No | No (TypeScript) | Yes | No | No | Yes |',
-    '| Supabase Postgres Changes | No | No (column filters) | Partial | Yes | Yes | Yes |',
-    '| Electric / Zero | No | No (Shapes / ZQL) | Yes | No | Yes | Yes (offline/optimistic) |',
-    '| Hasura Live Queries | No | No (GraphQL) | Yes (1 s poll) | No | Yes | Yes |',
-    '| Neon Realtime | No | Yes | Yes | No | Partial (Neon only) | Yes |',
-    '| **Kyber** | Yes | Yes | Yes | Yes | Partial (requires custom extension) | No (server-side) |',
+    '| System | In PG | Any SQL | Row diffs | PG RLS | Browser |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| Oracle CQN / SQL Server QN | N/A | No | No | N/A | No |',
+    '| Postgres LISTEN / NOTIFY | Yes | Yes (manual refetch) | No | Yes (on refetch) | No |',
+    '| `pg_ivm` | Yes | No | No | No | N/A |',
+    '| Materialize / Feldera | No | Yes (streaming SQL) | Yes | No | No |',
+    '| ReadySet / Noria | No | Partial | No | Partial | N/A |',
+    '| Convex | N/A | No (TypeScript) | Yes | N/A | Yes |',
+    '| Supabase Postgres Changes | No | No (column filters) | Partial | Yes | Yes |',
+    '| Electric | No | No (HTTP Shapes) | Partial (shape row changes) | No | Yes (HTTP shapes; often paired with TanStack DB) |',
+    '| Rocicorp Zero | No | No (ZQL) | Yes (ZQL diffs) | No | Yes (built-in client store & optimistic mutators) |',
+    '| Hasura Live Queries | No | No (GraphQL) | Yes (1 s poll) | No | Yes |',
+    '| Neon Realtime | No | Yes | Yes | No | Yes |',
+    '| **Kyber** | Yes | Yes | Yes | Yes | No (server-side) |',
   ].join('\n'),
 };
 
-function transformWhitepaperSource(source: string): string {
-  let out = source;
+function transformLinkCards(source: string): string {
+  return source
+    .replace(/<LinkCards>\s*([\s\S]*?)\s*<\/LinkCards>/g, (_, inner: string) => {
+      const items: string[] = [];
+      for (const match of inner.matchAll(/<LinkCard\b([^>]*)\/>/g)) {
+        const attrs = match[1] ?? '';
+        const title = /title="([^"]+)"/.exec(attrs)?.[1];
+        const href = /href="([^"]+)"/.exec(attrs)?.[1];
+        const description = /description="([^"]+)"/.exec(attrs)?.[1];
+        if (title && href) {
+          items.push(description ? `- **[${title}](${href}):** ${description}` : `- **[${title}](${href})**`);
+        }
+      }
+      return items.join('\n');
+    });
+}
+
+export function transformDocSource(source: string, slug: string): string {
+  let out = transformLinkCards(source);
   for (const [tag, md] of Object.entries(WHITEPAPER_BLOCKS)) {
     out = out.replaceAll(tag, md);
   }
-  out = out
-    .replace(/<Fn\s+n=\{(\d+)\}[^>]*\/>/g, '[^$1]')
-    .replace(/<Footnotes>\s*/g, '## Notes\n\n')
-    .replace(/\s*<\/Footnotes>/g, '')
-    .replace(/<Footnote\s+n=\{(\d+)\}>\s*([\s\S]*?)\s*<\/Footnote>/g, (_, n: string, body: string) => {
-      const cleaned = body
-        .replace(/<code>([^<]*)<\/code>/g, '`$1`')
-        .replaceAll('&apos;', "'")
-        .replace(/\s+/g, ' ')
-        .trim();
-      return `[^${n}]: ${cleaned}\n`;
-    });
+  if (slug === 'whitepaper') {
+    out = out
+      .replace(/<Fn\s+n=\{(\d+)\}[^>]*\/>/g, '[^$1]')
+      .replace(/<Footnotes>\s*/g, '## Notes\n\n')
+      .replace(/\s*<\/Footnotes>/g, '')
+      .replace(/<Footnote\s+n=\{(\d+)\}>\s*([\s\S]*?)\s*<\/Footnote>/g, (_, n: string, body: string) => {
+        const cleaned = body
+          .replace(/<code>([^<]*)<\/code>/g, '`$1`')
+          .replaceAll('&apos;', "'")
+          .replace(/\s+/g, ' ')
+          .trim();
+        return `[^${n}]: ${cleaned}\n`;
+      });
+  }
   return out;
 }
 
@@ -87,7 +107,7 @@ export async function loader({ request }: { request: Request }) {
   const pathname = new URL(request.url).pathname;
   const name = (base && pathname.startsWith(`${base}/`) ? pathname.slice(base.length) : pathname).replace(/^\/|\.md(?:\.data)?$/g, '');
   const slug = name === 'index' ? '' : name;
-  const raw = await markdownOf(slug, slug === 'whitepaper' ? transformWhitepaperSource : undefined);
+  const raw = await markdownOf(slug, (src) => transformDocSource(src, slug));
   const body = slug === 'whitepaper' ? fixCalloutLists(raw) : raw;
   return new Response(body, { headers: { 'Content-Type': 'text/markdown; charset=utf-8' } });
 }

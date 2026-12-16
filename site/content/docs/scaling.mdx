@@ -1,8 +1,9 @@
 ---
-title: "Fan-out"
+title: Scaling & fan-out
+description: Share one live query across thousands of client sockets and plan write throughput for high-frequency state.
 ---
 
-## Fan-out
+<p className="dk-subheader">Share one watch across thousands of sockets and scale high-frequency writes</p>
 
 One distinct live query costs one rerun per commit regardless of how many sockets are connected. Share one `watch()` and serialize each event once in app code:
 
@@ -24,7 +25,7 @@ for await (const event of live) {
 }
 ```
 
-### Shared rooms and feeds
+## Shared rooms and feeds
 
 When multiple callers watch the same query, `kybersql` shares one subscription automatically. Measured with 10,000 subscribers watching a 20-row room in one Node process on single inserts (`kybersql/bench/fanout.ts`, Postgres 18.6, M1 Max):
 
@@ -36,7 +37,7 @@ When multiple callers watch the same query, `kybersql` shares one subscription a
 
 Hash rooms to app processes at your load balancer so each room holds one subscription. For large rooms, authorize membership once at join time and watch the room under a shared role instead of per-viewer RLS (`sql.as()` costs ~18 µs of worker CPU per distinct identity per write).
 
-### High-frequency state
+## High-frequency state
 
 Batched updates such as player positions or presence work up to about 10,000 rows at 20 Hz (`kybersql/bench/ticks.ts`, one transaction per tick, one live query per zone, same machine):
 
@@ -46,4 +47,4 @@ Batched updates such as player positions or presence work up to about 10,000 row
 | 10,000 / 500 | 20.0 | 46 ms | 34 ms | 54% of 1 core |
 | 50,000 / 500 | 3.1 | 328 ms | 162 ms | 54% of 1 core |
 
-Past 10,000 rows at 20 Hz, Postgres write throughput saturates before Kyber's worker. Keep per-frame state in app memory and flush checkpoints to Postgres for live scoreboards and lobbies.
+Past 10,000 rows at 20 Hz, Postgres write throughput saturates before Kyber's worker. Use [Ephemeral state](/docs/ephemeral-state) for high-frequency cursor and presence tables, or keep per-frame state in app memory and flush checkpoints to Postgres for live scoreboards and lobbies.

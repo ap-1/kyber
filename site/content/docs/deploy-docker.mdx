@@ -1,0 +1,128 @@
+---
+title: Docker
+description: Run Kyber with the official multi-arch Postgres Docker images, Compose configuration, extra databases, post-quantum TLS, and upgrades.
+---
+
+<p className="dk-subheader">Official multi-arch Postgres images and Compose setup</p>
+
+The official images extend upstream Postgres with Kyber installed for `amd64` and `arm64` across Postgres 14 through 19:
+
+```sh
+docker run -d --name kyber -p 5432:5432 \
+  -e POSTGRES_PASSWORD=postgres \
+  ghcr.io/reylosql/kyber:18
+
+docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_level"
+```
+
+## Image tags and defaults
+
+Tags `14` through `19` track each Postgres major (plus pinned tags like `18-0.1.2`) at `ghcr.io/reylosql/kyber`. Beyond Kyber, each image matches the official `postgres` image:
+
+- Runs `CREATE EXTENSION IF NOT EXISTS kyber` in `POSTGRES_DB` during first boot via `/docker-entrypoint-initdb.d/10-kyber.sh`.
+- Sets `wal_level = logical` in `postgresql.conf.sample` on Postgres 14 through 18 (Postgres 19 enables logical WAL automatically).
+- Sets `ssl_groups = 'X25519MLKEM768:X25519:prime256v1'` on Postgres 18 and later so TLS prefers hybrid ML-KEM key exchange once turned on.
+
+On Postgres 18 and later, the official image mounts persistent data at `/var/lib/postgresql` and stores the cluster in `/var/lib/postgresql/<major>/docker` (for example, `/var/lib/postgresql/18/docker`). On Postgres 14 through 17, mount `/var/lib/postgresql/data` instead.
+
+## Docker Compose
+
+Pin a release tag, mount a named volume, add a healthcheck, and pass production limits through `command`:
+
+```yaml title="compose.yaml"
+services:
+  postgres:
+    image: ghcr.io/reylosql/kyber:18-0.1.2
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=kyber # omit unless using ephemeral state or instant DROP DATABASE
+      - -c
+      - max_slot_wal_keep_size=1GB
+      - -c
+      - kyber.rerun_timeout=5s
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql # use /var/lib/postgresql/data on Postgres 14-17
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+          cpus: "2"
+
+volumes:
+  pgdata:
+```
+
+Kyber reads the container's cgroup memory limit automatically when sizing `kyber.max_worker_memory` (1/16 of container RAM, minimum 16 MB). See [Production](/docs/deploy/production) for tuning server limits.
+
+## Additional databases
+
+Cluster initialization runs `CREATE EXTENSION kyber` only inside `POSTGRES_DB`. For any extra database, run `CREATE EXTENSION kyber` in a migration or mount an init script after `10-kyber.sh`:
+
+```sh title="init/20-extra-dbs.sh"
+#!/bin/sh
+set -e
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<'SQL'
+CREATE DATABASE analytics;
+\connect analytics
+CREATE EXTENSION IF NOT EXISTS kyber;
+SQL
+```
+
+Mount the file at `./init/20-extra-dbs.sh:/docker-entrypoint-initdb.d/20-extra-dbs.sh:ro` before initializing a new volume (mount the file rather than the whole directory so `/docker-entrypoint-initdb.d/10-kyber.sh` stays intact).
+
+## TLS and post-quantum key exchange
+
+Mount your server certificate and private key read-only and pass `-c ssl=on` in `command`:
+
+```yaml title="compose.yaml"
+services:
+  postgres:
+    # ...
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/postgres/tls/server.crt
+      - -c
+      - ssl_key_file=/etc/postgres/tls/server.key
+    volumes:
+      - ./tls:/etc/postgres/tls:ro
+```
+
+Postgres requires the key file to be owned by the `postgres` user with mode `0600`. On Postgres 18 and later, the image already prefers `X25519MLKEM768` in `ssl_groups`. See [Post-quantum TLS](/docs/deploy/production#post-quantum-tls) to verify the handshake and require ML-KEM in `kybersql`.
+
+## Custom image builds
+
+Build the image from a checkout of the Kyber repository by passing `PG_MAJOR`:
+
+```sh
+docker build -f packaging/docker/Dockerfile \
+  --build-arg PG_MAJOR=18 \
+  -t kyber-postgres:18 .
+```
+
+Pass `--build-arg PG_TAG=19rc2` as well when building against a pre-release Postgres tag that differs from `PG_MAJOR`.
+
+## Upgrades
+
+Kyber's logical replication slot is temporary, so stopping the container leaves no slot behind. To upgrade Kyber within the same Postgres major version:
+
+1. Update the image tag in `compose.yaml` and pull the new image.
+2. Recreate the container (restarting Postgres even without preloading) so the worker and every session load the new library.
+3. Run `ALTER EXTENSION kyber UPDATE;` as a superuser in each database with Kyber installed.
+
+Major Postgres upgrades (`17` to `18`) follow standard `pg_dump` or `pg_upgrade` steps with no slot cleanup.

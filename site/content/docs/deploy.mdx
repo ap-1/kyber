@@ -1,0 +1,56 @@
+---
+title: Deploying Kyber
+description: Run Kyber on any Postgres 14 to 19 server with Docker, Debian and Ubuntu packages, Kubernetes CloudNativePG, cloud platforms, or a source build.
+---
+
+<p className="dk-subheader">Docker, Linux packages, Kubernetes, cloud platforms, and production tuning</p>
+
+Kyber runs on any unmodified Postgres 14 through 19 server where you can install extensions or run a Postgres container.
+
+## Guides
+
+Guides for each hosting target and production setup:
+
+<LinkCards>
+  <LinkCard title="Docker" href="/docs/deploy/docker" icon="docker" description="Official multi-arch Postgres images, Compose configuration, TLS, and upgrades." />
+  <LinkCard title="Linux & VPS" href="/docs/deploy/linux" icon="linux" description="PGDG Debian and Ubuntu packages, PGXN, source builds, and systemd setup." />
+  <LinkCard title="Kubernetes" href="/docs/deploy/kubernetes" icon="kubernetes" description="CloudNativePG ImageVolume extensions, replica routing, and StatefulSet fallback." />
+  <LinkCard title="Cloud platforms" href="/docs/deploy/platforms" icon="cloud" description="Running the Kyber Postgres image on Fly.io, Railway, Render, and cloud VMs." />
+  <LinkCard title="Production" href="/docs/deploy/production" icon="production" description="Server limits, role access control, post-quantum TLS, sizing, and monitoring." />
+  <LinkCard title="Read replicas" href="/docs/replicas" icon="standby" description="Offloading the live-query worker and replication slot to a physical standby." />
+</LinkCards>
+
+## Packaging and supported versions
+
+Kyber ships six distribution formats across Postgres 14 through 19:
+
+| Format | Postgres versions | Package or image | Guide |
+| --- | --- | --- | --- |
+| Docker image | 14–19 | `ghcr.io/reylosql/kyber:<major>` (`amd64`, `arm64`) | [Docker](/docs/deploy/docker) |
+| Debian and Ubuntu `.deb` | 14–19 | `postgresql-<major>-kyber_0.1.2-1_<arch>.deb` | [Linux & VPS](/docs/deploy/linux) |
+| PGDG source package | 14–19 | `packaging/pgdg/build-source.sh` | [Linux & VPS](/docs/deploy/linux) |
+| PGXN | 14–19 | `pgxn install --testing kyber` | [Linux & VPS](/docs/deploy/linux) |
+| CloudNativePG `ImageVolume` | 18–19 | `ghcr.io/reylosql/kyber-cnpg:<major>` (`18-0.1.2`, `19-0.1.2`, `amd64`, `arm64`) | [Kubernetes](/docs/deploy/kubernetes) |
+| Source build (PGXS) | 14–19 | `make -C extension && sudo make -C extension install` | [Linux & VPS](/docs/deploy/linux) |
+
+## Server requirements
+
+Server requirements for live queries:
+
+| Requirement | Details |
+| --- | --- |
+| Extension installed and enabled | Install the files for your Postgres major version, then run `CREATE EXTENSION kyber` as a superuser in each database that uses live queries. |
+| Logical WAL | Set `wal_level = logical` and restart on Postgres 14 through 18. Postgres 19 enables logical WAL automatically on the first live query. |
+| Worker and slot headroom | Reserve one `max_worker_processes` slot and one `max_replication_slots` slot per database with active live queries. Idle databases hold neither. |
+| Preloading (optional) | Add `kyber` to `shared_preload_libraries` only for [ephemeral state](/docs/ephemeral-state) or immediate `DROP DATABASE` (see [Preloading](/docs/deploy/production#preloading)). |
+
+## Managed Postgres providers
+
+Kyber is a standard C extension for vanilla Postgres 14 through 19. Managed hosts (Amazon RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) restrict third-party C extensions behind allowlists until the provider adds them.
+
+Run Kyber today anywhere you control Postgres or a Docker container (`ghcr.io/reylosql/kyber:18`): on [Docker](/docs/deploy/docker), [Kubernetes](/docs/deploy/kubernetes), or [Fly.io, Railway, Render, and cloud VMs](/docs/deploy/platforms).
+
+- Upvote or follow Kyber extension requests on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945), [PlanetScale](https://ps-extensions.io), and [Pigsty](https://github.com/pgsty/pigsty/issues/821).
+- Provider extension allowlists: [Amazon RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.Extensions.html), [Azure PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/extensions/how-to-create-extensions), [Supabase](https://supabase.com/docs/guides/database/extensions), and [Neon](https://neon.com/docs/extensions/pg-extensions).
+
+If you operate a hosted Postgres platform and want non-superusers to run `CREATE EXTENSION kyber`, see the host integration checklist in the [extension README](https://github.com/reylosql/kyber/blob/main/extension/README.md#on-a-managed-host).

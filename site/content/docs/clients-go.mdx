@@ -1,0 +1,331 @@
+---
+title: Go (pgx)
+description: Watch Kyber live queries from Go with pgx/v5, apply incremental row edits to a slice, handle restarts and leases with context cancellation, and pass RLS settings.
+---
+
+<p className="dk-subheader">Watch live queries from Go with pgx/v5</p>
+
+Use `pgx/v5` to subscribe, long-poll, and unsubscribe over a standard Postgres connection with `context.Context` cancellation. Dedicate one connection to the `kyber.next()` loop so waiting reads do not tie up pooled query slots.
+
+## Setup
+
+Create a Go module, install `pgx/v5`, and export `DATABASE_URL` (for the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`):
+
+```sh
+mkdir kyber-go && cd kyber-go
+go mod init example.com/kyber-go
+go get github.com/jackc/pgx/v5
+export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
+```
+
+Create a sample table in a separate `psql` session:
+
+```sql
+create table kyber_todos (id int primary key, owner text not null, title text not null);
+create index on kyber_todos (owner);
+insert into kyber_todos values (1, 'ada', 'Draft');
+```
+
+## Applying deliveries to a slice
+
+Represent each row as `[]*string` so SQL `NULL` values decode as `nil`. Each delivery either replaces the slice with `rows` or applies `a`, `r`, and `m` operations from `edits` in order:
+
+```go title="apply.go"
+type Delivery struct {
+	Rows  [][]*string       `json:"rows"`
+	Edits []json.RawMessage `json:"edits"`
+	Error string            `json:"error"`
+	Code  string            `json:"code"`
+}
+
+func applyDelivery(rows [][]*string, body string) ([][]*string, error) {
+	var msg Delivery
+	if err := json.Unmarshal([]byte(body), &msg); err != nil {
+		return nil, err
+	}
+	if msg.Error != "" {
+		return nil, fmt.Errorf("%s: %s", msg.Code, msg.Error)
+	}
+	if msg.Rows != nil {
+		return msg.Rows, nil
+	}
+	for _, raw := range msg.Edits {
+		var op []json.RawMessage
+		if err := json.Unmarshal(raw, &op); err != nil {
+			return nil, err
+		}
+		var kind string
+		if err := json.Unmarshal(op[0], &kind); err != nil {
+			return nil, err
+		}
+		switch kind {
+		case "r":
+			var i int
+			if err := json.Unmarshal(op[1], &i); err != nil {
+				return nil, err
+			}
+			rows = slices.Delete(rows, i, i+1)
+		case "a":
+			var i int
+			var row []*string
+			if err := json.Unmarshal(op[1], &i); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(op[2], &row); err != nil {
+				return nil, err
+			}
+			rows = slices.Insert(rows, i, row)
+		case "m":
+			var from, to int
+			if err := json.Unmarshal(op[1], &from); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(op[2], &to); err != nil {
+				return nil, err
+			}
+			row := rows[from]
+			rows = slices.Delete(rows, from, from+1)
+			rows = slices.Insert(rows, to, row)
+		}
+	}
+	return rows, nil
+}
+```
+
+## Watching a query with context cancellation
+
+Save this watcher as `main.go`. It drains each `kyber.next()` batch before closing the cursor so resubscribes on `sub = 0` worker restarts (`epoch`) or lease loss (`expired`) reuse the connection cleanly, and unsubscribes on `SIGINT` or `SIGTERM`:
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+const todoQuery = "select id, title from kyber_todos where owner = $1 order by id"
+
+type Delivery struct {
+	Rows  [][]*string       `json:"rows"`
+	Edits []json.RawMessage `json:"edits"`
+	Error string            `json:"error"`
+	Code  string            `json:"code"`
+}
+
+type Notice struct {
+	Epoch   *int64          `json:"epoch"`
+	Expired bool            `json:"expired"`
+	Told    int64           `json:"told"`
+	Failed  string          `json:"failed"`
+	Waiting json.RawMessage `json:"waiting"`
+}
+
+type BatchRow struct {
+	Seq  int64
+	Sub  int64
+	Body string
+}
+
+func applyDelivery(rows [][]*string, body string) ([][]*string, error) {
+	var msg Delivery
+	if err := json.Unmarshal([]byte(body), &msg); err != nil {
+		return nil, err
+	}
+	if msg.Error != "" {
+		return nil, fmt.Errorf("%s: %s", msg.Code, msg.Error)
+	}
+	if msg.Rows != nil {
+		return msg.Rows, nil
+	}
+	for _, raw := range msg.Edits {
+		var op []json.RawMessage
+		if err := json.Unmarshal(raw, &op); err != nil {
+			return nil, err
+		}
+		var kind string
+		if err := json.Unmarshal(op[0], &kind); err != nil {
+			return nil, err
+		}
+		switch kind {
+		case "r":
+			var i int
+			if err := json.Unmarshal(op[1], &i); err != nil {
+				return nil, err
+			}
+			rows = slices.Delete(rows, i, i+1)
+		case "a":
+			var i int
+			var row []*string
+			if err := json.Unmarshal(op[1], &i); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(op[2], &row); err != nil {
+				return nil, err
+			}
+			rows = slices.Insert(rows, i, row)
+		case "m":
+			var from, to int
+			if err := json.Unmarshal(op[1], &from); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(op[2], &to); err != nil {
+				return nil, err
+			}
+			row := rows[from]
+			rows = slices.Delete(rows, from, from+1)
+			rows = slices.Insert(rows, to, row)
+		}
+	}
+	return rows, nil
+}
+
+func subscribe(ctx context.Context, db *pgx.Conn, channel int64, params []string) (id, epoch, lease int64, err error) {
+	err = db.QueryRow(
+		ctx,
+		"select id, epoch, lease from kyber.subscribe($1, $2, $3)",
+		channel, todoQuery, params,
+	).Scan(&id, &epoch, &lease)
+	return
+}
+
+func readBatch(ctx context.Context, db *pgx.Conn, channel, after, epoch int64) ([]BatchRow, error) {
+	rows, err := db.Query(ctx, "select seq, sub, body from kyber.next($1, $2, 10000, $3)", channel, after, epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var batch []BatchRow
+	for rows.Next() {
+		var r BatchRow
+		if err := rows.Scan(&r.Seq, &r.Sub, &r.Body); err != nil {
+			return nil, err
+		}
+		batch = append(batch, r)
+	}
+	return batch, rows.Err()
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		panic(err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		db.Close(closeCtx)
+	}()
+
+	channel := rand.Int64N(math.MaxInt64) + 1
+	subID, epoch, told, err := subscribe(ctx, db, channel, []string{"ada"})
+	if err != nil {
+		panic(err)
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = db.Exec(cleanupCtx, "select kyber.unsubscribe($1)", subID)
+	}()
+
+	var state [][]*string
+	var after int64
+	for {
+		batch, err := readBatch(ctx, db, channel, after, epoch)
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if err != nil {
+			panic(err)
+		}
+		for _, r := range batch {
+			after = max(after, r.Seq)
+			if r.Sub == 0 {
+				var notice Notice
+				if err := json.Unmarshal([]byte(r.Body), &notice); err != nil {
+					panic(err)
+				}
+				if notice.Failed != "" {
+					panic(notice.Failed)
+				}
+				if notice.Expired && notice.Epoch != nil && *notice.Epoch == epoch && notice.Told > told {
+					told = notice.Told
+					state = nil
+					var lease int64
+					subID, epoch, lease, err = subscribe(ctx, db, channel, []string{"ada"})
+					if err != nil {
+						panic(err)
+					}
+					told = max(told, lease)
+					break
+				}
+				if len(notice.Waiting) == 0 && notice.Epoch != nil && *notice.Epoch != epoch {
+					epoch = *notice.Epoch
+					after, told = 0, 0
+					state = nil
+					subID, epoch, told, err = subscribe(ctx, db, channel, []string{"ada"})
+					if err != nil {
+						panic(err)
+					}
+					break
+				}
+			} else if r.Sub == subID {
+				state, err = applyDelivery(state, r.Body)
+				if err != nil {
+					panic(err)
+				}
+				out, _ := json.Marshal(state)
+				fmt.Println(string(out))
+			}
+		}
+	}
+}
+```
+
+Start the watcher, then modify `kyber_todos` in `psql`:
+
+```sh
+go run .
+```
+
+## Row-level security with settings and roles
+
+Pass session settings as a flat `[]string` of alternating key and value pairs (`text[]`, not `jsonb`), and pass `as_role` through `quote_ident($3)::regrole`:
+
+```go
+claimsJSON, err := json.Marshal(map[string]string{"sub": "ada", "role": "authenticated"})
+if err != nil {
+	return err
+}
+settings := []string{"TimeZone", "UTC", "request.jwt.claims", string(claimsJSON)}
+
+var id, epoch, lease int64
+err = db.QueryRow(
+	ctx,
+	`select id, epoch, lease from kyber.subscribe(
+	  $1,
+	  'select id, title from kyber_todos order by id',
+	  null,
+	  $2::text[],
+	  quote_ident($3)::regrole
+	)`,
+	channel, settings, "authenticated",
+).Scan(&id, &epoch, &lease)
+```
+
+For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or share one channel across multiple subscriptions, see the [SQL protocol](/docs/clients/protocol).

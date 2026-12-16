@@ -1,0 +1,65 @@
+---
+title: Recipes
+description: Schemas, queries, and fan-out patterns for live feeds, chat, dashboards, aggregates, and 60 Hz presence cursors in Postgres.
+---
+
+<p className="dk-subheader">End-to-end schemas, queries, and fan-out patterns for live Postgres workloads</p>
+
+Each recipe pairs a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload. Every query runs through standard Postgres SQL and works from `psql`, `kybersql`, or [any Postgres driver](/docs/clients/protocol).
+
+## Guides
+
+Start with the guide closest to your workload:
+
+<LinkCards>
+  <LinkCard
+    icon="chat"
+    title="Feeds & chat"
+    href="/docs/recipes/feeds-chat"
+    description="Composite indexes, keyset paging, expanding live windows, and shared room WebSocket fan-out."
+  />
+  <LinkCard
+    icon="chart"
+    title="Dashboards & aggregates"
+    href="/docs/recipes/dashboards"
+    description="Incrementally maintained aggregates, partitioned windows, DISTINCT rules, and replica identity sizing."
+  />
+  <LinkCard
+    icon="cursor"
+    title="Presence & live cursors"
+    href="/docs/recipes/presence"
+    description="Tracked unlogged tables, batched jsonb upserts, rolling motion trails, and smooth 60 Hz playback."
+  />
+  <LinkCard
+    icon="postgres"
+    title="Ephemeral state"
+    href="/docs/ephemeral-state"
+    description="Tracked unlogged tables, bounded loss windows, coalesced writes, and automatic row expiry."
+  />
+  <LinkCard
+    icon="production"
+    title="Identities & RLS"
+    href="/docs/identities"
+    description="Per-user live queries running under Postgres roles, session settings, and Row-Level Security."
+  />
+</LinkCards>
+
+## Choosing a pattern
+
+Match your workload to its table setup, query shape, and fan-out model:
+
+| Workload | Table setup | Query shape | Fan-out model |
+| --- | --- | --- | --- |
+| [Feeds & chat](/docs/recipes/feeds-chat) | Logged table with composite index on `(scope, sort_col, id)` | `ORDER BY sort_col DESC, id DESC LIMIT $n`; keyset window for older pages | One subscription per room, serialize once, broadcast to sockets |
+| [Dashboards & aggregates](/docs/recipes/dashboards) | Logged table; `REPLICA IDENTITY FULL` past 100k rows if updates change groups | `GROUP BY` plain columns (1 table or 2–5 inner-joined tables), or partitioned window with unique index | Share one subscription per dashboard view |
+| [Presence & live cursors](/docs/recipes/presence) | `UNLOGGED` table + `kyber.track()`, rolling ~300 ms `trail jsonb` | Ordered scan over active cursors; separate logged table for durable objects | One upstream WebSocket per browser, 30–50 ms server batch upsert, one subscription fanned out |
+| [Ephemeral state](/docs/ephemeral-state) | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One subscription per room; socket-bound rows via `kyber.connections` |
+| [Identities & RLS](/docs/identities) | Logged tables with Postgres RLS policies | `kyber.subscribe(..., settings, as_role)` or `` sql.as({ role, settings })`...`.watch(...) `` | One subscription per distinct user identity |
+
+## Agent skill
+
+Install Kyber's companion agent skill so coding agents apply these patterns along with [Ephemeral state](/docs/ephemeral-state), [Identities & RLS](/docs/identities), and [Production](/docs/deploy/production) automatically:
+
+```sh
+npx skills add reylosql/kyber --skill using-kyber
+```

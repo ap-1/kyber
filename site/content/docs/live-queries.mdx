@@ -1,0 +1,398 @@
+---
+title: Live queries
+description: Subscribe to any Postgres SELECT over your existing connection, stream commit-ordered row diffs, throttle bursts, and wait for read-your-writes.
+---
+
+<p className="dk-subheader">Commit-ordered row diffs from any Postgres SELECT query</p>
+
+A live query runs inside Postgres and delivers an initial snapshot followed by commit-ordered row edits over your existing database connection. Subscribe on a client-chosen channel with `kyber.subscribe()` and stream updates with `kyber.next()`, or call `sql.watch` in `kybersql`:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+-- subscribe on a client-chosen channel (1 to 2^63 - 1)
+select id, epoch, lease from kyber.subscribe(
+  42,
+  $$select id, title, done from todos where owner = $1 order by id$$,
+  array['ada']
+);
+
+-- acknowledge up to `after` and wait up to 10s for the next batch
+select seq, sub, body from kyber.next(42, 0, 10000, <epoch>);
+
+-- end the subscription
+select kyber.unsubscribe(<id>);
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+// @hover: live, event
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+// ---cut---
+type Todo = { id: number; title: string; done: boolean };
+
+await using live = await sql.watch<Todo[]>`
+  select id, title, done from todos where owner = ${owner} order by id
+`;
+
+for await (const event of live) {
+  switch (event.kind) {
+    case "added":
+      console.log("+", event.newIndex, event.row);
+      break;
+    case "changed":
+      console.log("~", event.previous, "→", event.row);
+      break;
+    case "removed":
+      console.log("-", event.oldIndex, event.row);
+      break;
+  }
+}
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+import json, secrets
+import psycopg
+
+channel = secrets.randbelow(2**63 - 1) + 1
+query = "select id, title, done from todos where owner = $1 order by id"
+
+with psycopg.connect(DATABASE_URL, autocommit=True) as db:
+    sub_id, epoch = db.execute(
+        "select id, epoch from kyber.subscribe(%s, %s, %s)",
+        (channel, query, ["ada"]),
+    ).fetchone()
+    after = 0
+    try:
+        while True:
+            for seq, sub, body in db.execute(
+                "select seq, sub, body from kyber.next(%s, %s, 10000, %s)",
+                (channel, after, epoch),
+            ):
+                after = seq
+                if sub == sub_id:
+                    msg = json.loads(body)
+                    print(msg.get("rows") or msg.get("edits"))
+    finally:
+        db.execute("select kyber.unsubscribe(%s)", (sub_id,))
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+channel := rand.Int64N(math.MaxInt64) + 1
+const query = "select id, title, done from todos where owner = $1 order by id"
+var subID, epoch, after int64
+db.QueryRow(ctx, "select id, epoch from kyber.subscribe($1, $2, array[$3])", channel, query, "ada").Scan(&subID, &epoch)
+defer db.Exec(ctx, "select kyber.unsubscribe($1)", subID)
+
+for {
+	rows, _ := db.Query(ctx, "select seq, sub, body from kyber.next($1, $2, 10000, $3)", channel, after, epoch)
+	for rows.Next() {
+		var seq, sub int64
+		var body string
+		rows.Scan(&seq, &sub, &body)
+		after = max(after, seq)
+		if sub == subID {
+			fmt.Println(body)
+		}
+	}
+	rows.Close()
+}
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let channel = rand::random_range(1..=i64::MAX);
+let query = "select id, title, done from todos where owner = $1 order by id";
+let sub = db.query_one("select id, epoch from kyber.subscribe($1, $2, array[$3])", &[&channel, &query, &"ada"]).await?;
+let (sub_id, epoch): (i64, i64) = (sub.get(0), sub.get(1));
+
+let mut after = 0_i64;
+loop {
+    for row in db.query("select seq, sub, body from kyber.next($1, $2, 10000, $3)", &[&channel, &after, &epoch]).await? {
+        after = after.max(row.get(0));
+        if row.get::<_, i64>(1) == sub_id {
+            println!("{}", row.get::<_, String>(2));
+        }
+    }
+}
+```
+
+</Tab>
+</Tabs>
+
+Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`) followed by sequential row edits (`["a", index, row]`, `["r", index]`, `["m", from, to]`), transaction IDs (`txids`), and an FNV-1a row digest. See [SQL protocol](/docs/clients/protocol) for the full wire format.
+
+## Row identity and `key`
+
+Server edits and client events apply sequentially within each batch. Moving one row past a thousand others produces a single edit.
+
+- **Server-side matching.** Postgres matches rows by full row content, so updating a row in place arrives over `kyber.next()` as a remove (`["r", i]`) followed by an add (`["a", i, row]`).
+- **Client-side `key` option (`kybersql`).** When watching plain SQL in `kybersql`, pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })` so in-place updates emit `changed` (with `previous`, `oldIndex`, and `newIndex`). Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
+- **Transaction IDs and total order.** Every body and event includes `txids` (`pg_current_xact_id()::text`). End a watched `ORDER BY` with a unique column to fix every row's index: rows that tie arrive in the order a run returns them.
+
+## Handle, batches, and options
+
+In TypeScript, `kybersql` wraps `kyber.subscribe()` and `kyber.next()` in a `LiveQuery` handle with typed row decoding, local diffing, and reconnect recovery. Nothing is delivered before `watch` resolves, so a `for await` loop or callback handler misses no events:
+
+<Tabs items={["Async iterator & batches", "Callbacks"]}>
+<Tab value="Async iterator & batches">
+
+```ts twoslash
+// @hover: live, batch
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+const signal = new AbortController().signal;
+// ---cut---
+await using live = await sql.watch<{ id: number; title: string }[]>(
+  "select id, title from todos where owner = $1 order by id",
+  [owner],
+  {
+    key: (todo) => todo.id, // client-side: emit `changed` on in-place updates
+    signal, // client-side: AbortSignal to close the watch
+    onError(err) {}, // client-side: called if the query fails after resolving
+    onWaiting(wait) {}, // client-side: called while waiting for the worker slot
+    share: true, // client-side: share one subscription across identical watches
+    throttle: 100, // server-side (`kyber.throttle`): deliver at most once per 100 ms
+  },
+);
+
+live.initialData; // frozen initial snapshot
+live.data; // current rows, updated in place on each batch
+live.status; // "connecting" | "live" | "closed" | "error"
+live.runCount; // total worker runs
+live.repairCount; // times the client's rebuilt result differed from the worker's and was resynced
+
+for await (const batch of live.batches()) {
+  console.log(batch.txids, batch.events.length, batch.value);
+}
+
+await live.close(); // or `await using`, or an AbortSignal
+```
+
+</Tab>
+<Tab value="Callbacks">
+
+```ts twoslash
+// @hover: live, e
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+// ---cut---
+type Todo = { id: number; title: string; done: boolean };
+
+await using live = await sql<Todo[]>`
+  select id, title, done from todos where owner = ${owner} order by id
+`.watch({
+  key: (todo) => todo.id,
+  onAdded: (e) => console.log("+", e.newIndex, e.row),
+  onChanged: (e) => console.log("~", e.previous, "→", e.row),
+  onRemoved: (e) => console.log("-", e.oldIndex, e.row),
+  onValue: (rows) => console.log("rows:", rows.length),
+});
+```
+
+</Tab>
+</Tabs>
+
+Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row callbacks are `kybersql` client conveniences, while `throttle` maps directly to the server-side `kyber.throttle` setting in `kyber.subscribe()`. You can also pass a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`).
+
+<Details summary="Failures, reconnects, and slow readers">
+
+- **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume reading `kyber.next()` with the same channel, `after`, and `epoch`; `kybersql` reconnects automatically, sets `status` to `connecting`, and delivers a full snapshot with `resynced: true` on `live.batches()` after slot loss or worker restarts. Reconnects and resubscriptions replay the original role and settings rather than reauthenticating expired JWTs; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
+- **Terminal errors.** A runtime SQL error, revoked role grant, or dropped extension emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
+- **Slow readers.** On the server, an unacknowledged channel expires after 60 seconds and emits `{"expired":true}` on sub `0`. In `kybersql`, unread async iterators buffer up to ~256 MB before throwing `LiveError` while `live.data` keeps running.
+- **Warnings.** Slow reruns and share-throttled queries emit `{"warning": ...}` bodies (surfaced as `KyberWarning` at most once per minute in `kybersql`).
+
+</Details>
+
+## Throttled updates
+
+To limit how often a busy query delivers updates, set `kyber.throttle` (milliseconds, up to `60000`) in `kyber.subscribe()`'s `settings` array, or pass `throttle` in `kybersql`:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+select id, epoch from kyber.subscribe(
+  42,
+  $$select id, value from cells where board = $1 order by id$$,
+  array['1'],
+  array['kyber.throttle', '100']
+);
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const board = 1;
+// ---cut---
+await using cells = await sql.watch<{ id: number; value: number }[]>(
+  "select id, value from cells where board = $1 order by id",
+  [board],
+  { throttle: 100 },
+);
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+sub_id, epoch = db.execute(
+    "select id, epoch from kyber.subscribe(%s, %s, %s, %s)",
+    (channel, "select id, value from cells where board = $1 order by id", [str(board)], ["kyber.throttle", "100"]),
+).fetchone()
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+var subID, epoch int64
+db.QueryRow(
+	ctx,
+	"select id, epoch from kyber.subscribe($1, $2, $3, $4)",
+	channel,
+	"select id, value from cells where board = $1 order by id",
+	[]string{"1"},
+	[]string{"kyber.throttle", "100"},
+).Scan(&subID, &epoch)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let sub = db.query_one(
+    "select id, epoch from kyber.subscribe($1, $2, $3, $4)",
+    &[
+        &channel,
+        &"select id, value from cells where board = $1 order by id",
+        &&["1"][..],
+        &&["kyber.throttle", "100"][..],
+    ],
+).await?;
+```
+
+</Tab>
+</Tabs>
+
+Commits that arrive between ticks are combined into one batch of net changes. Read-your-writes waits for the next tick to deliver.
+
+## Read-your-writes
+
+After committing a write, call `kyber.position()` to get a flushed WAL position past every visible commit, then pass that LSN as `until_lsn` to `kyber.next()` (with `for_sub` naming your subscription). In `kybersql`, `live.awaitTxId()` and `live.sync()` wrap this automatically:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+-- 1. commit your write and read a flushed WAL position past it
+insert into todos values (4, 'ada', 'Read your writes');
+select kyber.position(); -- e.g. 0/186F6F8
+
+-- 2. wait until subscription <id> reflects every commit up to that LSN
+select seq, sub, body
+from kyber.next(42, <after>, 10000, <epoch>, '0/186F6F8'::pg_lsn, <id>);
+-- emits a trailing row on sub = -1 once caught up: {"processed":"0/186F6F8","told":1}
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+// @hover: txid, awaitTxId, sync
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const live = await sql.watch<{ id: number; title: string }[]>`select id, title from todos order by id`;
+// ---cut---
+const [{ txid }] = await sql<{ txid: string }[]>`
+  insert into todos values (${4}, ${"ada"}, ${"Read your writes"})
+  returning pg_current_xact_id()::text as txid
+`;
+
+await live.awaitTxId(txid); // resolves once live.data reflects txid
+await live.sync(); // resolves once live.data reflects every commit before this call
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+db.execute("insert into todos values (%s, %s, %s)", (4, "ada", "Read your writes"))
+(pos,) = db.execute("select kyber.position()::text").fetchone()
+
+for seq, sub, body in db.execute(
+    "select seq, sub, body from kyber.next(%s, %s, 10000, %s, %s::pg_lsn, %s)",
+    (channel, after, epoch, pos, sub_id),
+):
+    after = max(after, seq)
+    if sub == -1:
+        break  # {"processed": "<lsn>", "told": <lease>}
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+db.Exec(ctx, "insert into todos values ($1, $2, $3)", 4, "ada", "Read your writes")
+var pos string
+db.QueryRow(ctx, "select kyber.position()::text").Scan(&pos)
+
+rows, _ := db.Query(
+	ctx,
+	"select seq, sub, body from kyber.next($1, $2, 10000, $3, $4::pg_lsn, $5)",
+	channel, after, epoch, pos, subID,
+)
+for rows.Next() {
+	var seq, sub int64
+	var body string
+	rows.Scan(&seq, &sub, &body)
+	after = max(after, seq)
+	// sub == -1 reports {"processed":"<lsn>","told":<lease>} once caught up
+}
+rows.Close()
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+db.execute("insert into todos values ($1, $2, $3)", &[&4_i32, &"ada", &"Read your writes"]).await?;
+let pos: String = db.query_one("select kyber.position()::text", &[]).await?.get(0);
+
+for row in db.query(
+    "select seq, sub, body from kyber.next($1, $2, 10000, $3, $4::pg_lsn, $5)",
+    &[&channel, &after, &epoch, &pos, &sub_id],
+).await? {
+    after = after.max(row.get(0));
+    if row.get::<_, i64>(1) == -1 {
+        break; // {"processed":"<lsn>","told":<lease>}
+    }
+}
+```
+
+</Tab>
+</Tabs>
+
+Read-your-writes finishes even when the transaction did not change the query's result or touched unrelated tables. In `kybersql`, `awaitTxId()` and `sync()` reject after `timeout` (10 seconds by default), and `awaitTxId()` also rejects if the transaction rolled back.
+
+## Shared subscriptions
+
+Inside Postgres, identical subscriptions (same SQL text, parameters, role, and settings) share a single rerun in the worker across clients and languages. In `kybersql`, identical `watch` calls on the same client also share one server subscription automatically (`share: true` by default); each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.

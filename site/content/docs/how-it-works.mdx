@@ -1,16 +1,21 @@
 ---
-title: "How it works"
+title: How it works
+description: How Kyber observes query plans, decodes WAL in-process, probes single-row deltas, verifies against full runs, and refuses untrackable SQL.
 ---
 
-## How it works
+<p className="dk-subheader">In-process plan observation, WAL matching, and verified delta updates</p>
 
-The `kyber` extension keeps all tracking and rerun logic inside Postgres. No external sidecar, proxy, or shadow database is required. For the full technical write-up with architecture diagrams and benchmarks, read the [Kyber Whitepaper](/whitepaper).
+The `kyber` extension keeps all tracking and rerun logic inside Postgres with no external sidecar, proxy, or shadow database. For the full technical write-up with benchmarks and proofs, read the [Kyber Whitepaper](/whitepaper).
+
+<ArchitectureDiagram />
+
+Each active database runs a single loop with three parts:
 
 1. **Observer.** During each run, the extension walks the executed plan (including views, SQL/PLpgSQL functions, and RLS policies). Index and bitmap heap scans record their scan key ranges and returned replica-identity keys; sequential scans capture simple `WHERE` predicates and `ORDER BY … LIMIT` watermarks where possible, falling back to whole-table tracking otherwise.
 2. **WAL worker.** One background worker per active database holds a temporary logical replication slot, decodes committed WAL records in-process, and matches each change against indexed read sets. Commits outside a query's read set trigger zero reruns.
 3. **Reruns and delta path.** Matched queries rerun inside Postgres as the subscriber's role and settings. Only changed rows are queued in shared memory for `kyber.next()` to stream over an ordinary connection.
 
-### The delta path and verification
+## The delta path and verification
 
 When each output row corresponds to one row of one table, the worker avoids rerunning the full query. It probes the statement's plan for the changed row keys alone, merges the rows Postgres returns into the previous state, and carries untouched rows over using the same read-set proof.
 
@@ -22,11 +27,11 @@ Because a probed state is assembled incrementally rather than returned whole, Ky
 
 Until its check, a client holds a probed state as the worker built it.
 
-### Refused constructs
+## Refused constructs
 
 Live queries refuse anything a WAL commit cannot report, failing at `.watch()` time with the reason:
 
 - **Clock and randomness:** `now()`, `CURRENT_TIMESTAMP`, `'now'` / `'today'` / `'tomorrow'` / `'yesterday'` casts, and `random()`, including inside views and SQL/PLpgSQL functions
-- **Unlogged or non-WAL sources:** sequences, system catalogs, unlogged tables that are not [tracked](#tracked-unlogged-tables), temporary tables, and foreign tables
+- **Unlogged or non-WAL sources:** sequences, system catalogs, unlogged tables that are not [tracked](/docs/ephemeral-state#tracked-unlogged-tables), temporary tables, and foreign tables
 
 Constructs Postgres cannot inspect statically — such as a clock call inside PL/Python or a text column cast to `timestamptz` containing `'now'` — are not caught and can go stale.

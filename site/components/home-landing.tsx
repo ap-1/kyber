@@ -849,10 +849,11 @@ function Foot() {
         </a>
         <div className="ml-foot-links">
           <a href="/docs">Docs</a>
-          <a href="/docs#setup">Setup</a>
-          <a href="/docs#recipes">Recipes</a>
+          <a href="/docs/deploy">Deploying</a>
+          <a href="/docs/compare">Compare</a>
+          <a href="/docs/recipes">Recipes</a>
           <a href="/whitepaper">Whitepaper</a>
-          <a href="/docs#production">Production</a>
+          <a href="/docs/deploy/production">Production</a>
           <a href={site.repo}>GitHub</a>
           <a href="https://www.npmjs.com/package/kybersql">npm</a>
           <a href="https://reylo.dev">Reylo</a>
@@ -973,7 +974,7 @@ export function HomeLanding() {
       heading: 'Works with any language or driver.',
       note: (
         <>
-          Subscribe over plain SQL with <code>kyber.subscribe()</code> and <code>kyber.next()</code> from any Postgres client — no replication protocol, no sidecar. See all ten clients in <a href="/docs#driver-examples">Driver examples</a>.
+          Subscribe over plain SQL with <code>kyber.subscribe()</code> and <code>kyber.next()</code> from any Postgres client — no replication protocol, no sidecar. See all ten clients in <a href="/docs/clients">Other languages</a>.
         </>
       ),
       width: 'medium',

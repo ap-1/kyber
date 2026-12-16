@@ -1,10 +1,11 @@
 ---
-title: "Read replicas"
+title: Read replicas
+description: Route ordinary reads to streaming standbys without stale data, and run live query workers on Postgres 16+ physical standbys.
 ---
 
-## Read replicas
+<p className="dk-subheader">Fresh reads on streaming standbys and offloaded live query workers</p>
 
-Pass `replicas` to route ordinary read queries to streaming standbys without stale reads, or `watchUrl` to offload live query workers onto a physical standby.
+Pass `replicas` to route ordinary read queries to streaming standbys without stale reads, or `watchUrl` to offload live query workers onto a physical standby:
 
 ```ts
 const sql = postgres(primaryUrl, {
@@ -17,7 +18,7 @@ const [profile] = await sql`select * from profiles where id = ${id}`; // replica
 await sql.begin(async (tx) => {}); // always primary
 ```
 
-### Replica reads
+## Replica reads
 
 Before each replica read, `kybersql` fetches the primary's WAL insert position (coalescing concurrent asks). On Postgres 19, the replica waits up to 50 ms using `WAIT FOR LSN` in the same round trip; on Postgres 14 to 18, it polls its replay position every 1 ms for up to 50 ms, falling back to the primary if it misses the window.
 
@@ -32,13 +33,13 @@ Routing and primary fallback follow the rules below.
 <Details summary="Routing rules and fallback conditions">
 
 - **Routing.** Outside transactions, statements beginning with `SELECT`, `WITH`, `VALUES`, or `TABLE` route round-robin to replicas unless they reference `pg_*` functions/views, lock rows (`FOR UPDATE`), touch sequences, call `set_config`/`setseed`/dblink, use `SELECT INTO`, or read standby-dependent settings (`in_hot_standby`, `transaction_read_only`, `default_transaction_read_only`).
-- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window (including commits with `synchronous_commit = off` or tables with a [loss window](#loss-windows) not yet flushed), has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Replicas on a different timeline, out of recovery, unreachable, or missing permissions are skipped for 5 s; a standby whose system identifier does not match the primary is never used.
+- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window (including commits with `synchronous_commit = off` or tables with a [loss window](/docs/ephemeral-state#loss-windows) not yet flushed), has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Replicas on a different timeline, out of recovery, unreachable, or missing permissions are skipped for 5 s; a standby whose system identifier does not match the primary is never used.
 
 </Details>
 
-### Live queries on a standby
+## Live queries on a standby
 
-From Postgres 16, point `watchUrl` at a physical standby with `kyber` installed to keep worker CPU, memory, and crash blast radius off the primary.
+From Postgres 16, point `watchUrl` at a physical standby with `kyber` installed to keep worker CPU, memory, and crash blast radius off the primary:
 
 1. Install the `kyber` files on both servers and run `CREATE EXTENSION kyber` on the primary.
 2. On the primary, set `wal_level = logical` and `kyber.worker = off`.

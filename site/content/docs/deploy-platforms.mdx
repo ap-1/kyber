@@ -1,0 +1,93 @@
+---
+title: Cloud platforms
+description: Run the official Kyber Postgres container on Fly.io, Railway, Render, or a cloud VM with persistent volumes and private networking.
+---
+
+<p className="dk-subheader">Running Kyber Postgres on Fly.io, Railway, Render, and cloud VMs</p>
+
+Any platform that runs custom Docker images with a persistent disk can host Kyber using `ghcr.io/reylosql/kyber:18`. On Postgres 18+, mount persistent disks at `/var/lib/postgresql`; on Postgres 14–17, mount `/var/lib/postgresql/data` and set `PGDATA=/var/lib/postgresql/data/pgdata` so `initdb` stays clear of ext4 `lost+found`.
+
+## Fly.io
+
+Run `ghcr.io/reylosql/kyber:18-0.1.2` as a private Fly Machines app backed by a Fly Volume. Leaving `[http_service]` and `[[services]]` out keeps Postgres off the public internet, reachable from your other Fly apps over 6PN private networking:
+
+```toml title="fly.toml"
+app = "my-kyber-db"
+primary_region = "iad"
+
+[build]
+  image = "ghcr.io/reylosql/kyber:18-0.1.2"
+
+[env]
+  POSTGRES_DB = "app"
+  # Postgres 18 stores cluster data in a subdirectory, clear of ext4 lost+found
+  PGDATA = "/var/lib/postgresql/18/docker"
+
+[mounts]
+  source = "pgdata"
+  destination = "/var/lib/postgresql"
+
+[[vm]]
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1
+```
+
+Create the app, volume, and password secret, then deploy:
+
+```sh
+fly apps create my-kyber-db
+fly volumes create pgdata --size 10 --region iad
+fly secrets set POSTGRES_PASSWORD="$(openssl rand -base64 24)"
+fly deploy
+```
+
+Connect from your app Machines over Fly's private network:
+
+```text
+postgres://postgres:<password>@my-kyber-db.internal:5432/app
+```
+
+## Railway
+
+Add a **Docker Image** service in your Railway project pointing at `ghcr.io/reylosql/kyber:18-0.1.2` and attach a volume:
+
+| Setting | Value |
+| --- | --- |
+| Source image | `ghcr.io/reylosql/kyber:18-0.1.2` |
+| Volume mount path | `/var/lib/postgresql` (`PG 14–17`: `/var/lib/postgresql/data`) |
+| Variables | `POSTGRES_PASSWORD` (required), plus optional `POSTGRES_DB` and `POSTGRES_USER` |
+| Public networking | Off — connect inside the project via `${{kyber-db.RAILWAY_PRIVATE_DOMAIN}}` |
+
+Point your app service's `DATABASE_URL` at the private hostname:
+
+```text
+postgres://postgres:${{kyber-db.POSTGRES_PASSWORD}}@${{kyber-db.RAILWAY_PRIVATE_DOMAIN}}:5432/postgres
+```
+
+Railway's private network runs over IPv6, which Node 24 and `kybersql` handle directly.
+
+## Render
+
+Create a **Private Service** using an existing image so port `5432` stays inside Render's private network:
+
+| Setting | Value |
+| --- | --- |
+| Service type | Private Service (Existing Image) |
+| Image URL | `ghcr.io/reylosql/kyber:18-0.1.2` |
+| Persistent disk mount | `/var/lib/postgresql` (`PG 14–17`: `/var/lib/postgresql/data`) |
+| Environment variables | `POSTGRES_PASSWORD`, plus optional `POSTGRES_DB` |
+| Connection URL | `postgres://postgres:<password>@<service-name>:5432/postgres` |
+
+Render services with a persistent disk run as a single instance. For physical standby offloading, use [Kubernetes](/docs/deploy/kubernetes) or a pair of VMs.
+
+## Cloud VMs
+
+On Hetzner, EC2, GCE, or DigitalOcean, install the PGDG `.deb` package ([Linux & VPS](/docs/deploy/linux)) or run Compose ([Docker](/docs/deploy/docker)).
+
+Recommended VM defaults:
+
+- **WAL cap:** set `max_slot_wal_keep_size` (for example, `1GB` to `4GB`) so a stalled worker cannot fill the disk.
+- **Memory budget:** each active database worker defaults to 1/16 of host RAM (minimum 16 MB); lower `kyber.max_worker_memory` if several databases run live queries on the same VM.
+- **Network and TLS:** restrict port `5432` to private VPC traffic via firewall rules and enable TLS with [post-quantum key exchange](/docs/deploy/production#post-quantum-tls) on Postgres 18+.
+- **Storage and standbys:** put `PGDATA` on a dedicated SSD with snapshots, and add a [physical standby](/docs/replicas) to keep live queries off the primary.

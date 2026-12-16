@@ -1,0 +1,357 @@
+---
+title: Feeds & chat
+description: Build live feeds, chat rooms, and activity logs in Postgres with composite indexes, keyset paging, and shared WebSocket fan-out.
+---
+
+<p className="dk-subheader">Composite indexes, keyset paging, and shared room fan-out for live feeds and chat</p>
+
+Kyber needs no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so writes past older pages wake zero older watches.
+
+## Schema and live query
+
+Create a composite index matching the filter and sort direction, and end `ORDER BY` with a unique column so row indices stay deterministic:
+
+```sql
+CREATE TABLE messages (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  room text NOT NULL,
+  author text NOT NULL,
+  body text NOT NULL,
+  sent_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX ON messages (room, sent_at DESC, id DESC);
+```
+
+Watch the latest 50 messages in a room with `kyber.subscribe()` and `kyber.next()`, or with `kybersql`:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+SELECT 1 + floor(random() * 9e18)::bigint AS channel \gset
+
+SELECT id, epoch FROM kyber.subscribe(
+  :channel,
+  'SELECT id, author, body, sent_at
+   FROM messages
+   WHERE room = $1
+   ORDER BY sent_at DESC, id DESC
+   LIMIT $2',
+  ARRAY['general', '50']
+) \gset
+
+-- Initial snapshot (rows arrive as Postgres text with full microsecond timestamps)
+SELECT seq, body FROM kyber.next(:channel, 0, 5000, :epoch)
+WHERE sub = :id ORDER BY seq LIMIT 1 \gset
+\echo :body
+
+-- Wait for the next commit touching the top 50
+SELECT seq, body FROM kyber.next(:channel, :seq, 60000, :epoch)
+WHERE sub = :id;
+
+SELECT kyber.unsubscribe(:id);
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+import { postgres, exact } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!, {
+  types: { timestamptz: exact.timestamptz },
+});
+
+type Message = { id: string; author: string; body: string; sent_at: string };
+
+function watchRoom(room: string, limit: number) {
+  return sql<Message[]>`
+    select id, author, body, sent_at
+    from messages
+    where room = ${room}
+    order by sent_at desc, id desc
+    limit ${limit}
+  `.watch({ key: (m) => m.id });
+}
+
+let head = await watchRoom("general", 50);
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+import os
+import secrets
+import psycopg
+
+channel = secrets.randbelow(2**63 - 1) + 1
+query = """
+  select id, author, body, sent_at
+  from messages
+  where room = $1
+  order by sent_at desc, id desc
+  limit $2
+"""
+
+with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
+    sub_id, epoch, _lease = db.execute(
+        "select id, epoch, lease from kyber.subscribe(%s, %s, %s)",
+        (channel, query, ["general", "50"]),
+    ).fetchone()
+    try:
+        after = 0
+        while True:
+            for seq, sub, body in db.execute(
+                "select seq, sub, body from kyber.next(%s, %s, 5000, %s)",
+                (channel, after, epoch),
+            ):
+                after = seq
+                if sub == sub_id:
+                    print(body)
+    finally:
+        db.execute("select kyber.unsubscribe(%s)", (sub_id,))
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func watchRoom(ctx context.Context, room string) error {
+	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	defer db.Close(ctx)
+
+	channel := rand.Int64N(math.MaxInt64) + 1
+	const query = `
+		select id, author, body, sent_at
+		from messages
+		where room = $1
+		order by sent_at desc, id desc
+		limit $2`
+
+	var subID, epoch, lease, after int64
+	err = db.QueryRow(ctx,
+		"select id, epoch, lease from kyber.subscribe($1, $2, array[$3, $4])",
+		channel, query, room, "50",
+	).Scan(&subID, &epoch, &lease)
+	if err != nil {
+		return err
+	}
+	defer db.Exec(ctx, "select kyber.unsubscribe($1)", subID)
+
+	for {
+		rows, err := db.Query(ctx,
+			"select seq, sub, body from kyber.next($1, $2, 5000, $3)",
+			channel, after, epoch,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var seq, sub int64
+			var body string
+			if err := rows.Scan(&seq, &sub, &body); err != nil {
+				rows.Close()
+				return err
+			}
+			after = max(after, seq)
+			if sub == subID {
+				fmt.Println(body)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+}
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use tokio_postgres::{Client, Error};
+
+async fn watch_room(db: &Client, room: &str) -> Result<(), Error> {
+    let channel = rand::random_range(1..=i64::MAX);
+    let query = "
+        select id, author, body, sent_at
+        from messages
+        where room = $1
+        order by sent_at desc, id desc
+        limit $2";
+
+    let sub = db
+        .query_one(
+            "select id, epoch, lease from kyber.subscribe($1, $2, array[$3, $4])",
+            &[&channel, &query, &room, &"50"],
+        )
+        .await?;
+    let sub_id: i64 = sub.try_get("id")?;
+    let epoch: i64 = sub.try_get("epoch")?;
+
+    let mut after = 0_i64;
+    let res: Result<(), Error> = async {
+        loop {
+            for row in db
+                .query(
+                    "select seq, sub, body from kyber.next($1, $2, 5000, $3)",
+                    &[&channel, &after, &epoch],
+                )
+                .await?
+            {
+                after = after.max(row.try_get("seq")?);
+                if row.try_get::<_, i64>("sub")? == sub_id {
+                    println!("{}", row.try_get::<_, &str>("body")?);
+                }
+            }
+        }
+    }
+    .await;
+
+    let _ = db.execute("select kyber.unsubscribe($1)", &[&sub_id]).await;
+    res
+}
+```
+
+</Tab>
+</Tabs>
+
+Keep microsecond precision on `sent_at` when using it as a paging cursor:
+
+- **SQL and raw drivers:** Over the [client protocol](/docs/clients/protocol), `kyber.next()` returns Postgres text output, preserving full microsecond timestamps and JSON-safe `bigint` strings.
+- **TypeScript (`kybersql`):** Configure `types: { timestamptz: exact.timestamptz }` and pass `key` so edits emit `changed` (see [TypeScript client](/docs/clients/typescript)). Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`.
+- **Incremental delta path:** Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the window.
+
+## Paging and expanding the window
+
+To expand a live feed without a gap or flicker, open the wider watch first and close the narrower one once the new initial snapshot resolves:
+
+```ts twoslash
+import { postgres, exact } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!, { types: { timestamptz: exact.timestamptz } });
+type Message = { id: string; author: string; body: string; sent_at: string };
+const watchRoom = (room: string, limit: number) =>
+  sql<Message[]>`select id, author, body, sent_at from messages where room = ${room} order by sent_at desc, id desc limit ${limit}`.watch({ key: (m) => m.id });
+let head = await watchRoom("general", 50);
+// ---cut---
+const wider = await watchRoom("general", 100);
+await head.close();
+head = wider;
+```
+
+To watch an older page independently, anchor on the last row of the previous page with a tuple comparison (`(sent_at, id) < ($2::timestamptz, $3)`):
+
+```ts twoslash
+import { postgres, exact } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!, { types: { timestamptz: exact.timestamptz } });
+type Message = { id: string; author: string; body: string; sent_at: string };
+declare const head: { data: Message[] };
+// ---cut---
+const last = head.data.at(-1);
+const older = last
+  ? await sql<Message[]>`
+      select id, author, body, sent_at
+      from messages
+      where room = ${"general"} and (sent_at, id) < (${last.sent_at}::timestamptz, ${last.id})
+      order by sent_at desc, id desc
+      limit 50
+    `.watch({ key: (m) => m.id })
+  : null;
+```
+
+Keep two query limits in mind when paging:
+
+- **Skip `OFFSET`:** `OFFSET` disables the delta path and reruns the query whole on every matching commit.
+- **Cap append-only logs:** Keep a sliding tail (`ORDER BY id DESC LIMIT 100`) instead of selecting an unbounded table past `kyber.max_result_rows` (`100,000` by default).
+
+## Room fan-out
+
+For shared rooms and feeds, one live subscription fanned out in app code delivers to 10,000 sockets in 0.6 ms at the median ([measured in Scaling & fan-out](/docs/scaling)). Read `live.batches()` so each commit goes out as one atomic frame and browsers replace state whole when `batch.resynced` is true:
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const room = "general";
+type Message = { id: string; author: string; body: string; sent_at: string };
+declare const sockets: Set<{ bufferedAmount: number; send(data: string): void; close(): void }>;
+// ---cut---
+// keep room watches in a map outside request scope (never await using in a join handler)
+// on join, add the socket and send live.data in the same turn
+const live = await sql<Message[]>`
+  select id, author, body, sent_at
+  from messages
+  where room = ${room}
+  order by sent_at desc, id desc
+  limit 50
+`.watch({ key: (m) => m.id });
+
+try {
+  for await (const batch of live.batches()) {
+    const frame = JSON.stringify(
+      batch.resynced ? { kind: "snapshot", rows: batch.value } : { kind: "events", events: batch.events },
+    );
+    for (const socket of [...sockets]) {
+      if (socket.bufferedAmount > 64 * 1024) {
+        sockets.delete(socket);
+        socket.close();
+        continue;
+      }
+      try {
+        socket.send(frame);
+      } catch {
+        sockets.delete(socket);
+        socket.close();
+      }
+    }
+  }
+} catch (err) {
+  console.error("room watch ended:", err);
+  for (const socket of sockets) socket.close();
+  sockets.clear();
+} finally {
+  await live.close();
+}
+```
+
+On the browser, apply each batch's `RowEvent` indices sequentially in the exact order received:
+
+```ts
+type WireMsg<R> =
+  | { kind: "snapshot"; rows: R[] }
+  | { kind: "events"; events: Array<
+      | { kind: "added"; row: R; newIndex: number }
+      | { kind: "removed"; oldIndex: number }
+      | { kind: "changed"; row: R; oldIndex: number; newIndex: number }
+    > };
+
+function applyBatch<R>(rows: R[], msg: WireMsg<R>): R[] {
+  if (msg.kind === "snapshot") return msg.rows.slice();
+  const next = rows.slice();
+  for (const e of msg.events) {
+    if (e.kind === "added") next.splice(e.newIndex, 0, e.row);
+    else if (e.kind === "removed") next.splice(e.oldIndex, 1);
+    else { next.splice(e.oldIndex, 1); next.splice(e.newIndex, 0, e.row); }
+  }
+  return next;
+}
+```
+
+Route a room's sockets to one app instance at the load balancer so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`, and in large rooms check membership at join instead of running per-viewer RLS (see [Identities & RLS](/docs/identities) for per-user views).

@@ -1,0 +1,135 @@
+---
+title: Kyber vs. Supabase Realtime
+description: Architectural, RLS, and benchmark comparison between Kyber live queries and Supabase Realtime Postgres Changes and Broadcast.
+---
+
+<p className="dk-subheader">Postgres Changes, Broadcast triggers, and in-Postgres live SQL</p>
+
+Supabase ships two database change mechanisms inside its Elixir Realtime service: [Postgres Changes](https://supabase.com/docs/guides/realtime/postgres-changes) and [Broadcast from the database](https://supabase.com/docs/guides/realtime/subscribing-to-database-changes). Kyber decodes WAL inside Postgres itself and streams diffed results for arbitrary `SELECT` queries to your backend.
+
+## Postgres Changes and Broadcast
+
+Postgres Changes and Broadcast have very different latency, trigger, and scaling profiles:
+
+| Dimension | Supabase Postgres Changes | Supabase Broadcast | Kyber |
+| --- | --- | --- | --- |
+| Mechanism | Elixir Realtime polls a `wal2json` slot (`poll_interval_ms = 100`, 5× idle backoff) | `AFTER INSERT/UPDATE/DELETE` triggers call `realtime.send` | In-Postgres C worker decodes WAL directly |
+| Query scope | Single table with `AND`-combined column filters | Whatever payload your trigger serializes | Any deterministic `SELECT` (joins, aggregates, `LIMIT`, CTEs, views) |
+| Wire payload | Raw table row changes | Custom trigger JSON payloads | Row events (`added`, `changed`, `removed`) for the query result |
+| Access control | Per-subscriber RLS checked on one thread | Realtime channel authorization policies | Postgres roles and RLS via `sql.as()`, shared per identity |
+| Browser transport | Built-in WebSocket client | Built-in WebSocket client | Your server pushes updates over WebSockets or SSE |
+| Hosting | Managed Supabase or self-hosted Realtime | Managed Supabase or self-hosted Realtime | Any vanilla Postgres 14–19 you control or Docker |
+
+Postgres Changes needs no triggers and streams directly to Supabase's browser SDK. Because single-threaded RLS checks and `wal2json` polling bottleneck under load, Supabase recommends switching hot tables to Broadcast triggers.
+
+## Queries, joins, and top-K views
+
+Both Supabase modes push raw table changes rather than query results. Consider a 1,000-player leaderboard watching the top 10 scores in a league:
+
+```sql
+select id, score
+from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+When second place drops off the top 10, the table row update only names the demoted player. Neither Supabase mode knows who sits in eleventh place, so the client has to detect the gap and issue a follow-up snapshot query.
+
+Joins show the same split. Kyber runs a `message JOIN author` query inside Postgres and wakes only affected rooms; Supabase clients subscribe to `author` changes and maintain a room join in memory.
+
+## Row-level security and fan-out
+
+Postgres Changes checks RLS per subscriber per change on a single thread to preserve event ordering. At higher subscriber counts, that serial check caps throughput, so Supabase steers scale workloads to Broadcast with channel authorization rules.
+
+Kyber runs each live query inside Postgres under the subscriber's role and settings:
+
+```ts
+const live = await sql.as({
+  role: "app_user",
+  settings: { "request.jwt.claims": JSON.stringify({ sub: userId }) },
+}).watch`
+  select id, body from messages where room_id = ${roomId} order by id
+`;
+```
+
+Subscribers that share the same query, parameters, role, and settings share one tracked subscription inside the worker. See [Identities & RLS](/docs/identities) for how shared plans and RLS families scale across users.
+
+## Measured performance
+
+Results below are from [`benchmarks/README.md`](https://github.com/reylosql/kyber/blob/main/benchmarks/README.md). Self-hosted and hosted tables stay separate because they differ in hardware, TLS, and tier quotas.
+
+### Self-hosted leaderboard
+
+Self-hosted trials ran across two GCP `c3-standard-4` VMs over private VPC (0.79 ms median TCP RTT) on Postgres 18.7 and Realtime `v2.143.4`, with public channels, no RLS, and tenant limits raised to 10,000 events/s and 10 MB/s. Broadcast used an `AFTER UPDATE` trigger (`realtime.send`) with client-side promotion patching and a coalesced `pg_current_snapshot()` `LIMIT 10` refetch on demotions.
+
+Isolated writes (500 writes across five rotated rounds, 20 ms pause after each verified board):
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
+| Supabase Postgres Changes | 491.92 | 493.87 | 1.78 | 490.12 |
+| Supabase Broadcast | 2.40 | 3.71 | 1.60 | 0.47 |
+
+Realtime's 100 ms `wal2json` poller backs off 5× when idle, placing isolated Postgres Changes writes near 492 ms. Broadcast skips the poller, paying trigger overhead on writes and a second round trip to Postgres on demotions.
+
+Scheduled single-writer delivery (percentage of offered writes delivered as distinct verified boards across five rotated rounds):
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **91.5%** |
+| Supabase Postgres Changes | 4.8% | 49.9% | 45.0% | 23.5% | 9.4% | 3.2% |
+| Supabase Broadcast | **100.0%** | **100.0%** | **100.0%** | 99.8% | 96.4% | 54.9% |
+
+Eight concurrent writers on the same `c3-standard-4` hardware (three rotated rounds):
+
+| System (8 writers) | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | 99.4% | **98.2%** | **87.9%** |
+| Supabase Postgres Changes | 78.5% | 38.9% | 11.7% | 3.1% |
+| Supabase Broadcast | **100.0%** | **99.7%** | 94.8% | 60.3% |
+
+At 1,920 writes/s across eight writers, Kyber delivers 1,687.4 updates/s (0.21 ms post-commit lag) compared to 1,156.2 updates/s for Broadcast and a ~188 updates/s peak for Postgres Changes.
+
+### Self-hosted 1,000-room join
+
+One client watches 1,000 chat rooms of 30 messages each while a writer renames an author who posted in 3 rooms (500 warm renames across five rotated rounds):
+
+| System | Execution | Median (ms) | p95 (ms) | p99 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber | Server SQL join (1,000 subs) | 2.01 | 2.41 | 3.06 | **1.43** | 0.58 |
+| Supabase Postgres Changes | Client-side join (1 author feed) | 491.74 | 492.77 | 497.41 | 1.88 | 489.84 |
+| Supabase Broadcast | Trigger + client-side join (1 author feed) | **1.92** | **2.36** | **3.00** | 1.58 | **0.34** |
+
+Hand-coded Broadcast edges Kyber by 0.09 ms on warm renames because it pushes one author row directly to a client-maintained room index without running a server join. Kyber evaluates the full SQL join across all 1,000 subscriptions inside Postgres with no triggers and no client join code.
+
+### Wire bandwidth
+
+On a 5,000-player table, both Supabase configurations run a smart top-K client that patches promotions and renames locally and issues a prepared keyset `LIMIT 1` lookup on demotions. Plain TCP/WebSocket bytes per change on `c3-standard-4`:
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber | 188.9 | 191.9 | **195.9** | 188.8 | 2.97 |
+| Supabase Postgres Changes | 506.2 | 508.5 | 510.5 | 448.9 | 491.73 |
+| Supabase Broadcast | 209.7 | 211.7 | 213.7 | **152.9** | **2.75** |
+
+Broadcast trims rename bytes below Kyber because `realtime.send` omits Postgres Changes row metadata and skips a second hop on in-place renames. On demotions, Kyber delivers the updated diff in one hop and fewer bytes without custom keyset-patching logic.
+
+### Hosted tier limits
+
+Hosted trials ran from a GCP `us-east4-a` client over TLS. Hosted Supabase ran on the Free tier in AWS `us-east-1` (2.88 ms Realtime TCP RTT, 100 events/s quota, Supavisor session pooler), while Kyber ran on a GCP `us-east4-b` VM (0.79 ms RTT, single-AZ disk):
+
+| System (hosted isolated leaderboard) | TCP RTT (ms) | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 0.79 | **1.90** | **3.11** | **1.62** | **0.24** |
+| Hosted Supabase (Free tier) | 2.88 | 499.64 | 504.62 | 5.80 | 493.77 |
+
+The Free-tier Realtime quota capped Hosted Supabase below 40 updates/s under eight concurrent writers. Use the self-hosted `c3-standard-4` tables above to compare the engines without tier quotas or cross-cloud RTT.
+
+## Hosting
+
+Managed Supabase restricts third-party C extensions behind an allowlist (see [Managed Postgres providers](/docs/deploy#managed-postgres-providers)), and you can upvote Kyber in the [Supabase extension discussion](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945). Kyber runs today on self-hosted Supabase Postgres instances and any other Postgres 14–19 server you control.
+
+## Choosing
+
+Pick Supabase Realtime when you run on managed Supabase and want browser subscriptions with built-in JWT auth for single-table feeds or ephemeral Broadcast channels. Pick Kyber when your views need SQL joins, aggregates, `ORDER BY ... LIMIT`, or native Postgres RLS without maintaining `realtime.send` triggers, client caches, or a separate Elixir Realtime cluster.
