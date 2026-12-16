@@ -3,7 +3,6 @@ title: Python (psycopg)
 description: Watch Kyber live queries from Python with Psycopg 3, apply incremental row edits in memory, handle worker restarts and lease loss, and pass RLS settings.
 ---
 
-<p className="dk-subheader">Watch live queries from Python with Psycopg 3</p>
 
 Connect with Psycopg 3 using `autocommit=True` so subscriptions and `kyber.next()` acknowledgements commit immediately instead of holding an idle transaction open. Every delivery arrives as JSON over your existing Postgres connection.
 
@@ -157,4 +156,4 @@ sub_id, epoch, lease = db.execute(
 ).fetchone()
 ```
 
-For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or multiplex multiple subscriptions on one channel, see the [SQL protocol](/docs/clients/protocol).
+For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or multiplex multiple subscriptions on one channel, see the [SQL protocol](/docs/protocol).

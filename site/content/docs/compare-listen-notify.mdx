@@ -3,7 +3,6 @@ title: Kyber vs. LISTEN/NOTIFY & Polling
 description: Compare Kyber with Postgres LISTEN/NOTIFY and polling, covering commit-lock serialization benchmarks, payload caps, and read-replica support.
 ---
 
-<p className="dk-subheader">Built-in triggers, polling, and WAL-driven live queries</p>
 
 Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them; this page covers the write-concurrency, routing, and replica limits where Kyber fits better:
 

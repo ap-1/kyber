@@ -6,12 +6,13 @@ import { pageLoader } from 'docs-kit/page.server';
 import { siteMeta } from 'docs-kit/site';
 import type { Route } from './+types/docs';
 import { Brand } from '@/components/brand';
+import { DocsFooter } from '@/components/docs-footer';
 import { DocsTopbar } from '@/components/docs-topbar';
 import { getMDXComponents } from '@/components/mdx';
-import { TocLinks } from '@/components/toc-links';
 import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
 import { docsPages, ogSlugFor, pageByHref } from '@/lib/docs-pages';
+import { getGithubStars } from '@/lib/github-stars.server';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -19,9 +20,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   const def = pageByHref(pathname);
   if (!def) throw new Response('Not found', { status: 404 });
 
-  const [data, ogRenderer] = await Promise.all([
+  const [data, ogRenderer, stars] = await Promise.all([
     pageLoader({ params: { slug: def.slug } }),
     readFile('lib/og.tsx'),
+    getGithubStars(),
   ]);
   const ogSlug = ogSlugFor(def.slug);
   const hash = createHash('sha256')
@@ -37,6 +39,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     navTitle: def.title,
     breadcrumbs: def.breadcrumbs,
     image: `${site.url}/og/${ogSlug}.png?${hash}`,
+    stars,
   };
 }
 
@@ -72,6 +75,7 @@ export default function Docs({ loaderData }: Route.ComponentProps) {
         pageTitle={loaderData.navTitle}
         star={false}
         titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
+        footer={<DocsFooter path={loaderData.path} initialStars={loaderData.stars} />}
         before={
           <>
             {isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : null}
@@ -87,7 +91,6 @@ export default function Docs({ loaderData }: Route.ComponentProps) {
         }
         components={getMDXComponents()}
       />
-      <TocLinks href={loaderData.href} />
     </div>
   );
 }

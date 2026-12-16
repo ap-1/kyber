@@ -3,7 +3,6 @@ title: Identities & RLS
 description: Evaluate Postgres roles and row-level security policies per subscriber with kyber.subscribe or sql.as over a shared connection pool.
 ---
 
-<p className="dk-subheader">Per-user Postgres roles and row-level security inside the worker</p>
 
 Pass a target role (`as_role`) and session settings (`settings`, as alternating key/value pairs) to `kyber.subscribe()` so Postgres evaluates row-level security policies per subscriber inside the worker. Every language uses the same SQL arguments, and `kybersql` adds `sql.as()` for pooled queries and transactions:
 

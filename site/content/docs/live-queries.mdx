@@ -3,7 +3,6 @@ title: Live queries
 description: Subscribe to any Postgres SELECT over your existing connection, stream commit-ordered row diffs, throttle bursts, and wait for read-your-writes.
 ---
 
-<p className="dk-subheader">Commit-ordered row diffs from any Postgres SELECT query</p>
 
 A live query runs inside Postgres and delivers an initial snapshot followed by commit-ordered row edits over your existing database connection. Subscribe on a client-chosen channel with `kyber.subscribe()` and stream updates with `kyber.next()`, or call `sql.watch` in `kybersql`:
 
@@ -133,7 +132,7 @@ loop {
 </Tab>
 </Tabs>
 
-Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`) followed by sequential row edits (`["a", index, row]`, `["r", index]`, `["m", from, to]`), transaction IDs (`txids`), and an FNV-1a row digest. See [SQL protocol](/docs/clients/protocol) for the full wire format.
+Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`) followed by sequential row edits (`["a", index, row]`, `["r", index]`, `["m", from, to]`), transaction IDs (`txids`), and an FNV-1a row digest. See [SQL protocol](/docs/protocol) for the full wire format.
 
 ## Row identity and `key`
 

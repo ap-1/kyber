@@ -3,7 +3,6 @@ title: Feeds & chat
 description: Build live feeds, chat rooms, and activity logs in Postgres with composite indexes, keyset paging, and shared WebSocket fan-out.
 ---
 
-<p className="dk-subheader">Composite indexes, keyset paging, and shared room fan-out for live feeds and chat</p>
 
 Kyber needs no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so writes past older pages wake zero older watches.
 
@@ -236,7 +235,7 @@ async fn watch_room(db: &Client, room: &str) -> Result<(), Error> {
 
 Keep microsecond precision on `sent_at` when using it as a paging cursor:
 
-- **SQL and raw drivers:** Over the [client protocol](/docs/clients/protocol), `kyber.next()` returns Postgres text output, preserving full microsecond timestamps and JSON-safe `bigint` strings.
+- **SQL and raw drivers:** Over the [client protocol](/docs/protocol), `kyber.next()` returns Postgres text output, preserving full microsecond timestamps and JSON-safe `bigint` strings.
 - **TypeScript (`kybersql`):** Configure `types: { timestamptz: exact.timestamptz }` and pass `key` so edits emit `changed` (see [TypeScript client](/docs/clients/typescript)). Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`.
 - **Incremental delta path:** Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the window.
 

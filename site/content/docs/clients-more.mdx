@@ -3,7 +3,6 @@ title: More languages
 description: Watch Kyber live queries from Node.js pg, Ruby, Java JDBC, C# Npgsql, PHP PDO, and psql using standard Postgres drivers.
 ---
 
-<p className="dk-subheader">Watch live queries from Node.js pg, Ruby, Java, C#, PHP, and psql</p>
 
 Every language with a standard Postgres driver can subscribe to live queries through `kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`. For full client guides with edit application and RLS setup, see [TypeScript](/docs/clients/typescript), [Python](/docs/clients/python), [Go](/docs/clients/go), and [Rust](/docs/clients/rust).
 
@@ -32,7 +31,7 @@ update kyber_todos set title = title || '!' where id = 1;
 
 ## Watchers
 
-Each watcher prints the initial result and one change as JSON from the [SQL protocol](/docs/clients/protocol), then unsubscribes:
+Each watcher prints the initial result and one change as JSON from the [SQL protocol](/docs/protocol), then unsubscribes:
 
 <Tabs className="driver-tabs" items={["Node.js (pg)", "Ruby", "Java", "C#", "PHP", "SQL (psql)"]}>
 <Tab value="Node.js (pg)" id="driver-node">
@@ -351,4 +350,4 @@ psql -XqAt -f live.sql
 </Tab>
 </Tabs>
 
-For a long-running client, handle [lease loss and worker restarts](/docs/clients/protocol#channels-leases-and-epochs) and verify the [digest](/docs/clients/protocol#delivery-bodies-and-digests) after each result.
+For a long-running client, handle [lease loss and worker restarts](/docs/protocol#channels-leases-and-epochs) and verify the [digest](/docs/protocol#delivery-bodies-and-digests) after each result.

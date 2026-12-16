@@ -3,7 +3,6 @@ title: How it works
 description: How Kyber observes query plans, decodes WAL in-process, probes single-row deltas, verifies against full runs, and refuses untrackable SQL.
 ---
 
-<p className="dk-subheader">In-process plan observation, WAL matching, and verified delta updates</p>
 
 The `kyber` extension keeps all tracking and rerun logic inside Postgres with no external sidecar, proxy, or shadow database. For the full technical write-up with benchmarks and proofs, read the [Kyber Whitepaper](/whitepaper).
 

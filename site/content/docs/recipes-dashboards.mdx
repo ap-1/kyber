@@ -3,7 +3,6 @@ title: Dashboards & aggregates
 description: Incremental grouped aggregates, single-row KPIs, window functions, DISTINCT queries, and REPLICA IDENTITY FULL sizing in Postgres.
 ---
 
-<p className="dk-subheader">Incrementally maintained aggregates, partitioned windows, and live leaderboards in Postgres</p>
 
 Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`) by holding Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reading them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Kyber delegates every step to Postgres itself.
 
@@ -222,7 +221,7 @@ async fn watch_leaderboard(db: &Client) -> Result<(), Error> {
 </Tab>
 </Tabs>
 
-For single-row ungrouped KPI queries like `select count(*)::int as n from scores`, pass `key: () => 0` in `kybersql` (or key the single row by a constant in a [protocol client](/docs/clients/protocol)) so updates emit `changed` instead of `removed` plus `added`.
+For single-row ungrouped KPI queries like `select count(*)::int as n from scores`, pass `key: () => 0` in `kybersql` (or key the single row by a constant in a [protocol client](/docs/protocol)) so updates emit `changed` instead of `removed` plus `added`.
 
 ## Aggregate execution paths
 

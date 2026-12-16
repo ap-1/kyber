@@ -34,14 +34,15 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'recipes-dashboards', href: '/docs/recipes/dashboards', title: 'Dashboards & aggregates', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-presence', href: '/docs/recipes/presence', title: 'Presence & live cursors', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
 
-  // Clients (auto-expanding section: SQL protocol + first-class language guides)
+  // Clients (auto-expanding section: per-language driver guides)
   { slug: 'clients', href: '/docs/clients', title: 'Clients', breadcrumbs: ['Docs', 'Clients'] },
-  { slug: 'clients-protocol', href: '/docs/clients/protocol', title: 'SQL protocol', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-typescript', href: '/docs/clients/typescript', title: 'TypeScript (kybersql)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-python', href: '/docs/clients/python', title: 'Python (psycopg)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-go', href: '/docs/clients/go', title: 'Go (pgx)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
-  { slug: 'clients-rust', href: '/docs/clients/rust', title: 'Rust (tokio-postgres)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-rust', href: '/docs/clients/rust', title: 'Rust (sqlx, tokio-postgres)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-more', href: '/docs/clients/more', title: 'More languages', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+
+  { slug: 'protocol', href: '/docs/protocol', title: 'Protocol', breadcrumbs: ['Docs', 'Protocol'] },
 
   // Deployment (auto-expanding section)
   { slug: 'deploy', href: '/docs/deploy', title: 'Deployment', breadcrumbs: ['Docs', 'Deployment'] },

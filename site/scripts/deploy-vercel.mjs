@@ -50,6 +50,16 @@ const OUTPUT_CONFIG = {
       headers: { location: '/recipes.md' },
     },
     {
+      src: '^/docs/clients/protocol/?$',
+      status: 301,
+      headers: { location: '/docs/protocol' },
+    },
+    {
+      src: '^/clients-protocol\\.md$',
+      status: 301,
+      headers: { location: '/protocol.md' },
+    },
+    {
       src: '^/whitepaper/?$',
       has: [
         {

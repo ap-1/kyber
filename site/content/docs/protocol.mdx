@@ -1,9 +1,8 @@
 ---
-title: SQL protocol
+title: Protocol
 description: SQL functions, channels, leases, epochs, row edit bodies, FNV-1a digests, and conformance vectors for building a Kyber client.
 ---
 
-<p className="dk-subheader">Plain SQL functions over an ordinary Postgres connection</p>
 
 A live query is a sequence of plain SQL function calls over an ordinary Postgres connection, so any language with a Postgres driver can build a Kyber client without a separate transport or proxy. Start a subscription and read its initial result directly in `psql`:
 

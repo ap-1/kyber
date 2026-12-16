@@ -3,7 +3,6 @@ title: Cloud platforms
 description: Run the official Kyber Postgres container on Fly.io, Railway, Render, or a cloud VM with persistent volumes and private networking.
 ---
 
-<p className="dk-subheader">Running Kyber Postgres on Fly.io, Railway, Render, and cloud VMs</p>
 
 Any platform that runs custom Docker images with a persistent disk can host Kyber using `ghcr.io/reylosql/kyber:18`. On Postgres 18+, mount persistent disks at `/var/lib/postgresql`; on Postgres 14–17, mount `/var/lib/postgresql/data` and set `PGDATA=/var/lib/postgresql/data/pgdata` so `initdb` stays clear of ext4 `lost+found`.
 

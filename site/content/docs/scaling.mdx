@@ -3,7 +3,6 @@ title: Scaling & fan-out
 description: Share one live query across thousands of client sockets and plan write throughput for high-frequency state.
 ---
 
-<p className="dk-subheader">Share one watch across thousands of sockets and scale high-frequency writes</p>
 
 One distinct live query costs one rerun per commit regardless of how many sockets are connected. Share one `watch()` and serialize each event once in app code:
 

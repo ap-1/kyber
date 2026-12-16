@@ -3,7 +3,6 @@ title: Kyber vs. Supabase Realtime
 description: Architectural, RLS, and benchmark comparison between Kyber live queries and Supabase Realtime Postgres Changes and Broadcast.
 ---
 
-<p className="dk-subheader">Postgres Changes, Broadcast triggers, and in-Postgres live SQL</p>
 
 Supabase ships two database change mechanisms inside its Elixir Realtime service: [Postgres Changes](https://supabase.com/docs/guides/realtime/postgres-changes) and [Broadcast from the database](https://supabase.com/docs/guides/realtime/subscribing-to-database-changes). Kyber decodes WAL inside Postgres itself and streams diffed results for arbitrary `SELECT` queries to your backend.
 

@@ -3,7 +3,6 @@ title: Ephemeral state
 description: Tracked unlogged tables, bounded loss windows, coalesced writes, and automatic row expiry for cursors, presence, and sessions in Postgres.
 ---
 
-<p className="dk-subheader">Presence, cursors, and leases in plain Postgres tables</p>
 
 Presence, live cursors, and heartbeats stay in normal Postgres tables that you query and mutate with plain SQL, with no separate in-memory store outside Postgres. Instead of paying a WAL fsync and heap bloat on every tick, Kyber adds four opt-in table knobs backed by Postgres shared memory and background workers:
 

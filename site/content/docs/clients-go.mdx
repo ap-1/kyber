@@ -3,7 +3,6 @@ title: Go (pgx)
 description: Watch Kyber live queries from Go with pgx/v5, apply incremental row edits to a slice, handle restarts and leases with context cancellation, and pass RLS settings.
 ---
 
-<p className="dk-subheader">Watch live queries from Go with pgx/v5</p>
 
 Use `pgx/v5` to subscribe, long-poll, and unsubscribe over a standard Postgres connection with `context.Context` cancellation. Dedicate one connection to the `kyber.next()` loop so waiting reads do not tie up pooled query slots.
 
@@ -328,4 +327,4 @@ err = db.QueryRow(
 ).Scan(&id, &epoch, &lease)
 ```
 
-For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or share one channel across multiple subscriptions, see the [SQL protocol](/docs/clients/protocol).
+For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or share one channel across multiple subscriptions, see the [SQL protocol](/docs/protocol).

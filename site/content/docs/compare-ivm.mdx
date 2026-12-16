@@ -3,7 +3,6 @@ title: Kyber vs. Materialize & Feldera
 description: Compare Kyber with Materialize, Feldera, and pg_ivm for incremental view maintenance on Postgres, covering join deltas, aggregates, and RLS.
 ---
 
-<p className="dk-subheader">In-database live queries and external streaming IVM engines</p>
 
 Kyber performs incremental view maintenance inside Postgres, including signed-bag deltas through inner joins. Dedicated streaming engines push incremental execution further at the cost of a separate stateful cluster outside Postgres:
 

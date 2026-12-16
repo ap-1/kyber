@@ -3,7 +3,6 @@ title: Read replicas
 description: Route ordinary reads to streaming standbys without stale data, and run live query workers on Postgres 16+ physical standbys.
 ---
 
-<p className="dk-subheader">Fresh reads on streaming standbys and offloaded live query workers</p>
 
 Pass `replicas` to route ordinary read queries to streaming standbys without stale reads, or `watchUrl` to offload live query workers onto a physical standby:
 
