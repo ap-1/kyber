@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kyber Live Leaderboard</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }
+    h1 { margin: 0 0 1rem; font-size: 1.4rem; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 1.5rem; }
+    th, td { text-align: left; padding: 0.5rem 0.25rem; border-bottom: 1px solid #e5e7eb; }
+    th:last-child, td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+    form { display: flex; gap: 0.5rem; }
+    input, button { font: inherit; padding: 0.45rem 0.65rem; }
+    input[name="player"] { flex: 1; }
+    input[name="points"] { width: 6rem; }
+  </style>
+</head>
+<body>
+  <h1>Top 10 Leaderboard</h1>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Player</th><th>Points</th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <form id="add">
+    <input name="player" placeholder="Player" required />
+    <input name="points" type="number" value="10" step="1" required />
+    <button type="submit">Add points</button>
+  </form>
+  <script>
+    const tbody = document.getElementById("rows");
+
+    function render(leaders) {
+      tbody.replaceChildren(
+        ...leaders.map((leader, i) => {
+          const tr = document.createElement("tr");
+          for (const text of [String(i + 1), leader.player, String(leader.total)]) {
+            const td = document.createElement("td");
+            td.textContent = text;
+            tr.append(td);
+          }
+          return tr;
+        }),
+      );
+    }
+
+    const events = new EventSource("/events");
+    events.onmessage = (e) => render(JSON.parse(e.data));
+
+    document.getElementById("add").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const data = new FormData(e.target);
+      await fetch("/score", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          player: String(data.get("player")),
+          points: Number(data.get("points")),
+        }),
+      });
+      e.target.reset();
+    });
+  </script>
+</body>
+</html>

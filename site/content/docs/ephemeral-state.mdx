@@ -200,4 +200,4 @@ db.execute("select kyber.close_connection($1)", &[&conn_token]).await?;
 </Tab>
 </Tabs>
 
-Renew the proxy lease roughly every third of its lapse (10 seconds for the 30-second default); `kybersql` manages and renews this lease automatically via `proxyLapse`. Closing a socket deletes its rows at once, and if an app server crashes without renewing, the sweeper deletes the lapsed proxy and Postgres cascades the delete to every connection and presence row beneath it.
+Renew the proxy lease roughly every third of its lapse (10 seconds for the 30-second default); `kybersql` manages and renews this lease automatically via `proxyLapse`. Closing a socket deletes its rows at once, and if an app server crashes without renewing, the sweeper deletes the lapsed proxy and Postgres cascades the delete to every connection and presence row beneath it. For a runnable starter combining `kyber.track()` and `kyber.connections`, see [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence).

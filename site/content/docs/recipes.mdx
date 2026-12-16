@@ -55,6 +55,17 @@ Match your workload to its table setup, query shape, and fan-out model:
 | [Ephemeral state](/docs/ephemeral-state) | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One subscription per room; socket-bound rows via `kyber.connections` |
 | [Identities & RLS](/docs/identities) | Logged tables with Postgres RLS policies | `kyber.subscribe(..., settings, as_role)` or `` sql.as({ role, settings })`...`.watch(...) `` | One subscription per distinct user identity |
 
+## Starter examples
+
+Clone and run a self-contained starter from the repository:
+
+- [Live leaderboard](https://github.com/reylosql/kyber/tree/main/examples/leaderboard) — grouped top-10 query streamed over Server-Sent Events.
+- [RLS chat](https://github.com/reylosql/kyber/tree/main/examples/rls-chat) — per-user Row-Level Security with `sql.as()` over a shared pool.
+- [Socket-bound presence](https://github.com/reylosql/kyber/tree/main/examples/presence) — tracked `UNLOGGED` table linked to `kyber.connections` with `ON DELETE CASCADE`.
+- [Drizzle live queries](https://github.com/reylosql/kyber/tree/main/examples/drizzle) — `live()` adapter for Drizzle ORM `0.45.x`.
+- [Shared drawing canvas](https://github.com/reylosql/kyber/tree/main/examples/draw) — full multiplayer canvas powering [draw.kybersql.com](https://draw.kybersql.com).
+- [Typed SQL with Reylo](https://github.com/reylosql/kyber/tree/main/examples/reylo) — Standard Query `.sql` imports with `sql.watch()`.
+
 ## Agent skill
 
 Install Kyber's companion agent skill so coding agents apply these patterns along with [Ephemeral state](/docs/ephemeral-state), [Identities & RLS](/docs/identities), and [Production](/docs/deploy/production) automatically:

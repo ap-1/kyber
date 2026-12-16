@@ -87,7 +87,7 @@ let sub = db.query_one(
 </Tab>
 </Tabs>
 
-The calling role must be allowed to `SET ROLE` to `as_role` (use `quote_ident(name)::regrole` if a role name contains uppercase or special characters). Queries with identical SQL, parameters, role, and settings share a single rerun in the worker: a shared role without per-user settings reruns once for all subscribers, while a role filtered by per-user JWT claims reruns once per distinct user whose read set was touched. For large public rooms, see [Scaling & fan-out](/docs/scaling).
+The calling role must be allowed to `SET ROLE` to `as_role` (use `quote_ident(name)::regrole` if a role name contains uppercase or special characters). Queries with identical SQL, parameters, role, and settings share a single rerun in the worker: a shared role without per-user settings reruns once for all subscribers, while a role filtered by per-user JWT claims reruns once per distinct user whose read set was touched. For a runnable end-to-end starter, see [`examples/rls-chat`](https://github.com/reylosql/kyber/tree/main/examples/rls-chat); for large public rooms, see [Scaling & fan-out](/docs/scaling).
 
 <Details summary="How sql.as() isolates pooled connections">
 

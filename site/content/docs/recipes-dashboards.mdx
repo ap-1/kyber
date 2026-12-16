@@ -266,4 +266,4 @@ Window functions and `DISTINCT` follow these rules on the delta path:
 | `SELECT DISTINCT` over driving-table columns | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over those columns |
 | `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
 
-Share one live subscription per dashboard view across connected clients ([Scaling & fan-out](/docs/scaling)), and review `kyber.max_worker_memory` and `kyber.rerun_timeout` in [Production](/docs/deploy/production) before putting heavy grouped queries online.
+Share one live subscription per dashboard view across connected clients ([Scaling & fan-out](/docs/scaling)), see the runnable [`examples/leaderboard`](https://github.com/reylosql/kyber/tree/main/examples/leaderboard) SSE starter, and review `kyber.max_worker_memory` and `kyber.rerun_timeout` in [Production](/docs/deploy/production) before putting heavy grouped queries online.

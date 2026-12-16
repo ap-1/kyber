@@ -353,4 +353,4 @@ function applyBatch<R>(rows: R[], msg: WireMsg<R>): R[] {
 }
 ```
 
-Route a room's sockets to one app instance at the load balancer so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`, and in large rooms check membership at join instead of running per-viewer RLS (see [Identities & RLS](/docs/identities) for per-user views).
+Route a room's sockets to one app instance at the load balancer so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`, and in large rooms check membership at join instead of running per-viewer RLS (see [Identities & RLS](/docs/identities) and [`examples/rls-chat`](https://github.com/reylosql/kyber/tree/main/examples/rls-chat) for per-user views).

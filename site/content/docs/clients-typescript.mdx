@@ -46,7 +46,7 @@ order by created_at desc, id
 limit 50
 ```
 
-Cardinality comes from the query metadata: `many` emits row events (`added`, `changed`, `removed`), in the order Postgres returns the rows; `one`, `maybeOne`, and `none` emit value `changed` events with `{ value, previous, txids }`.
+Cardinality comes from the query metadata: `many` emits row events (`added`, `changed`, `removed`), in the order Postgres returns the rows; `one`, `maybeOne`, and `none` emit value `changed` events with `{ value, previous, txids }`. See [`examples/reylo`](https://github.com/reylosql/kyber/tree/main/examples/reylo) for a runnable project.
 
 ## Drizzle, Kysely, and Effect
 
@@ -75,7 +75,7 @@ const inList = db.select().from(todos).where(eq(todos.listId, placeholder("list"
 await using mine = await sql.watch(live(inList, { placeholders: { list: 1 } }));
 ```
 
-Drizzle configures its `postgres-js` client to return dates and times as strings; give queries that expect `Date` objects their own `kybersql` client. Unsupported forms (`db.$count()`, prepared queries, writes, `db.execute()`) fail with an explicit error.
+Drizzle configures its `postgres-js` client to return dates and times as strings; give queries that expect `Date` objects their own `kybersql` client. Unsupported forms (`db.$count()`, prepared queries, writes, `db.execute()`) fail with an explicit error. See [`examples/drizzle`](https://github.com/reylosql/kyber/tree/main/examples/drizzle) for a runnable starter.
 
 </Tab>
 <Tab value="Kysely">
