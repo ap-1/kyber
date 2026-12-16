@@ -105,13 +105,14 @@ describe("kyber.rerun_max_share", { skip }, () => {
     // max_wal_senders above 0 broadcasts; otherwise the worker finds the commit at its next look, every 10 ms.
     const [{ v, senders }] = (await sql.query<{ v: number; senders: number }>("select current_setting('server_version_num')::int as v, current_setting('max_wal_senders')::int as senders")) as [{ v: number; senders: number }];
     if (!(await server()).preloaded && (v < 160000 || senders === 0)) return t.skip("not preloaded, the worker finds a commit by looking every 10 ms, not when it lands");
-    // At 50 percent a run of some 2 ms puts its query off by as long, which the next write lands inside: a run of 1 ms or
-    // more, which the share holds back with no other query waiting. WaitLatch counts whole milliseconds: waiting in them,
-    // rounded up, the worker slept to the next millisecond, and a delivery the wait held came up to 1 ms after the wait was
-    // over. The timer ends it on time, but for its own lateness and the worker's waiting for a core: on an M1 Max under load,
-    // 0.33 to 0.38 ms at the median with the timer and 1.1 to 1.4 ms without it.
+    // At 50 percent a run of some 3 ms puts its query off by as long, which the next write lands inside: a run of 1 ms or
+    // more, which the share holds back with no other query waiting, and one of 3 stays above that where the machine speeds up
+    // once it is measured. WaitLatch counts whole milliseconds: waiting in them, rounded up, the worker slept to the next
+    // millisecond, and a delivery the wait held came up to 1 ms after the wait was over. The timer ends it on time, but for its
+    // own lateness and the worker's waiting for a core: on an M1 Max under load, 0.33 to 0.38 ms at the median with the timer
+    // and 1.1 to 1.4 ms without it.
     await settings({ "kyber.rerun_max_share": "50" });
-    const { excess, waits, missed } = await pairs(1500, 2, 100, await calibrate(2, 2));
+    const { excess, waits, missed } = await pairs(1500, 2, 100, await calibrate(2, 3));
     const what = `${excess.length} waits of ${pct(waits, 0.5).toFixed(3)} ms at the median overran by ${pct(excess, 0.5).toFixed(3)} ms at the median and ${pct(excess, 0.9).toFixed(3)} ms at the 90th percentile; ${missed} second writes missed the wait`;
     t.diagnostic(what);
     assert.ok(excess.length >= 40, `enough second writes landed inside the wait: ${what}`);

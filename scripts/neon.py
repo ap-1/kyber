@@ -153,8 +153,9 @@ def compute(name, tenant, timeline, mode="Primary", preload=True):
              f"-b /usr/local/bin/postgres --compute-id {name} --config /work/{name}.json --dev")
     sh("docker", "run", "-d", "--name", P + name, "--network", NET, "--user", "root", "-v", P + "work:/work:ro", "-v", P + "kyber:/kl:ro",
        "--shm-size=1g", "--entrypoint", "sh", COMPUTE, "-c", inner)
+    # It answers over loopback, which asks for no password, before it has given its roles theirs: the regression suite comes over the network.
     for _ in range(600):
-        if sql(name, "postgres", "select 1", check=False) == [["1"]]:
+        if sql(name, "postgres", "select rolpassword is not null from pg_authid where rolname = 'cloud_admin'", check=False) == [["t"]]:
             return
         time.sleep(0.2)
     raise RuntimeError(f"{name} never answered:\n{sh('docker', 'logs', P + name, check=False).stderr[-3000:]}")
