@@ -9,7 +9,7 @@ Full internal design notes, refusal edge cases, and benchmark methodology live i
 <Accordions>
 <Accordion title="Does Kyber work on hosted Postgres providers (RDS, Neon, Supabase, Cloud SQL)?" id="faq-managed">
 
-It depends on whether the provider allows custom C extensions. Some hosted providers may not allow arbitrary extension installations and restrict extensions to an allowlist. Anywhere you can install Postgres extensions (bare metal, VMs, containers, Kubernetes, or a host that supports custom extensions), Kyber runs on Postgres 14 to 19.
+It depends on whether the provider allows custom C extensions. Some hosted providers restrict extensions to an allowlist. You can upvote Kyber support on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) and [PlanetScale](https://ps-extensions.io), or upvote packaging in [Pigsty](https://github.com/pgsty/pigsty/issues/821). Anywhere you can install Postgres extensions (bare metal, VMs, containers, Kubernetes, or a host that supports custom extensions), Kyber runs on Postgres 14 to 19.
 
 </Accordion>
 <Accordion title="Why is there no browser client or auth layer?" id="faq-server-only">
