@@ -11,21 +11,93 @@ export type Edit =
 /** A removal, or an insertion of `row`, at an index into the list as the splices before it left it. */
 export type Splice<R> = { at: number; insert: false } | { at: number; insert: true; row: R };
 
-/** The most splices made one at a time: each moves every row after its index. */
+/** The most splices made one at a time that each move every row after their index. */
 const FEW_SPLICES = 16;
 
 /**
+ * Past how many times the rows from the first an edit touches to the last the rows that splices made one at a time
+ * would move, a list is put in its new order at once instead, those rows copied and put back (`Layout`): a splice
+ * moves rows natively, and often costs less a row than that copy. Tests set it to hold each way against the other,
+ * as `delivery.fast` holds the delivery paths.
+ */
+export const atOnce = { past: 4 };
+
+/**
+ * Where a list's rows go when its edits are made at once: new index `lo + i` takes the row at old index `from[i]`,
+ * and the rows the edits put in are then written over theirs. Every row before `lo` stays where it is; so does every
+ * row after `from`'s where the list keeps its length, and where it does not, `from` runs to the end. `before` is the
+ * list's length before, and `length` after.
+ */
+export interface Layout {
+  lo: number;
+  from: Int32Array;
+  before: number;
+  length: number;
+}
+
+/** Puts `list` in `layout`'s order, in place: the rows the edits put in are then to be written. */
+export function relay<V>(list: V[], layout: Layout): void {
+  const lo = layout.lo;
+  const from = layout.from;
+  const old = list.slice(lo, layout.before - layout.length + lo + from.length);
+  if (layout.length < layout.before) {
+    list.length = layout.length;
+    for (let i = 0; i < from.length; i++) list[lo + i] = old[from[i]! - lo]!;
+    return;
+  }
+  // Bounded by `old.length` itself, V8 runs this loop about a sixth faster than to the end of `from` or to a bound
+  // worked out first (measured delivering 100,000 rows). A list that grows takes the rest after, past its end a row
+  // at a time, as `push` would.
+  for (let i = 0; i < old.length; i++) list[lo + i] = old[from[i]! - lo]!;
+  for (let i = old.length; i < from.length; i++) list[lo + i] = old[from[i]! - lo]!;
+}
+
+/**
+ * Whether a row taken out at index `a` of a list of `length` rows and another put in at `b` cost less
+ * made by hand, each row between them stepping over by one, than spliced out and in, which moves every
+ * row after each index: when no more rows lie between them than after both.
+ */
+function near(a: number, b: number, length: number): boolean {
+  return (a < b ? b - a : a - b) <= length - 1 - (a < b ? b : a);
+}
+
+/** Takes the row at `a` out of `rows` and puts `row` in at `b`, by hand: each row between them steps over by one. */
+function replace<R>(rows: R[], a: number, b: number, row: R): void {
+  if (b < a) for (let k = a; k > b; k--) rows[k] = rows[k - 1]!;
+  else for (let k = a; k < b; k++) rows[k] = rows[k + 1]!;
+  rows[b] = row;
+}
+
+/** Whether splice `i` takes a row out and the next puts one in that `near` makes by hand: at one index, or near it. */
+function byHand<R>(splices: readonly Splice<R>[], i: number, length: number): boolean {
+  const s = splices[i]!;
+  const then = splices[i + 1];
+  return !s.insert && then !== undefined && then.insert && then.at < length && (then.at === s.at || near(s.at, then.at, length));
+}
+
+/**
  * Makes the splices on `rows`, in place, and returns the rows they removed, in order: undefined where
- * an index is past the end, which leaves `rows` part way. Past a few, they go in passes that each move
- * a row once: a run of removals from the end, as `diff` makes them, then a run that each lands at or
- * past where the one before it left off, as a result's edits run down it. A splice that comes back
- * up the list ends the run, and it and those after it are made one at a time, a removal and an
- * insertion at the one index as the row there replaced.
+ * an index is past the end, which leaves `rows` part way. A removal and the insertion after it are
+ * made by hand where few rows lie between them (`near`), as a row changed in place or moved a little
+ * way is: each row after both stays where it is. Past a few splices that move every row after them,
+ * they go in passes that each move a row once: a run of removals from the end, as `diff` makes them,
+ * then a run that each lands at or past where the one before it left off, as a result's edits run
+ * down it. A splice that comes back up the list ends the run, and it and those after it are made one
+ * at a time.
  */
 export function splice<R>(rows: R[], splices: readonly Splice<R>[]): R[] | undefined {
   const removed: R[] = [];
   let i = 0;
-  if (splices.length > FEW_SPLICES) {
+  let shifting = 0;
+  if (splices.length > FEW_SPLICES)
+    for (let k = 0, length = rows.length; k < splices.length && shifting <= FEW_SPLICES; k++) {
+      if (byHand(splices, k, length)) k++;
+      else {
+        shifting++;
+        length += splices[k]!.insert ? 1 : -1;
+      }
+    }
+  if (shifting > FEW_SPLICES) {
     // Removals from the end leave the rows before each where they were, so each index is the old one.
     let end = 0;
     while (end < splices.length && !splices[end]!.insert && (end === 0 || splices[end]!.at < splices[end - 1]!.at)) end++;
@@ -60,11 +132,9 @@ export function splice<R>(rows: R[], splices: readonly Splice<R>[]): R[] | undef
   for (; i < splices.length; i++) {
     const s = splices[i]!;
     if (s.insert ? s.at > rows.length : s.at >= rows.length) return undefined;
-    const then = splices[i + 1];
-    if (!s.insert && then?.insert && then.at === s.at) {
-      // A row taken out and another put where it was, as a row changed in place is: each row after it stays where it is.
+    if (byHand(splices, i, rows.length)) {
       removed.push(rows[s.at]!);
-      rows[s.at] = then.row;
+      replace(rows, s.at, splices[i + 1]!.at, (splices[i + 1] as { row: R }).row);
       i++;
     } else if (s.insert) rows.splice(s.at, 0, s.row);
     else removed.push(rows.splice(s.at, 1)[0]!);
@@ -173,6 +243,8 @@ export interface Script {
   gone: number[];
   placed: Placed[];
   added: unknown[];
+  /** Where edits that splices would cost more than `atOnce` allows put every row: each list kept beside the rows takes it (`relay`). */
+  layout?: Layout;
 }
 
 /** A row a result's own edits place at its new index `at`: one that stays, moved from its old index `old` (from `from` as the edits before it left the list), or the `add`th row they add. */
@@ -183,21 +255,25 @@ export type Placed = { at: number; old: number; from: number } | { at: number; a
  * the rows they place, by new index, ascending, and the rows they add: undefined unless they run as
  * both of the worker's paths write them, removals from the end and then each new index in order,
  * and every index is in the list as the edits before it left it.
- * A move takes a row from an index into the list as the edits before it left it, which only the
- * rows themselves turn into an old index, so a result with moves costs its length here.
+ * A move takes a row from an index into the list as the edits before it left it, which `sources` turns
+ * into an old index. Where splices made one at a time would move more rows than the list holds, as a
+ * result reordered makes them, the edits are also read as where every row goes (`layout`).
  */
 export function script(edits: readonly (readonly [string, number, unknown?])[], length: number): Script | undefined {
   const gone: number[] = [];
+  // How many rows splices made one at a time, as `placeAll` makes them, would move: what decides `layout`.
+  let shifts = 0;
   let i = 0;
   for (; i < edits.length && edits[i]![0] === "r"; i++) {
     const at = edits[i]![1];
     if (!(at < (gone.length ? gone[gone.length - 1]! : length)) || at < 0) return undefined;
     gone.push(at);
+    shifts += length - gone.length - at;
   }
   gone.reverse();
   const placed: Placed[] = [];
   const added: unknown[] = [];
-  let moves = false;
+  let moves = 0;
   // How many rows the list holds as the edits before this one left it.
   let size = length - gone.length;
   for (; i < edits.length; i++) {
@@ -208,29 +284,138 @@ export function script(edits: readonly (readonly [string, number, unknown?])[], 
     if (placed.length > 0 && to <= placed[placed.length - 1]!.at) return undefined;
     if (kind === "a" && at <= size) {
       placed.push({ at, add: added.push(more) - 1 });
+      shifts += size - at;
       size++;
     } else if (kind === "m" && typeof more === "number" && more <= at && at < size) {
       placed.push({ at: more, old: -1, from: at });
-      moves = true;
+      shifts += near(at, more, size) ? at - more : 2 * size - at - more;
+      moves++;
     } else return undefined;
   }
-  if (moves) {
-    // Which old row each move takes: the rows the removals leave, followed through the edits.
-    const order: number[] = [];
-    for (let o = 0, g = 0; o < length; o++) {
-      if (g < gone.length && gone[g] === o) g++;
-      else order.push(o);
+  if (!moves) return { gone, placed, added };
+  sources(gone, placed, moves);
+  const where = layout(gone, placed, length, size, shifts);
+  return where ? { gone, placed, added, layout: where } : { gone, placed, added };
+}
+
+/** The most moves `sources` follows back past the edits before each, whatever the list's length, rather than by a tree of the rows left. */
+const FEW_MOVES = 64;
+
+/**
+ * Sets the old index of each row `placed` moves. The edits before a move placed their rows at lower new
+ * indexes than its own, and every row they did not place is where the removals left it, in its old order,
+ * after them: so the move takes the row numbered `from`, less the rows placed before it, among the rows the
+ * removals left that no move has taken yet. A few moves each step back past the edits before it; many take
+ * their rows by that number from a Fenwick tree of the rows left that a move can take.
+ */
+function sources(gone: readonly number[], placed: Placed[], moves: number): void {
+  // A move takes a row numbered from the first new index placed, `first`, to `top`: that number less the rows taken before it is at least `first`, and the most it can be is `from` less the rows added before it.
+  const first = placed[0]!.at;
+  let top = first;
+  for (let i = 0, adds = 0; i < placed.length; i++) {
+    const p = placed[i]!;
+    if ("add" in p) adds++;
+    else if (p.from - adds > top) top = p.from - adds;
+  }
+  // A walk steps past every row placed before each move; a tree costs the rows from `first` to `top` to make.
+  if (moves <= FEW_MOVES || moves * placed.length <= 4 * (top - first + 1)) {
+    for (let i = 0; i < placed.length; i++) {
+      const p = placed[i]!;
+      if ("add" in p) continue;
+      // Its index before each edit before it: an addition put a row before it, and a move one before it from at or after it.
+      let x = p.from;
+      for (let j = i - 1; j >= 0; j--) {
+        const q = placed[j]!;
+        if ("add" in q || x <= q.from) x--;
+      }
+      p.old = kept(gone, x);
     }
-    for (const p of placed) {
-      if ("add" in p) order.splice(p.at, 0, -1);
-      else {
-        const [o] = order.splice(p.from, 1);
-        order.splice(p.at, 0, o!);
-        p.old = o!;
+    return;
+  }
+  // The old index of each row the removals left, numbered from `first` to `top`.
+  const left = new Int32Array(top - first + 1);
+  for (let o = kept(gone, first), g = below(gone, o), k = 0; k < left.length; o++) {
+    if (g < gone.length && gone[g] === o) g++;
+    else left[k++] = o;
+  }
+  const take = ranks(left.length);
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i]!;
+    if (!("add" in p)) p.old = left[take(p.from - i - first)]!;
+  }
+}
+
+/** The old index of the row numbered `x` among those the removals `gone`, ascending, leave. */
+function kept(gone: readonly number[], x: number): number {
+  // The first removal with more than `x` rows left before it: `x` rows left, and every removal before that one, come first.
+  let lo = 0;
+  let hi = gone.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (gone[mid]! - mid <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return x + lo;
+}
+
+/** Takes rows from `count` in a row by their number among those left, 0 the first: each taken leaves the rows after it a number lower. */
+function ranks(count: number): (rank: number) => number {
+  // tree[k] counts the rows left among the k & -k rows that end at k, numbered from 1.
+  const tree = new Int32Array(count + 1);
+  for (let k = 1; k <= count; k++) tree[k] = k & -k;
+  let top = 1;
+  while (top * 2 <= count) top *= 2;
+  return (rank) => {
+    // Down the tree, past every block whose rows left are all at or below `rank`.
+    let x = 0;
+    for (let step = top; step > 0; step >>= 1) {
+      const next = x + step;
+      if (next <= count && tree[next]! <= rank) {
+        rank -= tree[next]!;
+        x = next;
       }
     }
+    for (let k = x + 1; k <= count; k += k & -k) tree[k]!--;
+    return x;
+  };
+}
+
+/**
+ * `Script.layout`, where the rows splices would move, `shifts`, are past `atOnce` times the rows from the first an
+ * edit touches to the last: those the edits place where they place them, and every other in its old order.
+ */
+function layout(gone: readonly number[], placed: readonly Placed[], length: number, size: number, shifts: number): Layout | undefined {
+  let lo = placed[0]!.at;
+  if (gone.length > 0 && gone[0]! < lo) lo = gone[0]!;
+  // The rows after the last an edit touches stay where they are, where the list keeps its length.
+  let end = size;
+  if (size === length) {
+    end = placed[placed.length - 1]!.at + 1;
+    if (gone.length > 0 && gone[gone.length - 1]! >= end) end = gone[gone.length - 1]! + 1;
+    for (let i = 0; i < placed.length; i++) {
+      const p = placed[i]!;
+      if (!("add" in p) && p.old >= end) end = p.old + 1;
+    }
   }
-  return { gone, placed, added };
+  if (!(shifts > atOnce.past * (end - lo))) return undefined;
+  const taken = new Uint8Array((size === length ? end : length) - lo);
+  for (let g = 0; g < gone.length; g++) taken[gone[g]! - lo] = 1;
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i]!;
+    if (!("add" in p)) taken[p.old - lo] = 1;
+  }
+  const from = new Int32Array(end - lo);
+  for (let at = lo, i = 0, o = 0; at < end; at++) {
+    const p = placed[i];
+    if (p !== undefined && p.at === at) {
+      from[at - lo] = "add" in p ? lo : p.old;
+      i++;
+    } else {
+      while (taken[o]) o++;
+      from[at - lo] = lo + o++;
+    }
+  }
+  return { lo, from, before: length, length: size };
 }
 
 /** The most removed rows times rows placed that `followSimple` pairs by a walk, with no map. */
@@ -302,6 +487,15 @@ function below(sorted: readonly number[], x: number): number {
  * placed ones until it does: each edit's indexes count it there.
  */
 export function follow(oldIds: readonly string[], oldSigs: readonly string[], gone: readonly number[], placed: readonly Placed[], addIds: readonly string[], addSigs: readonly string[], length: number): Edit[] {
+  // Moves alone, as a result reordered sends them: nothing waits, so each handle's edit is the worker's, the row's content the same.
+  if (gone.length === 0 && addIds.length === 0) {
+    const edits: Edit[] = [];
+    for (let i = 0; i < placed.length; i++) {
+      const p = placed[i] as { at: number; old: number; from: number };
+      edits.push({ kind: "changed", index: p.at, from: p.from, oldIndex: p.old, newIndex: p.at, same: true });
+    }
+    return edits;
+  }
   // The removed rows of each identity, in their old order, for the added ones to claim by occurrence.
   const byId = new Map<string, number[]>();
   for (const o of gone) {
@@ -393,4 +587,86 @@ export function follow(oldIds: readonly string[], oldSigs: readonly string[], go
     }
   }
   return edits;
+}
+
+/** Where `applyEdits` put rows at once: their layout, and the edits, whose rows went in after. */
+export interface Moved {
+  layout: Layout;
+  edits: readonly Edit[];
+}
+
+/**
+ * Makes a handle's `edits` on its `rows`, in place, each edit putting in its row from `puts`, by edit, and
+ * returns the rows they take out, in the edits' order: the row each removal and each change took. Where
+ * splices made one at a time would cost more than `atOnce` allows, as a result reordered makes them, the
+ * rows are put in their new order at once instead, every row the edits do not name keeping its order, and
+ * `moved` says how, for a list kept beside them to follow. Where the result's own edits are moves alone,
+ * `layout` is the worker's: a handle's edits are those moves, so its rows go where the result's do.
+ */
+export function applyEdits<R>(rows: R[], edits: readonly Edit[], puts: readonly R[], layout?: Layout): { removed: R[]; moved?: Moved } {
+  if (edits.length === 0) return { removed: [] };
+  if (!layout) {
+    let shifts = 0;
+    let size = rows.length;
+    // The first index an edit touches, old or new, and the last.
+    let lo = Infinity;
+    let hi = -1;
+    for (let i = 0; i < edits.length; i++) {
+      const e = edits[i]!;
+      if (e.kind !== "added") {
+        if (e.oldIndex < lo) lo = e.oldIndex;
+        if (e.oldIndex > hi) hi = e.oldIndex;
+      }
+      if (e.kind !== "removed") {
+        if (e.newIndex < lo) lo = e.newIndex;
+        if (e.newIndex > hi) hi = e.newIndex;
+      }
+      if (e.kind === "removed") shifts += --size - e.index;
+      else if (e.kind === "added") shifts += size++ - e.index;
+      else if (e.from !== e.index) shifts += near(e.from, e.index, size) ? Math.abs(e.from - e.index) : 2 * size - e.from - e.index;
+    }
+    // The rows after the last an edit touches stay where they are, where the list keeps its length.
+    const end = size === rows.length ? hi + 1 : size;
+    if (!(shifts > atOnce.past * (end - lo))) {
+      const splices: Splice<R>[] = [];
+      for (let i = 0; i < edits.length; i++) {
+        const e = edits[i]!;
+        if (e.kind === "removed") splices.push({ at: e.index, insert: false });
+        else if (e.kind === "added") splices.push({ at: e.index, insert: true, row: puts[i]! });
+        else splices.push({ at: e.from, insert: false }, { at: e.index, insert: true, row: puts[i]! });
+      }
+      return { removed: splice(rows, splices)! };
+    }
+    layout = { lo, from: new Int32Array(end - lo), before: rows.length, length: size };
+    spread(layout.from, edits, lo, size === rows.length ? end : rows.length);
+  }
+  const removed: R[] = [];
+  for (let i = 0; i < edits.length; i++) {
+    const e = edits[i]!;
+    if (e.kind !== "added") removed.push(rows[e.oldIndex]!);
+  }
+  relay(rows, layout);
+  for (let i = 0; i < edits.length; i++) {
+    const e = edits[i]!;
+    if (e.kind !== "removed") rows[e.newIndex] = puts[i]!;
+  }
+  return { removed, moved: { layout, edits } };
+}
+
+/** Fills a layout's `from`, which starts at `lo`, from a handle's `edits`: each row they do not name, of those before `end`, keeps its order among the rest. */
+function spread(from: Int32Array, edits: readonly Edit[], lo: number, end: number): void {
+  const taken = new Uint8Array(end - lo);
+  // A new index an edit names holds its old index by its complement until the rest are in.
+  for (let i = 0; i < edits.length; i++) {
+    const e = edits[i]!;
+    if (e.kind !== "added") taken[e.oldIndex - lo] = 1;
+    if (e.kind !== "removed") from[e.newIndex - lo] = ~(e.kind === "added" ? lo : e.oldIndex);
+  }
+  for (let i = 0, o = 0; i < from.length; i++) {
+    if (from[i]! < 0) from[i] = ~from[i]!;
+    else {
+      while (taken[o]) o++;
+      from[i] = lo + o++;
+    }
+  }
 }

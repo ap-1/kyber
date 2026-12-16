@@ -3,11 +3,12 @@
 // sharing it, and one alone), by the rows' content, and through a statement whose order is a column
 // it does not return, so that rows move as they are. A delivery is dropped now and then, so that a
 // result built from edits is made again. Each handle's data must be a fresh run's, its events must
-// rebuild it, and a row whose key stays must be changed, never removed and added in one batch.
+// rebuild it, and a row whose key stays must be changed, never removed and added in one batch. Then a ranking of
+// hundreds of rows reordered whole and in part, which the driver makes at once rather than splice by splice.
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { faults, type LiveQuery } from "../src/live.ts";
+import { faults, type LiveBatch, type LiveQuery } from "../src/live.ts";
 import { apply, liveSkip, randomFrom, Reader, sameRows } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -28,6 +29,7 @@ describe("events from the worker's edits", { skip }, () => {
   after(async () => {
     faults.body = undefined;
     await sql.query("drop table if exists follow_rows");
+    await sql.query("drop table if exists follow_ranked");
     await sql.end();
   });
 
@@ -116,5 +118,78 @@ describe("events from the worker's edits", { skip }, () => {
     assert.ok(dropped >= 20, `${dropped} deliveries were dropped`);
     assert.ok(handles.every((h) => h.live.repairCount > 0), "every subscription was made again at least once");
     for (const h of handles) await h.live.close();
+  });
+
+  test("a ranking reordered whole, reversed, rotated and moved in part, with rows changed, added and removed: each handle's data is a fresh run's, its events rebuild it, a row that only moved keeps its object, and a reader that reads only at the end reads each result", async () => {
+    const random = randomFrom(Number(process.env.KYBER_FOLLOW_SEED ?? 11));
+    const n = 800;
+    await sql.query("drop table if exists follow_ranked");
+    await sql.query("create table follow_ranked (id int primary key, k int not null, v text not null)");
+    await sql.query(`insert into follow_ranked select g, g, 'v' || (g % 4) from generate_series(1, ${n}) g`);
+    await sql.query("create index on follow_ranked (k, id)");
+    type Ranked = { id?: number; v: string };
+    // Rows ordered by a column they do not show, so a change to it moves them as they are; the first 300 of them; and their content alone, much of it alike.
+    const all = "select id, v from follow_ranked order by k, id";
+    const top = "select id, v from follow_ranked order by k, id limit 300";
+    const alike = "select v from follow_ranked order by k, id";
+    // `kept`: each row is its own identity, so one whose content stays keeps its object.
+    const handles: { name: string; text: string; live: LiveQuery<Ranked[]>; mirror: Ranked[]; waiting: AsyncIterator<unknown>; results: Ranked[][]; kept: boolean }[] = [];
+    const add = async (name: string, text: string, kept: boolean, key?: (r: Ranked) => unknown) => {
+      const mirror: Ranked[] = [];
+      const live = (await sql.watch<Ranked>(text, [], {
+        ...(key ? { key } : {}),
+        onAdded: (e) => void mirror.splice(e.newIndex, 0, e.row),
+        onRemoved: (e) => void assert.equal(mirror.splice(e.oldIndex, 1)[0], e.row, `${name}: a removed row is the one held at its index`),
+        onChanged: (e) => {
+          assert.equal(mirror.splice(e.oldIndex, 1)[0], e.previous, `${name}: a changed row's previous is the one held at its index`);
+          mirror.splice(e.newIndex, 0, e.row);
+        },
+      })) as LiveQuery<Ranked[]>;
+      mirror.push(...live.data);
+      handles.push({ name, text, live, mirror, waiting: live.batches()[Symbol.asyncIterator](), results: [], kept });
+    };
+    await add("all, keyed", all, true, (r) => r.id);
+    await add("all, by a key that repeats", all, false, (r) => r.id! % 5);
+    await add("all, by content", all, true);
+    await add("the first 300, keyed", top, true, (r) => r.id);
+    await add("content much alike", alike, false);
+    let next = n + 1;
+    for (let round = 0; round < 40; round++) {
+      const before = handles.map((h) => new Map(h.live.data.map((r) => [JSON.stringify(r), r])));
+      const what = round % 8;
+      const p = [7, 13, 101, 389, 997][random(5)]!;
+      await sql.transaction(async (tx) => {
+        // Reordered whole, reversed, the first row to the last, or a few rows moved and a few changed.
+        if (what === 0 || what === 5) await tx.query(`update follow_ranked set k = (id * ${p}) % 1009`);
+        else if (what === 1) await tx.query("update follow_ranked set k = -k");
+        else if (what === 2) await tx.query("update follow_ranked set k = (select max(k) + 1 from follow_ranked) where id = (select id from follow_ranked order by k, id limit 1)");
+        else if (what === 3) for (let k = 0; k < 6; k++) await tx.query(`update follow_ranked set k = ${random(1009)} where id = (select id from follow_ranked order by id offset ${random(n - 10)} limit 1)`);
+        else if (what === 4) await tx.query(`update follow_ranked set k = (id * ${p}) % 1009, v = 'w' || (id % 3) where id % 10 = ${random(10)}`);
+        else if (what === 6) {
+          await tx.query(`delete from follow_ranked where id in (select id from follow_ranked order by random() limit 5)`);
+          await tx.query(`insert into follow_ranked select g, (g * ${p}) % 1009, 'n' || (g % 2) from generate_series(${next}, ${next + 4}) g`);
+          next += 5;
+          await tx.query(`update follow_ranked set k = (id * ${p}) % 1013`);
+        } else await tx.query(`update follow_ranked set v = 'u${round}' where id % 9 = ${random(9)}`);
+      });
+      for (const h of handles) await h.live.sync();
+      for (const [i, h] of handles.entries()) {
+        const fresh = (await sql.query<Ranked>(h.text)) as Ranked[];
+        assert.deepEqual(h.live.data, fresh, `${h.name}, round ${round}: its data is a fresh run's`);
+        assert.deepEqual(h.mirror, h.live.data, `${h.name}, round ${round}: its events rebuild it`);
+        h.mirror.forEach((r, j) => assert.equal(r, h.live.data[j], `${h.name}, round ${round}: row ${j} is the object its events gave`));
+        // A row of the same content as one before is the object it was: it moved, or stayed.
+        if (h.kept) for (const r of h.live.data) if (before[i]!.has(JSON.stringify(r))) assert.equal(r, before[i]!.get(JSON.stringify(r)), `${h.name}, round ${round}: a row that only moved keeps its object`);
+        if (h.results.length === 0 || JSON.stringify(h.results[h.results.length - 1]) !== JSON.stringify(fresh)) h.results.push(fresh);
+      }
+    }
+    // The readers that waited: one batch per result delivered, each that result, though `data` changed in place after it.
+    for (const h of handles) {
+      for (const result of h.results.slice(h.results[0] && JSON.stringify(h.results[0]) === JSON.stringify(h.live.initialData) ? 1 : 0)) {
+        const b = (await h.waiting.next()).value as LiveBatch<Ranked[]>;
+        assert.deepEqual(b.value, result, `${h.name}: a batch read late is the result it delivered`);
+      }
+      await h.live.close();
+    }
   });
 });

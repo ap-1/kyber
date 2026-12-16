@@ -9,7 +9,7 @@ import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import type { Endpoint, Stream } from "./https.ts";
 import { Digest, digestIs, hash, hashOf, short } from "./digest.ts";
-import { diff, type Edit, follow, followSimple, type Placed, type Script, script, splice, type Splice } from "./diff.ts";
+import { applyEdits, diff, type Edit, follow, followSimple, type Layout, type Moved, type Placed, relay, type Script, script, splice, type Splice } from "./diff.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -102,6 +102,25 @@ function textOf(row: readonly (string | null)[]): string {
 
 /** Moves a list kept beside a result's rows as the worker's edits (`script`) move the rows, in place: `adds` are what it holds for the rows added. */
 function placeAll<V>(list: V[], read: Script, adds: readonly V[]): void {
+  if (read.layout) {
+    if (list.length !== read.layout.before) throw new LiveError("A live query's edits named a row its result does not have");
+    relay(list, read.layout);
+    if (adds.length > 0) for (const p of read.placed) if ("add" in p) list[p.at] = adds[p.add]!;
+    return;
+  }
+  // Each row removed replaced by the row added at its index, as rows changed in place are: no other row moves.
+  const { gone, placed } = read;
+  if (gone.length > 1 && gone.length === placed.length && list.length > gone[gone.length - 1]!) {
+    let same = true;
+    for (let i = 0; same && i < gone.length; i++) {
+      const p = placed[i]!;
+      same = "add" in p && p.at === gone[i];
+    }
+    if (same) {
+      for (let i = 0; i < gone.length; i++) list[gone[i]!] = adds[(placed[i] as { add: number }).add]!;
+      return;
+    }
+  }
   const splices: Splice<V>[] = [];
   for (let i = read.gone.length - 1; i >= 0; i--) splices.push({ at: read.gone[i]!, insert: false });
   for (const p of read.placed) {
@@ -145,15 +164,41 @@ function taken(read: Script, o: number): boolean {
 function firstAfter(rows: readonly Text[], read: Script): Text | undefined {
   const p = read.placed[0];
   if (p && p.at === 0) return ("add" in p ? read.added[p.add] : rows[p.old]) as Text;
-  for (let o = 0; o < rows.length; o++) if (!taken(read, o)) return rows[o];
-  return undefined;
+  if (read.layout) return rowAt(rows, read, 0);
+  return untaken(rows, read, 0, 1);
 }
 
 /** The last row of the `count` the edits leave, read before they are made, as `firstAfter` reads the first. */
 function lastAfter(rows: readonly Text[], read: Script, count: number): Text | undefined {
   const p = read.placed[read.placed.length - 1];
   if (p && p.at === count - 1) return ("add" in p ? read.added[p.add] : rows[p.old]) as Text;
-  for (let o = rows.length - 1; o >= 0; o--) if (!taken(read, o)) return rows[o];
+  if (read.layout) return rowAt(rows, read, count - 1);
+  return untaken(rows, read, rows.length - 1, -1);
+}
+
+/** The row at new index `at` of the list a result's own edits leave, by their `layout`, where no edit put it. */
+function rowAt(rows: readonly Text[], read: Script, at: number): Text | undefined {
+  const { lo, from, before, length } = read.layout!;
+  if (at < 0 || at >= length) return undefined;
+  // Before the layout's rows, and after them, the rows stay where they are.
+  return rows[at < lo ? at : at >= lo + from.length ? at - length + before : from[at - lo]!];
+}
+
+/** The most old rows `untaken` asks `taken` about, which looks through every row placed, before it marks the rows the edits take. */
+const FEW_TAKEN = 16;
+
+/** The first old row from index `o` on, by `step`, that a result's own edits do not take. */
+function untaken(rows: readonly Text[], read: Script, o: number, step: 1 | -1): Text | undefined {
+  for (let asked = 0; o >= 0 && o < rows.length; o += step, asked++) {
+    if (asked === FEW_TAKEN) {
+      const marks = new Uint8Array(rows.length);
+      for (const g of read.gone) marks[g] = 1;
+      for (const q of read.placed) if (!("add" in q)) marks[q.old] = 1;
+      for (; o >= 0 && o < rows.length; o += step) if (!marks[o]) return rows[o];
+      return undefined;
+    }
+    if (!taken(read, o)) return rows[o];
+  }
   return undefined;
 }
 
@@ -728,14 +773,14 @@ class LiveHandle<T> implements LiveQuery<T> {
    * Called by the subscription with each delivery of changes, the size of its rows' text, and for a
    * list this handle's rows after it, which the subscription changes again with the next delivery.
    */
-  deliver(batch: LiveBatch<T>, size: Size, rows: readonly unknown[] | undefined): void {
+  deliver(batch: LiveBatch<T>, size: Size, rows: readonly unknown[] | undefined, moved?: Moved): void {
     if (this.#closed) return;
     if (this.#held) {
       const now = rows && [...rows];
-      this.#held.push(() => this.deliver(batch, size, now));
+      this.#held.push(() => this.deliver(batch, size, now, moved));
       return;
     }
-    this.#apply(batch, rows);
+    this.#apply(batch, rows, moved);
     if (this.#consumers.size > 0) this.#enqueue(batch, size);
     if (batch.events.length === 0) return;
     this.#manager.notify(() => this.#notify(batch));
@@ -789,8 +834,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     }
   }
 
-  /** `data` brought up to date by a batch's events, in order, to `rows` for a list, which is changed in place. */
-  #apply(batch: LiveBatch<T>, rows: readonly unknown[] | undefined): void {
+  /**
+   * `data` brought up to date by a batch's events, in order, to `rows` for a list, which is changed in place: where the
+   * handle's rows were put in their new order at once (`moved`), so is `data`, each row an edit put in taken from `rows`.
+   */
+  #apply(batch: LiveBatch<T>, rows: readonly unknown[] | undefined, moved?: Moved): void {
     const data = this.#data;
     if (!rows) {
       this.#data = changeable(batch.value);
@@ -798,6 +846,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     }
     if (!Array.isArray(data)) {
       this.#data = [...rows] as T;
+      return;
+    }
+    if (moved && !batch.resynced && data.length === moved.layout.before) {
+      relay(data, moved.layout);
+      for (const e of moved.edits) if (e.kind !== "removed") data[e.newIndex] = rows[e.newIndex];
       return;
     }
     if (!batch.resynced) {
@@ -917,11 +970,12 @@ interface Fresh {
   shared?: unknown[] | undefined;
 }
 
-/** The rows a result's own edits place, in their new order, which #handFast takes each edit's new row from: their text, where they are (`placed`), and, decoded once for the subscription, the rows the one handle there is may take. */
+/** The rows a result's own edits place, in their new order, which #handFast takes each edit's new row from: their text, where they are (`placed`), and, decoded once for the subscription, the rows the one handle there is may take. Where the edits are moves alone and put every row at once, `moves` is their layout, which is each handle's too. */
 interface Placing {
   rows: Text[];
   placed: readonly Placed[];
   shared: unknown[];
+  moves?: Layout;
 }
 
 /** No identity for an event: #hand's keyOf gave `{}`, which spread nothing. */
@@ -1906,6 +1960,7 @@ export class LiveManager {
     const decoded = sub.statement.decode(placedRows, run.fields);
     if (!Array.isArray(decoded) || decoded.length !== placedRows.length) throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
     const fresh: Placing = { rows: placedRows, placed, shared: decoded };
+    if (read.layout && read.gone.length === 0 && added.length === 0) fresh.moves = read.layout;
     // One handle alone may have the rows decoded for the subscription: nothing else holds them. Read before any key ends a handle.
     const alone = sub.groups.size === 1;
     let sole = false;
@@ -1995,28 +2050,22 @@ export class LiveManager {
     const key = h.key;
     const names = columns && sub.statement.key;
     const rows = h.current as unknown[];
-    // The rows each edit puts in, in the edits' order, and then every splice at once. A row that only moved keeps the object it was.
+    // The rows each edit puts in, in the edits' order, and then every edit at once. A row that only moved keeps the object it was.
     const puts: unknown[] = [];
-    const splices: Splice<unknown>[] = [];
     let j = 0;
     for (let i = 0; i < edits.length; i++) {
       const e = edits[i]!;
       if (e.kind === "removed") {
         puts.push(undefined);
-        splices.push({ at: e.index, insert: false });
         continue;
       }
-      let row: unknown;
-      if (e.kind === "changed" && e.same) row = rows[e.oldIndex];
+      if (e.kind === "changed" && e.same) puts.push(rows[e.oldIndex]);
       else {
         while (fresh.placed[j]!.at !== e.newIndex) j++;
-        row = some[j];
+        puts.push(some[j]);
       }
-      puts.push(row);
-      if (e.kind === "added") splices.push({ at: e.index, insert: true, row });
-      else splices.push({ at: e.from, insert: false }, { at: e.index, insert: true, row });
     }
-    const removed = splice(rows, splices)!;
+    const { removed, moved } = applyEdits(rows, edits, puts, fresh.moves);
     const events: LiveEvent<T>[] = [];
     let gone = 0;
     for (let i = 0; i < edits.length; i++) {
@@ -2036,7 +2085,7 @@ export class LiveManager {
         events.push((k === NO_KEY ? { kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, txids } : { kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, key: k, txids }) as LiveEvent<T>);
       }
     }
-    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced: false }, { rows: next.sigs.length, text: next.text }, rows);
+    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced: false }, { rows: next.sigs.length, text: next.text }, rows, moved);
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced: false } satisfies LiveTrace);
   }
 
@@ -2093,15 +2142,9 @@ export class LiveManager {
         : () => ({});
     const rows = h.current as unknown[];
     const events: LiveEvent<T>[] = [];
-    // The rows each edit adds, decoded in the edits' order, and then every splice at once. A row that only moved keeps the object it was, but in a result read again, whose every row is new.
+    // The rows each edit adds, decoded in the edits' order, and then every edit at once. A row that only moved keeps the object it was, but in a result read again, whose every row is new.
     const added = edits.map((e) => (e.kind === "removed" ? undefined : e.kind === "changed" && e.same && !resynced ? rows[e.oldIndex] : take(e.newIndex)));
-    const splices: Splice<unknown>[] = [];
-    edits.forEach((e, i) => {
-      if (e.kind === "removed") splices.push({ at: e.index, insert: false });
-      else if (e.kind === "added") splices.push({ at: e.index, insert: true, row: added[i] });
-      else splices.push({ at: e.from, insert: false }, { at: e.index, insert: true, row: added[i] });
-    });
-    const removed = splice(rows, splices)!;
+    const { removed, moved } = applyEdits(rows, edits, added);
     let gone = 0;
     edits.forEach((e, i) => {
       const row = added[i];
@@ -2116,7 +2159,7 @@ export class LiveManager {
       rows.length = 0;
       for (const row of whole!) rows.push(row);
     }
-    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced }, { rows: next.sigs.length, text: next.text }, rows);
+    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced }, { rows: next.sigs.length, text: next.text }, rows, resynced ? undefined : moved);
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 

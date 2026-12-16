@@ -199,6 +199,35 @@ const scenarios: Scenario[] = [
     return live;
   }),
   {
+    // A ranking put in a new order by every commit, so the driver makes its lists' moves at once: what it works out for one delivery must go with it.
+    name: "watch-reorder",
+    async setup(c, st) {
+      await table(c, "lk_reorder", 1000);
+      await c.admin.query("update lk_reorder set n = id");
+      st.w = c.client({ max: 2 });
+      st.c = c.client({ max: 2 });
+      const text = "select id, n from lk_reorder order by n, id";
+      const key = (r: { id: number }) => r.id;
+      st.seen = 0;
+      st.live = await st.c.watch(text, [], { key, onChanged: () => void st.seen++, onValue: () => {} });
+      st.batches = await st.c.watch(text, [], { key });
+      st.reader = (async () => {
+        for await (const _ of st.batches.batches()) st.seen++;
+      })();
+    },
+    async round(_c, st) {
+      for (let i = 0; i < 20; i++) await st.w.query("update lk_reorder set n = (n::bigint * 7919 + 13) % 1000003");
+      await st.live.sync({ timeout: LONG });
+      await st.batches.sync({ timeout: LONG });
+      return 20 * 1000;
+    },
+    async done(_c, st) {
+      await st.live.close();
+      await st.batches.close();
+      await st.reader;
+    },
+  },
+  {
     name: "churn-close",
     async setup(c, st) {
       await table(c, "lk_churn", 50);

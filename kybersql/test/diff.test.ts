@@ -1,7 +1,8 @@
 // The edits between two results: applied in order they give the new list, and no more rows move than must. Needs no server.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { diff, type Edit, follow, script, splice, type Splice } from "../src/diff.ts";
+import { applyEdits, atOnce, diff, type Edit, follow, relay, script, splice, type Splice } from "../src/diff.ts";
+import { randomFrom } from "./helpers.ts";
 
 /** Applies the edits to the old rows as a consumer applies events, checking each index as it goes, and compares with the new rows. */
 function applied(oldIds: readonly string[], oldSigs: readonly string[], newIds: readonly string[], newSigs: readonly string[]): Edit[] {
@@ -209,6 +210,50 @@ describe("splices made at once", () => {
     assert.deepEqual(list, oneByOne([0, 1, 2, 3, 4], [{ at: 2, insert: false }, { at: 2, insert: true, row: 9 }, { at: 4, insert: false }, { at: 0, insert: true, row: 8 }])!.list);
     assert.equal(splice([0], [{ at: 1, insert: false }, { at: 1, insert: true, row: 9 }]), undefined, "an index past the end is still caught");
   });
+
+  test("a row taken out and another put in near it or far from it, at every pair of indexes: the splices made one at a time", () => {
+    // By hand while no more rows lie between the two than after both, by splices past that: both sides of it at every length.
+    for (const n of [1, 2, 3, 10, 50]) {
+      const rows = Array.from({ length: n }, (_, i) => i);
+      for (let a = 0; a < n; a++)
+        for (let b = 0; b < n; b++) {
+          const splices: Splice<number>[] = [{ at: a, insert: false }, { at: b, insert: true, row: -1 }];
+          const list = [...rows];
+          assert.deepEqual(splice(list, splices), [a]);
+          assert.deepEqual(list, oneByOne(rows, splices)!.list, `${n} rows, from ${a} to ${b}`);
+        }
+    }
+  });
+
+  test("rows taken out and put in near and far, replaced, added and removed, few or past the most made one at a time: the splices made one at a time", () => {
+    const random = randomFrom(31);
+    let many = 0;
+    for (let round = 0; round < 4000; round++) {
+      const rows = Array.from({ length: random(400) }, (_, i) => i);
+      let length = rows.length;
+      const splices: Splice<number>[] = [];
+      for (let k = random(4) === 0 ? random(80) : random(24); k > 0; k--) {
+        const what = random(6);
+        if (what === 0) {
+          // One alone, which moves every row after it.
+          if (random(2) && length > 0) splices.push({ at: random(length), insert: false });
+          else splices.push({ at: random(length + 1), insert: true, row: 1000 + splices.length });
+          length += splices[splices.length - 1]!.insert ? 1 : -1;
+        } else if (length > 0) {
+          // Taken out and put in: where it was, a step or a few either way, or anywhere.
+          const a = random(length);
+          const b = what === 1 ? a : what === 2 ? Math.min(length - 1, a + random(4)) : what === 3 ? Math.max(0, a - random(4)) : random(length);
+          splices.push({ at: a, insert: false }, { at: b, insert: true, row: 1000 + splices.length });
+        }
+      }
+      if (splices.length > 16) many++;
+      const want = oneByOne(rows, splices)!;
+      const list = [...rows];
+      assert.deepEqual(splice(list, splices), want.removed);
+      assert.deepEqual(list, want.list, JSON.stringify({ rows: rows.length, splices }));
+    }
+    assert.ok(many > 1000, `${many} rounds had more splices than are made one at a time`);
+  });
 });
 
 describe("the edits from a result's own", () => {
@@ -374,5 +419,216 @@ describe("the edits from a result's own", () => {
     assert.equal(script([["r", 1], ["a", 2, {}]], 2), undefined, "an addition past the end");
     assert.equal(script([["a", 2, {}], ["a", 3, {}]], 2)?.placed.length, 2, "each addition lengthens the list for the next");
     assert.equal(script([["m", 2, 0]], 2), undefined, "a move from past the end");
+  });
+
+  /** The worker's edits made one at a time on the old indexes: the list they leave, an old index or the row added, and the old index each move took. */
+  function made(raw: readonly [string, number, unknown?][], length: number): { list: unknown[]; took: number[] } {
+    const list: unknown[] = Array.from({ length }, (_, i) => i);
+    const took: number[] = [];
+    for (const [kind, at, more] of raw) {
+      if (kind === "r") list.splice(at, 1);
+      else if (kind === "a") list.splice(at, 0, more);
+      else {
+        const [o] = list.splice(at, 1);
+        took.push(o as number);
+        list.splice(more as number, 0, o);
+      }
+    }
+    return { list, took };
+  }
+
+  /** `script` against the edits made one at a time: each move's old index, each row added, and the layout where there is one. */
+  function read(raw: [string, number, unknown?][], length: number) {
+    const done = made(raw, length);
+    const r = script(raw, length);
+    assert.ok(r, JSON.stringify(raw));
+    const moves = r.placed.filter((p) => !("add" in p)) as { at: number; old: number }[];
+    assert.deepEqual(
+      moves.map((p) => p.old),
+      done.took,
+      JSON.stringify({ length, raw }),
+    );
+    for (const p of r.placed) assert.equal(done.list[p.at], "add" in p ? r.added[p.add] : p.old);
+    if (r.layout) {
+      const list: unknown[] = Array.from({ length }, (_, i) => i);
+      relay(list, r.layout);
+      for (const p of r.placed) if ("add" in p) list[p.at] = r.added[p.add];
+      assert.deepEqual(list, done.list, JSON.stringify({ length, raw, layout: r.layout }));
+    }
+    return r;
+  }
+
+  test("every script of moves alone through 7 rows: each move takes the row the edits before it left there, the handles' edits rebuild the list, and the worker's layout moves a handle's rows as its own edits do", () => {
+    let count = 0;
+    const cutoff = atOnce.past;
+    const walk = (n: number, to: number, raw: [string, number, unknown?][]) => {
+      if (to === n) {
+        const { placed, layout } = read(raw, n);
+        const before = rows(n);
+        followed(before, made(raw, n).list.map((o) => before[o as number]!), raw);
+        if (raw.length > 0) {
+          const edits = follow(before.map((r) => r.id), before.map((r) => r.sig), [], placed, [], [], n);
+          const puts = edits.map((e) => before[(e as { oldIndex: number }).oldIndex]!);
+          const alone = [...before];
+          const shared = [...before];
+          const made = applyEdits(alone, edits, puts);
+          assert.deepEqual(applyEdits(shared, edits, puts, layout), made);
+          assert.deepEqual(shared, alone);
+        }
+        count++;
+        return;
+      }
+      walk(n, to + 1, raw);
+      for (let i = to; i < n; i++) walk(n, to + 1, [...raw, ["m", i, to]]);
+    };
+    atOnce.past = -1;
+    try {
+      for (let n = 1; n <= 7; n++) walk(n, 0, []);
+    } finally {
+      atOnce.past = cutoff;
+    }
+    assert.equal(count, 46232);
+  });
+
+  test("random scripts of removals, additions and moves, a few moves found by a walk back and many by a tree: each move takes the row the edits before it left there", () => {
+    const random = randomFrom(127373);
+    let tree = 0;
+    let walked = 0;
+    for (let round = 0; round < 3000; round++) {
+      const length = 1 + random(round % 3 === 0 ? 600 : 80);
+      const cur = Array.from({ length }, (_, i) => i);
+      const raw: [string, number, unknown?][] = [];
+      const gone = random(4);
+      const add = 2 + random(10);
+      const move = 1 + random(6);
+      for (let i = length - 1; i >= 0; i--)
+        if (gone && random(5 * gone) === 0) {
+          cur.splice(i, 1);
+          raw.push(["r", i]);
+        }
+      for (let i = 0; i < cur.length + (random(2) ? 1 : 0); i++) {
+        if (random(add) === 0) {
+          cur.splice(i, 0, -1 - i);
+          raw.push(["a", i, { added: i }]);
+        } else if (random(move) === 0 && i < cur.length) {
+          const j = i + random(cur.length - i);
+          cur.splice(i, 0, ...cur.splice(j, 1));
+          raw.push(["m", j, i]);
+        }
+      }
+      const r = read(raw, length);
+      const moves = r.placed.filter((p) => !("add" in p)).length;
+      if (moves > 64 && moves * r.placed.length > 4 * length) tree++;
+      else if (moves > 0) walked++;
+    }
+    assert.ok(tree > 100 && walked > 1000, `${tree} scripts by the tree, ${walked} by the walk`);
+  });
+
+  test("a script whose splices would move more than atOnce times the rows from the first it touches to the last is read as where those rows go as well, and one whose fewer is not", () => {
+    const n = 100;
+    const reversed = (length: number) => Array.from({ length: length - 1 }, (_, i): [string, number, unknown?] => ["m", length - 1, i]);
+    const cutoff = atOnce.past;
+    try {
+      atOnce.past = 2;
+      // The last row to the front: spliced out from the end and in at the front, about n rows moved, within twice the n rows it touches.
+      assert.equal(read([["m", n - 1, 0]], n).layout, undefined);
+      // The last two to the front, past twice.
+      assert.ok(read([["m", n - 1, 0], ["m", n - 1, 1]], n).layout);
+      // Every row a step back moves a row each: within the list, however many.
+      assert.equal(read(Array.from({ length: n - 1 }, (_, i): [string, number, unknown?] => ["m", i + 1, i]), n).layout, undefined);
+      // Additions and removals alone are splices whatever their number: no row moves.
+      assert.equal(read([...Array.from({ length: 50 }, (_, i): [string, number] => ["r", 98 - 2 * i]), ...Array.from({ length: 60 }, (_, i): [string, number, unknown] => ["a", i, i])] as [string, number, unknown?][], n).layout, undefined);
+      // The first ten of a thousand rows reversed: those ten alone, the rows after them where they were.
+      const top = read(reversed(10), 1000).layout!;
+      assert.deepEqual([top.lo, top.from.length, top.before, top.length], [0, 10, 1000, 1000]);
+      // Rows reversed and a row added at the end: every row from the first touched to the end, since the length changes.
+      const grown = read([...reversed(n), ["a", n, "new"]], n).layout!;
+      assert.deepEqual([grown.lo, grown.from.length, grown.before, grown.length], [0, n + 1, n, n + 1]);
+      atOnce.past = Infinity;
+      assert.equal(read(reversed(n), n).layout, undefined, "never");
+      atOnce.past = -1;
+      assert.ok(read([["m", 1, 0]], n).layout, "always, where a row moves");
+    } finally {
+      atOnce.past = cutoff;
+    }
+    assert.ok(read(reversed(n), n).layout, "a list reversed, by default");
+  });
+
+  test("a handle's edits made by splices or at once, from either path's edits and diff's: the rows, the rows taken out, and where each row went, those of the edits made one at a time", () => {
+    const random = randomFrom(5150);
+    const cutoff = atOnce.past;
+    let atOnceToo = 0;
+    for (let round = 0; round < 3000; round++) {
+      // Rows of a few identities, some repeated, and their next result: rows gone, changed, added and moved.
+      const n = random(round % 4 === 0 ? 300 : 30);
+      const before: Row[] = Array.from({ length: n }, (_, i) => {
+        const id = `k${random(2) ? i : random(Math.max(1, n >> 2))}`;
+        return { id, sig: `${id}:${random(2)}` };
+      });
+      let after = before.filter(() => random(6) !== 0).map((r) => (random(5) === 0 ? { id: r.id, sig: `${r.id}:${2 + random(2)}` } : r));
+      for (let k = random(4); k > 0; k--) after.splice(random(after.length + 1), 0, { id: `n${k}`, sig: `n${k}:0` });
+      if (random(2)) after = after.map((_, i, all) => all[(i * 7 + round) % all.length]!).filter((r, i, all) => all.indexOf(r) === i);
+      else for (let k = random(after.length + 1); k > 0; k--) after.splice(random(after.length), 0, ...after.splice(random(after.length), 1));
+      const ids = (l: Row[]) => l.map((r) => r.id);
+      const sigs = (l: Row[]) => l.map((r) => r.sig);
+      const ways: Edit[][] = [diff(ids(before), sigs(before), ids(after), sigs(after)), followed(before, after, runEdits(before, after))];
+      for (const edits of ways) {
+        const objects = before.map((r) => ({ ...r }));
+        const puts = edits.map((e) => (e.kind === "removed" ? undefined : { ...after[e.newIndex]! }));
+        // The edits made one at a time, as a consumer applies events.
+        const list = [...objects];
+        const removed: unknown[] = [];
+        for (let i = 0; i < edits.length; i++) {
+          const e = edits[i]!;
+          if (e.kind === "removed") removed.push(...list.splice(e.index, 1));
+          else if (e.kind === "added") list.splice(e.index, 0, puts[i]!);
+          else {
+            removed.push(...list.splice(e.from, 1));
+            list.splice(e.index, 0, puts[i]!);
+          }
+        }
+        for (const past of [Infinity, cutoff, -1]) {
+          atOnce.past = past;
+          try {
+            const rows = [...objects];
+            const made = applyEdits<unknown>(rows, edits, puts);
+            assert.equal(rows.length, list.length);
+            rows.forEach((row, i) => assert.equal(row, list[i], `${past}: row ${i} is the object the edits leave there`));
+            assert.deepEqual(made.removed, removed);
+            made.removed.forEach((row, i) => assert.equal(row, removed[i], `${past}: the rows taken out are the objects held`));
+            if (past === Infinity) assert.equal(made.moved, undefined);
+            if (past === -1 && edits.some((e) => e.kind === "changed" && e.from !== e.index)) assert.ok(made.moved, "at once, wherever a row moves");
+            if (made.moved) {
+              if (past === cutoff) atOnceToo++;
+              const { lo, from, before, length } = made.moved.layout;
+              assert.equal(made.moved.edits, edits);
+              const named = new Map(edits.flatMap((e, i) => (e.kind === "removed" ? [] : [[e.newIndex, i] as const])));
+              assert.deepEqual([before, length], [objects.length, rows.length]);
+              for (let i = 0; i < lo; i++) assert.equal(rows[i], objects[i], `${past}: row ${i}, before the first an edit touches, stays`);
+              for (let i = lo + from.length; i < length; i++) assert.equal(rows[i], objects[i - length + before], `${past}: row ${i}, after the last, stays`);
+              from.forEach((o, i) => {
+                const edit = named.get(lo + i);
+                assert.equal(rows[lo + i], edit === undefined ? objects[o] : puts[edit], `${past}: where row ${lo + i} came from`);
+                if (edit !== undefined && edits[edit]!.kind === "changed") assert.equal(objects[o], removed[edits.slice(0, edit).filter((e) => e.kind !== "added").length], `${past}: the row before, which its edit replaced`);
+              });
+            }
+          } finally {
+            atOnce.past = cutoff;
+          }
+        }
+      }
+    }
+    assert.ok(atOnceToo > 100, `${atOnceToo} rounds made at once by default`);
+    // No edits, as a result made again the same as the last gives: nothing taken out, nothing moved, whatever the cutoff.
+    for (const past of [Infinity, cutoff, -1]) {
+      atOnce.past = past;
+      try {
+        const rows = [1, 2, 3];
+        assert.deepEqual(applyEdits(rows, [], []), { removed: [] });
+        assert.deepEqual(rows, [1, 2, 3]);
+      } finally {
+        atOnce.past = cutoff;
+      }
+    }
   });
 });
