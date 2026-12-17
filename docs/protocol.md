@@ -1,6 +1,112 @@
 # The client protocol
 
-A live query is a few SQL function calls over any ordinary Postgres connection, so any driver in any language can implement it. This spec targets Kyber `0.2.0`. Here is a full session in `psql` — initial result plus edits from two commits:
+A Kyber client speaks plain SQL over an ordinary Postgres connection, with no broker or sidecar. One dedicated connection loops on `kyber.next()`, blocking on a Postgres condition variable with `xmin` released until diffs arrive rather than polling on a timer:
+
+```js
+import { randomBytes } from "node:crypto";
+import { Client } from "pg";
+
+const QUERY = "select id, title from todos where owner = $1 order by id";
+const PARAMS = ["ada"];
+
+function applyBody(rows, msg) {
+  if (msg.error) throw new Error(`${msg.code ?? ""}: ${msg.error}`);
+  if (msg.warning) return rows; // non-fatal slow/delayed warning
+  if (msg.rows) return msg.rows; // initial snapshot or column change
+  for (const op of msg.edits ?? []) {
+    if (op[0] === "r") rows.splice(op[1], 1);
+    else if (op[0] === "a") rows.splice(op[1], 0, op[2]);
+    else if (op[0] === "m") rows.splice(op[2], 0, rows.splice(op[1], 1)[0]);
+  }
+  return rows;
+}
+
+const db = new Client({ connectionString: process.env.DATABASE_URL });
+await db.connect();
+
+// one 64-bit channel per client process; one listener connection multiplexes all its queries
+const channel = ((randomBytes(8).readBigUInt64BE() % (2n ** 63n - 1n)) + 1n).toString();
+const subscribe = async () => {
+  const { rows: [sub] } = await db.query(
+    "select id, epoch, lease from kyber.subscribe($1, $2, $3)",
+    [channel, QUERY, PARAMS],
+  );
+  return { id: sub.id, epoch: sub.epoch, lease: BigInt(sub.lease) };
+};
+
+let running = true;
+process.on("SIGINT", () => { running = false; });
+
+let { id: subId, epoch, lease: told } = await subscribe();
+let after = 0n;
+let rows = [];
+let pending = [];
+
+const resubscribe = async (resetEpoch = false) => {
+  rows = [];
+  pending = [];
+  const next = await subscribe();
+  if (resetEpoch || next.epoch !== epoch) {
+    after = 0n;
+    told = next.lease;
+  } else if (next.lease > told) {
+    told = next.lease;
+  }
+  subId = next.id;
+  epoch = next.epoch;
+};
+
+try {
+  while (running) {
+    // blocks inside Postgres on a condition variable until diffs arrive (or 5s idle timeout),
+    // releasing its xmin while waiting and acknowledging every delivery up to `after`
+    const res = await db.query(
+      "select seq, sub, body from kyber.next($1, $2, 5000, $3)",
+      [channel, after.toString(), epoch],
+    );
+
+    for (const row of res.rows) {
+      const msg = JSON.parse(row.body);
+
+      if (row.sub === "0") {
+        if (msg.failed) throw new Error(msg.failed);
+        if (msg.expired && String(msg.epoch) === epoch && BigInt(msg.told) > told) {
+          told = BigInt(msg.told);
+          await resubscribe();
+          break;
+        }
+        if (!msg.waiting && msg.epoch !== undefined && String(msg.epoch) !== epoch) {
+          await resubscribe(true);
+          break;
+        }
+        continue;
+      }
+
+      const seq = BigInt(row.seq);
+      if (seq <= after) continue;
+      after = seq;
+
+      if (row.sub === subId) pending.push(msg);
+      if (msg.continues) continue; // wait for the final body of this publication
+
+      if (pending.length > 0) {
+        for (const body of pending) rows = applyBody(rows, body);
+        pending = [];
+        console.log(JSON.stringify(rows));
+      }
+    }
+  }
+} finally {
+  await db.query("select kyber.unsubscribe($1)", [subId]).catch(() => {});
+  await db.end();
+}
+```
+
+One listener connection multiplexes every subscription on the channel by `row.sub`, and passing `after` on each call acknowledges earlier deliveries so Postgres frees shared memory.
+
+## Wire session in `psql`
+
+This spec targets Kyber `0.2.0`. Here is a full session in `psql` — initial result plus edits from two commits:
 
 ```sql
 create table todos (id int primary key, owner text, title text);
@@ -97,11 +203,12 @@ Pass `settings` as a flat key/value array (`array['TimeZone', 'UTC', 'DateStyle'
 2. every startup parameter (`options` or startup packet), excluding `application_name`, `client_encoding`, `database`, `options`, `replication`, `role`, `session_authorization`, `user`, and `kyber.*`;
 3. per-identity settings (highest precedence).
 
-Add `'kyber.deliver_together', 'off'` to deliver a query's results immediately rather than grouped with sibling queries on the same channel ([design](design.md#delivery)).
+Optional per-subscription `kyber.*` settings in that array:
 
-Add `'kyber.throttle', '100'` to deliver at most once per 100 ms tick, up to 60000 ([design](design.md#throttled-queries)). Each body carries the net edits since the last one, and `txids` lists every transaction it covers. A value outside that range fails `kyber.subscribe` with SQLSTATE `22023`.
+- `'kyber.deliver_together', 'off'` — deliver this query's results immediately rather than grouped with sibling queries on the same channel ([design](design.md#delivery)).
+- `'kyber.throttle', '100'` — deliver at most once per 100 ms tick, up to 60000 ([design](design.md#throttled-queries)); each body carries the net edits since the last one, `txids` lists every transaction covered, and values outside that range fail `kyber.subscribe` with SQLSTATE `22023`.
 
-Older workers ignore the setting and deliver every commit. To tell them apart, load the library, then look for the setting (`false` means the client must throttle for itself):
+Older workers ignore `kyber.throttle` and deliver every commit. To tell them apart, load the library, then look for the setting (`false` means the client must throttle for itself):
 
 ```sql
 with v as materialized (select kyber.version())
@@ -118,7 +225,7 @@ Retry failed `kyber.subscribe` calls after a short pause on SQLSTATE `53200` (re
 
 ## Reading
 
-Dedicate one connection per client to call `kyber.next` in a loop (`wait_ms = 5000`) via one prepared statement. Each call acknowledges everything up to `after` and returns subsequent rows:
+Dedicate one connection per client to call `kyber.next` in a loop (`wait_ms = 5000`) via one prepared statement. When nothing is queued, the backend drops its `xmin` (outside an explicit transaction block at `READ COMMITTED`) and sleeps on a Postgres condition variable until the worker queues diffs or `wait_ms` expires. Each call acknowledges everything up to `after` and returns subsequent rows:
 
 | `sub` | What `body` is |
 | --- | --- |

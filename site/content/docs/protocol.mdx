@@ -1,10 +1,116 @@
 ---
 title: Protocol
-description: SQL functions, channels, leases, epochs, row edit bodies, FNV-1a digests, and conformance vectors for building a Kyber client.
+description: Complete client read loop, SQL functions, channels, leases, epochs, row edit bodies, FNV-1a digests, and conformance vectors for building a Kyber client.
 ---
 
 
-A live query is a sequence of plain SQL function calls over an ordinary Postgres connection, so any language with a Postgres driver can build a Kyber client without a separate transport or proxy. This reference targets Kyber `0.2.0`. Start a subscription and read its initial result directly in `psql`:
+A Kyber client speaks plain SQL over an ordinary Postgres connection, with no broker or sidecar. One dedicated connection loops on `kyber.next()`, blocking on a Postgres condition variable with `xmin` released until diffs arrive rather than polling on a timer:
+
+```js title="client.mjs"
+import { randomBytes } from "node:crypto";
+import { Client } from "pg";
+
+const QUERY = "select id, title from todos where owner = $1 order by id";
+const PARAMS = ["ada"];
+
+function applyBody(rows, msg) {
+  if (msg.error) throw new Error(`${msg.code ?? ""}: ${msg.error}`);
+  if (msg.warning) return rows; // non-fatal slow/delayed warning
+  if (msg.rows) return msg.rows; // initial snapshot or column change
+  for (const op of msg.edits ?? []) {
+    if (op[0] === "r") rows.splice(op[1], 1);
+    else if (op[0] === "a") rows.splice(op[1], 0, op[2]);
+    else if (op[0] === "m") rows.splice(op[2], 0, rows.splice(op[1], 1)[0]);
+  }
+  return rows;
+}
+
+const db = new Client({ connectionString: process.env.DATABASE_URL });
+await db.connect();
+
+// one 64-bit channel per client process; one listener connection multiplexes all its queries
+const channel = ((randomBytes(8).readBigUInt64BE() % (2n ** 63n - 1n)) + 1n).toString();
+const subscribe = async () => {
+  const { rows: [sub] } = await db.query(
+    "select id, epoch, lease from kyber.subscribe($1, $2, $3)",
+    [channel, QUERY, PARAMS],
+  );
+  return { id: sub.id, epoch: sub.epoch, lease: BigInt(sub.lease) };
+};
+
+let running = true;
+process.on("SIGINT", () => { running = false; });
+
+let { id: subId, epoch, lease: told } = await subscribe();
+let after = 0n;
+let rows = [];
+let pending = [];
+
+const resubscribe = async (resetEpoch = false) => {
+  rows = [];
+  pending = [];
+  const next = await subscribe();
+  if (resetEpoch || next.epoch !== epoch) {
+    after = 0n;
+    told = next.lease;
+  } else if (next.lease > told) {
+    told = next.lease;
+  }
+  subId = next.id;
+  epoch = next.epoch;
+};
+
+try {
+  while (running) {
+    // blocks inside Postgres on a condition variable until diffs arrive (or 5s idle timeout),
+    // releasing its xmin while waiting and acknowledging every delivery up to `after`
+    const res = await db.query(
+      "select seq, sub, body from kyber.next($1, $2, 5000, $3)",
+      [channel, after.toString(), epoch],
+    );
+
+    for (const row of res.rows) {
+      const msg = JSON.parse(row.body);
+
+      if (row.sub === "0") {
+        if (msg.failed) throw new Error(msg.failed);
+        if (msg.expired && String(msg.epoch) === epoch && BigInt(msg.told) > told) {
+          told = BigInt(msg.told);
+          await resubscribe();
+          break;
+        }
+        if (!msg.waiting && msg.epoch !== undefined && String(msg.epoch) !== epoch) {
+          await resubscribe(true);
+          break;
+        }
+        continue;
+      }
+
+      const seq = BigInt(row.seq);
+      if (seq <= after) continue;
+      after = seq;
+
+      if (row.sub === subId) pending.push(msg);
+      if (msg.continues) continue; // wait for the final body of this publication
+
+      if (pending.length > 0) {
+        for (const body of pending) rows = applyBody(rows, body);
+        pending = [];
+        console.log(JSON.stringify(rows));
+      }
+    }
+  }
+} finally {
+  await db.query("select kyber.unsubscribe($1)", [subId]).catch(() => {});
+  await db.end();
+}
+```
+
+One listener connection multiplexes every subscription on the channel by `row.sub`, and each call acknowledges prior deliveries via `after`. For other drivers, see [Python](/docs/clients/python), [Go](/docs/clients/go), [Rust](/docs/clients/rust), and [More languages](/docs/clients/more).
+
+## Wire session in `psql`
+
+This reference targets Kyber `0.2.0`. Start a subscription and read its initial result directly in `psql`:
 
 ```sql
 select * from kyber.subscribe(
@@ -39,7 +145,7 @@ A client implements six SQL functions in the `kyber` schema (`kybersql/src/live.
 | Function | Returns | Purpose |
 | --- | --- | --- |
 | `kyber.subscribe(channel bigint, query text, params text[], settings text[], as_role regrole)` | `id`, `epoch`, `lease` | Start a live query under explicit text parameters, session settings, and role |
-| `kyber.next(channel bigint, after bigint, wait_ms int, epoch bigint, until_lsn pg_lsn, for_sub bigint)` | `seq`, `sub`, `body` | Long-poll for results and acknowledge deliveries up to `after` |
+| `kyber.next(channel bigint, after bigint, wait_ms int, epoch bigint, until_lsn pg_lsn, for_sub bigint)` | `seq`, `sub`, `body` | Block on a condition variable until results arrive (or `wait_ms` expires) and acknowledge deliveries up to `after` |
 | `kyber.unsubscribe(id bigint)` | nothing | End a subscription |
 | `kyber.position()` | `pg_lsn` | Capture a flushed WAL position past visible commits for `sync()` |
 | `kyber.server()` | JSON text | Inspect worker state and slot-wait progress |
