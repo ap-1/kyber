@@ -418,7 +418,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 13
+#define KYBER_SHARED_VERSION 14
 
 typedef struct KyberShared
 {
@@ -11561,12 +11561,12 @@ result_json(StringInfo body, LiveResult *result, List *txids)
 	txids_json(body, txids);
 }
 
-/* One body's text in shared memory, shared by the subscriptions it goes to with the same delivery number. */
+/* One body's text in shared memory. Only its delivery number can differ between subscriptions. */
 typedef struct SharedBody
 {
 	dsa_pointer text;
 	Size		len;
-	int64		n;
+	uint16		tail;
 	bool		hashed;			/* body and digest hashed, for aliases */
 	KyberRowHash body_hash;
 	KyberRowHash tail_hash;
@@ -11833,7 +11833,7 @@ alias_flush(void)
 		appendStringInfoString(&b, "{\"same\":\"");
 		appendBinaryStringInfo(&b, e->list.data, e->list.len);
 		appendStringInfoString(&b, "\"}");
-		(void) kyber_channel_queue(e->key.channel, e->key.owner, e->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), -2, b.data, b.len, false, &text);
+		(void) kyber_channel_queue(e->key.channel, e->key.owner, e->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), -2, b.data, b.len, false, &text, NULL);
 		if (DsaPointerIsValid(text))
 			kyber_text_let_go(text, b.len);
 		pfree(b.data);
@@ -11843,8 +11843,7 @@ alias_flush(void)
 /*
  * Queues a body for a subscription, its delivery number and, for a result, the result's digest
  * added: `body` is the JSON object without its closing brace. Says what became of it (delivery.c);
- * only a body queued takes the number. The same body at the same number is the same text, which
- * goes into shared memory once.
+ * only a body queued takes the number. The body and digest go into shared memory once.
  */
 static KyberQueued
 deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *one)
@@ -11852,11 +11851,26 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 	int64		n = s->delivered + 1;
 	int64		seq = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	KyberQueued queued;
-	StringInfoData tail;
+	StringInfoData tail = {0};
+	KyberNumber number;
 	AliasKey	key;
 
-	initStringInfo(&tail);
-	if (result)
+#ifdef USE_ASSERT_CHECKING
+	/* A body in shared memory already is this one, word for word: every caller hands each subscription of a publication the same body, and only the number differs. Its length says so of any body, and its hash of one short enough to hash again for every subscriber. */
+	if (DsaPointerIsValid(one->text))
+	{
+		Assert(strlen(body) + one->tail == one->len);
+		if (one->hashed && one->len <= 64 * 1024)
+		{
+			KyberRowHash again = kyber_row_hash(body, strlen(body));
+
+			Assert(again.a == one->body_hash.a && again.b == one->body_hash.b);
+		}
+	}
+#endif
+	if (!DsaPointerIsValid(one->text))
+		initStringInfo(&tail);
+	if (result && tail.data)
 	{
 		/* "digest":"<rows>:<xor>:<first>:<last>", each hash in 16 hexadecimal digits */
 		appendStringInfoString(&tail, ",\"digest\":\"");
@@ -11868,14 +11882,19 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 		appendStringInfoChar(&tail, ':');
 		kyber_append_hex16(&tail, result->last);
 		appendStringInfoChar(&tail, '"');
+	}
+	if (result)
+	{
 		/* Another query's result on this channel since the last wake, word for word but its number: this one names it. */
+		Assert(one->hashed || tail.data);
 		alias_key(&key, s, body, tail.data, one);
 		{
 			int64		same = alias_of(&key);
 
 			if (same != 0)
 			{
-				pfree(tail.data);
+				if (tail.data)
+					pfree(tail.data);
 				queued = alias_queue(s, same, n);
 				if (queued == KYBER_QUEUED)
 					s->delivered++;
@@ -11883,32 +11902,25 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 			}
 		}
 	}
-	if (DsaPointerIsValid(one->text) && one->n != n)
-		release_body(one);
-	if (DsaPointerIsValid(one->text))
-		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, NULL, one->len, first, &one->text);
-	else
+	if (tail.data)
 	{
-		StringInfoData b;
-
-		initStringInfo(&b);
-		appendStringInfoString(&b, body);
-		appendStringInfoString(&b, ",\"n\":");
-		kyber_append_int(&b, n);
-		appendStringInfoString(&b, tail.data);
-		appendStringInfoChar(&b, '}');
-		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, b.data, b.len, first, &one->text);
-		one->len = b.len;
-		one->n = n;
-		pfree(b.data);
+		appendStringInfoChar(&tail, '}');
+		Assert(tail.len <= PG_UINT16_MAX);
+		one->tail = tail.len;
+		one->len = strlen(body) + tail.len;
 	}
+	number.value = n;
+	number.tail = tail.data;
+	number.len = one->tail;
+	queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, body, one->len, first, &one->text, &number);
 	if (queued == KYBER_QUEUED)
 	{
 		s->delivered++;
 		if (result)
 			alias_note(&key, seq);
 	}
-	pfree(tail.data);
+	if (tail.data)
+		pfree(tail.data);
 	return queued;
 }
 
@@ -12899,7 +12911,7 @@ deliver_warning(LiveQuery *q, WarningKind kind, int64 ms, const char *message)
 		if (s->warned[kind] != 0 && !TimestampDifferenceExceeds(s->warned[kind], now, 60000))
 			continue;
 		s->warned[kind] = now;
-		(void) kyber_channel_queue(s->channel, s->owner, s->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), s->id, body.data, body.len, true, &text);
+		(void) kyber_channel_queue(s->channel, s->owner, s->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), s->id, body.data, body.len, true, &text, NULL);
 		if (DsaPointerIsValid(text))
 			kyber_text_let_go(text, body.len);
 	}

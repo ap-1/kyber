@@ -319,6 +319,63 @@ describe("delivery in shared memory", { skip }, () => {
     assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
   });
 
+  test("a change going to subscribers that joined at different times is stored once, each with its own delivery number", { timeout: 120_000 }, async () => {
+    const channels = Array.from({ length: 24 }, (_, i) => String(7700002000 + i));
+    const query = "select id, body from things where id = 11";
+    // Another query of the first channel's, so that one of its bodies is not its publication's last.
+    const beside = "select id, length(body) as size from things where id = 11";
+    const read = new Map<string, { seq: string; n: number; epoch: number }>();
+    const take = async (channel: string, epoch: number, after: string) => {
+      const rows = (await first(channel, epoch, after)).filter((r) => r.sub !== "0");
+      return { rows, seq: rows.at(-1)!.seq };
+    };
+    const subs = new Map<string, string>();
+    for (const [i, channel] of channels.entries()) {
+      const { id, epoch } = await subscribe(channel, query);
+      if (i === 0) await subscribe(channel, beside);
+      subs.set(channel, id);
+      // Every first result before the next change: two may come apart, and a read ends with the first body there is.
+      let { rows, seq } = await take(channel, epoch, "0");
+      while (rows.length < (i === 0 ? 2 : 1)) {
+        const more = await take(channel, epoch, seq);
+        rows = [...rows, ...more.rows];
+        seq = more.seq;
+      }
+      read.set(channel, { seq, n: 1, epoch });
+      // Each one before has had one more result than the next.
+      await rewrite(11, i);
+      for (const [c, at] of read) {
+        const got = await take(c, at.epoch, at.seq);
+        const mine = got.rows.filter((r) => r.sub === subs.get(c));
+        read.set(c, { seq: got.seq, n: at.n + mine.length, epoch: at.epoch });
+      }
+    }
+    assert.ok(new Set([...read.values()].map((r) => r.n)).size > 20, "nearly every one has a number of its own");
+    for (const [c, at] of read) await next(c, at.seq, 0, at.epoch);
+    const before = await server();
+    await rewrite(11, 25);
+    const deadline = Date.now() + 20_000;
+    let state = await server();
+    while (state.undelivered_bytes < before.undelivered_bytes + KB100 && Date.now() < deadline) {
+      await sleep(5);
+      state = await server();
+    }
+    await sleep(100);
+    state = await server();
+    assert.ok(state.undelivered_bytes - before.undelivered_bytes < 2 * KB100, `one copy for 24 numbers: ${state.undelivered_bytes - before.undelivered_bytes} bytes`);
+    const bodies = new Set<string>();
+    for (const [c, at] of read) {
+      const { rows } = await take(c, at.epoch, at.seq);
+      const { n, continues, ...rest } = JSON.parse(rows.find((r) => r.sub === subs.get(c))!.body) as { n: number; continues?: boolean; digest: string };
+      assert.equal(n, at.n + 1, "its own next number");
+      assert.equal(typeof rest.digest, "string");
+      assert.equal(continues === true, rows.length > 1 && rows[0]!.sub === subs.get(c), "what follows it on its channel");
+      bodies.add(JSON.stringify(rest));
+    }
+    assert.equal(bodies.size, 1, "and the same body otherwise");
+    for (const id of subs.values()) await sql.query("select kyber.unsubscribe($1)", [id]);
+  });
+
   test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 300_000 }, async () => {
     const big = await sql.watch<{ body: string }>(`select repeat('x', ${20 * 1024 * 1024}) as body from things where id = 5`, []);
     assert.equal(big.data[0]!.body.length, 20 * 1024 * 1024);

@@ -480,7 +480,14 @@ extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 a
 extern uint64 kyber_channel_lease(int64 channel, Oid owner);
 extern bool kyber_channel_holds(int64 channel, Oid owner, uint64 lease, Size need);
 extern KyberRoom kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need, Size reserve);
-extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text);
+/* A body's delivery number, kept apart from the text its subscriptions share, and what comes after it there: the digest, where it has one, and the closing brace. */
+typedef struct KyberNumber
+{
+	int64		value;
+	uint16		len;			/* of the tail */
+	const char *tail;			/* NULL where the text is in the area already */
+} KyberNumber;
+extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text, const KyberNumber *number);
 extern void kyber_text_release(dsa_pointer p, Size len);
 extern void kyber_text_let_go(dsa_pointer p, Size len);
 extern void kyber_texts_let_go_all(void);

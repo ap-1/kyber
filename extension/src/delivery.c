@@ -70,7 +70,7 @@ typedef struct ChannelKey
 	int64		channel;
 } ChannelKey;
 
-/* A body's text, in the area, once for every subscription it went to with the same delivery number: a whole result to many new subscribers costs one copy. */
+/* A body's text, in the area, once for every subscription it goes to: its delivery number, the one part that differs between them, is left out and each KyberBody's (copy_body). */
 typedef struct KyberText
 {
 	pg_atomic_uint32 refs;
@@ -86,9 +86,16 @@ typedef struct KyberBody
 	dsa_pointer text;
 	int64		seq;
 	int64		sub;
-	Size		len;
+	int64		number;			/* its delivery number, which goes into the copy a reader takes */
+	uint32		len;			/* the shared text's bytes */
+	uint16		tail;			/* of them, those that come after the number */
+	uint8		extra;			/* the bytes the number takes with its name; 0 for a body without one */
 	bool		last;			/* closes one publication on this channel */
 } KyberBody;
+
+#define NUMBER_FIELD ",\"n\":"
+/* A body's bytes as its reader gets them. */
+#define BODY_LEN(b) ((Size) (b)->len + (b)->extra)
 
 /* What a body counts for against its channel's budget: its text in full, shared or not, so that a stalled client's share does not depend on who else reads it. */
 #define BODY_SIZE(len) (sizeof(KyberBody) + (len))
@@ -858,7 +865,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 
 			if (b->seq > after)
 				break;
-			c->bytes -= BODY_SIZE(b->len);
+			c->bytes -= BODY_SIZE(BODY_LEN(b));
 			c->head = free_body(c->head);
 			c->seen = GetCurrentTimestamp();
 		}
@@ -929,6 +936,40 @@ typedef struct BodyCopy
 	text	   *body;
 } BodyCopy;
 
+/* A reader's copy of a body: the shared text, with this subscription's delivery number, and whether another body of the same publication follows on its channel. */
+static text *
+copy_body(const KyberBody *b)
+{
+	static const char suffix[] = ",\"continues\":true}";
+	const char *src = ((KyberText *) dsa_get_address(area, b->text))->text;
+	Size		len = BODY_LEN(b) + (b->last ? 0 : sizeof(suffix) - 2);
+	text	   *copy;
+	char	   *out;
+
+	if (b->last && !b->extra)
+		return cstring_to_text_with_len(src, b->len);
+	copy = palloc(VARHDRSZ + len);
+	SET_VARSIZE(copy, VARHDRSZ + len);
+	out = VARDATA(copy);
+	if (b->extra)
+	{
+		Size		prefix = b->len - b->tail;
+		char		buf[32];
+		int			digits = pg_lltoa(b->number, buf);
+
+		Assert(sizeof(NUMBER_FIELD) - 1 + digits == b->extra && b->tail > 0);
+		memcpy(out, src, prefix);
+		memcpy(out + prefix, NUMBER_FIELD, sizeof(NUMBER_FIELD) - 1);
+		memcpy(out + prefix + sizeof(NUMBER_FIELD) - 1, buf, digits);
+		memcpy(out + prefix + b->extra, src + prefix, b->tail);
+	}
+	else
+		memcpy(out, src, b->len - 1);
+	if (!b->last)
+		memcpy(out + BODY_LEN(b) - 1, suffix, sizeof(suffix) - 1);
+	return copy;
+}
+
 /*
  * Copies out what follows `after`, up to `limit` bodies and a bound in bytes, into a tuple store,
  * and says the last seq it copied and whether it left any behind. The copy is made under the
@@ -957,28 +998,15 @@ kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int l
 			{
 				if (b->seq > c->published)
 					break;
-				if (n == limit || (n > 0 && bytes + b->len > READ_BYTES))
+				if (n == limit || (n > 0 && bytes + BODY_LEN(b) > READ_BYTES))
 				{
 					*more = true;
 					break;
 				}
 				rows[n].seq = b->seq;
 				rows[n].sub = b->sub;
-				if (b->last)
-					rows[n].body = cstring_to_text_with_len(((KyberText *) dsa_get_address(area, b->text))->text, (int) b->len);
-				else
-				{
-					/* The text is shared across channels, but its place in the publication is not. */
-					static const char suffix[] = ",\"continues\":true}";
-					Size		len = b->len - 1 + sizeof(suffix) - 1;
-					text	   *copy = palloc(VARHDRSZ + len);
-
-					SET_VARSIZE(copy, VARHDRSZ + len);
-					memcpy(VARDATA(copy), ((KyberText *) dsa_get_address(area, b->text))->text, b->len - 1);
-					memcpy(VARDATA(copy) + b->len - 1, suffix, sizeof(suffix) - 1);
-					rows[n].body = copy;
-				}
-				bytes += b->len;
+				rows[n].body = copy_body(b);
+				bytes += BODY_LEN(b);
 				n++;
 			}
 			p = b->next;
@@ -1131,11 +1159,14 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need, Size reser
  * kyber_text_release when it has no more bodies to share it.
  */
 KyberQueued
-kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text)
+kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text, const KyberNumber *number)
 {
 	ChannelKey	key;
 	KyberChannel *c;
-	Size		size = BODY_SIZE(len);
+	char		buf[32];
+	uint8		extra = number ? sizeof(NUMBER_FIELD) - 1 + pg_lltoa(number->value, buf) : 0;
+	Size		logical = len + extra;
+	Size		size = BODY_SIZE(logical);
 	dsa_pointer p;
 	KyberBody  *b;
 	bool		evict = false;
@@ -1178,12 +1209,13 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 		return KYBER_GONE;
 	}
 
+	/* A reader's copy is the body, its header, and where another follows the words that say so (copy_body). */
+	if (logical > MaxAllocSize - 64 || TEXT_SIZE(logical) > area_limit())
+		return KYBER_TOO_BIG;
 	if (!DsaPointerIsValid(*shared_text))
 	{
 		dsa_pointer t;
 
-		if (TEXT_SIZE(len) > area_limit())
-			return KYBER_TOO_BIG;
 		t = allocate_for(&key, TEXT_SIZE(len), first);
 		if (!DsaPointerIsValid(t))
 		{
@@ -1194,7 +1226,16 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 			return KYBER_GONE;
 		}
 		pg_atomic_init_u32(&((KyberText *) dsa_get_address(area, t))->refs, 1);
-		memcpy(((KyberText *) dsa_get_address(area, t))->text, text, len);
+		if (number)
+		{
+			char	   *dst = ((KyberText *) dsa_get_address(area, t))->text;
+
+			Assert(number->tail && number->len > 0 && number->len <= len);
+			memcpy(dst, text, len - number->len);
+			memcpy(dst + len - number->len, number->tail, number->len);
+		}
+		else
+			memcpy(((KyberText *) dsa_get_address(area, t))->text, text, len);
 		pg_atomic_add_fetch_u64(&delivery->bytes, TEXT_SIZE(len));
 		*shared_text = t;
 		if (nheld_texts < MAX_HELD_TEXTS)
@@ -1218,6 +1259,9 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	b->seq = seq;
 	b->sub = sub;
 	b->len = len;
+	b->number = number ? number->value : 0;
+	b->extra = extra;
+	b->tail = number ? number->len : 0;
 	b->last = false;
 	pg_atomic_fetch_add_u32(&((KyberText *) dsa_get_address(area, *shared_text))->refs, 1);
 	pg_atomic_add_fetch_u64(&delivery->bytes, sizeof(KyberBody));
