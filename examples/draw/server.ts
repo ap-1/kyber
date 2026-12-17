@@ -185,8 +185,14 @@ const PRUNE_EVERY_MS = 5000;
 const CURSOR_TTL_MS = 10_000;
 /** A stroke this long is finished and carried on as a new one, so a visitor's row stays small. */
 const MAX_POINTS = 600;
-/** Points a second across everyone drawing, who share it evenly: past 100 of them, each stroke keeps fewer. */
+/**
+ * Points a second across everyone drawing, who share it evenly: past 100 of them, each stroke keeps fewer. Every point
+ * is also taken from a bucket of this many a second, whatever time a page says it drew it at, and a stroke's row costs
+ * STROKE_POINTS of them. The 70 s of strokes the table holds at most, the 60 s they live and the 10 s the prune may take,
+ * then stay under the 100,000 rows and 8 MiB a live query's result may hold by default, at about 32 bytes a point.
+ */
 const MAX_POINTS_PER_SECOND = 3000;
+const STROKE_POINTS = 5;
 /** Events logged a second across everyone; past it they aren't, which no page shows. */
 const MAX_LOGGED_PER_SECOND = 1500;
 /** Events an address may send at once, and a second after: an office or a phone network is many visitors. */
@@ -252,18 +258,44 @@ function fail(what: string, err: unknown): never {
   process.exit(1);
 }
 
-/** IP_BURST events at once and IP_PER_SECOND after, per address. */
-function allowIp(ip: string): boolean {
+/** Takes `n` tokens from a bucket that holds `most` and refills at `perSecond`, if it has them. */
+function drain(b: { tokens: number; at: number }, most: number, perSecond: number, n = 1): boolean {
   const now = Date.now();
-  const b = buckets.get(ip) ?? { tokens: IP_BURST, at: now };
-  b.tokens = Math.min(IP_BURST, b.tokens + ((now - b.at) / 1000) * IP_PER_SECOND);
+  b.tokens = Math.min(most, b.tokens + ((now - b.at) / 1000) * perSecond);
   b.at = now;
-  buckets.set(ip, b);
-  if (buckets.size > 20_000) buckets.delete(buckets.keys().next().value!);
-  if (b.tokens < 1) return false;
-  b.tokens -= 1;
+  if (b.tokens < n) return false;
+  b.tokens -= n;
   return true;
 }
+
+/**
+ * Who an address's limits count as: an IPv6 address's /64, any address in which its device can pick, as `isBlocked`
+ * blocks it.
+ */
+function sender(ip: string): string {
+  if (isIP(ip) !== 6 || ip.includes('.')) return ip;
+  const [head = '', tail] = ip.split('%')[0]!.split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const rest = tail ? tail.split(':') : [];
+    groups.push(...Array<string>(8 - groups.length - rest.length).fill('0'), ...rest);
+  }
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
+/** IP_BURST events at once and IP_PER_SECOND after, per sender. */
+function allowIp(ip: string): boolean {
+  const key = sender(ip);
+  let b = buckets.get(key);
+  if (!b) {
+    buckets.set(key, (b = { tokens: IP_BURST, at: Date.now() }));
+    if (buckets.size > 20_000) buckets.delete(buckets.keys().next().value!);
+  }
+  return drain(b, IP_BURST, IP_PER_SECOND);
+}
+
+/** The points everyone's strokes may still add, MAX_POINTS_PER_SECOND of them a second. */
+const ink = { tokens: MAX_POINTS_PER_SECOND, at: Date.now() };
 
 /** Sends one frame, as JSON, to every page, with any others of the next few milliseconds. */
 function broadcast(json: string) {
@@ -401,8 +433,9 @@ function clean(type: string, data: Record<string, unknown>): EventData | undefin
   if (type === 'width_changed') return isWidth(data.width) ? { width: data.width } : undefined;
   const p = point(data);
   if (!p) return undefined;
-  // When the page sampled it, to a tenth of a millisecond, so other pages play it back as the hand moved.
-  const at = typeof data.t === 'number' && Number.isFinite(data.t) ? { ...p, t: Math.round(data.t * 10) / 10 } : p;
+  // When the page sampled it, to a tenth of a millisecond, so other pages play it back as the hand moved. A page's clock
+  // counts milliseconds from 1970, and past 2^53 it is no clock: `cursors.t`, a bigint, would refuse the whole flush.
+  const at = typeof data.t === 'number' && Math.abs(data.t) <= Number.MAX_SAFE_INTEGER ? { ...p, t: Math.round(data.t * 10) / 10 } : p;
   if (type === 'cursor_moved' || type === 'drag_moved' || type === 'drag_ended') return at;
   if (type !== 'clicked' && type !== 'drag_started') return undefined;
   if (!COLORS.has(data.color as string) || !isWidth(data.width)) return undefined;
@@ -460,6 +493,7 @@ function take(clientId: string, ip: string, type: string, data: EventData): bool
     return true;
   }
   if (!allowIp(ip)) return false;
+  if ((type === 'clicked' || type === 'drag_started') && !drain(ink, MAX_POINTS_PER_SECOND, MAX_POINTS_PER_SECOND, STROKE_POINTS)) return false;
   if (type === 'clicked' || type === 'drag_started' || (type === 'drag_ended' && pen.stroke)) log(clientId, type, data);
   if (type === 'clicked') {
     finish(clientId, pen);
@@ -472,8 +506,11 @@ function take(clientId: string, ip: string, type: string, data: EventData): bool
     const last = pen.stroke[pen.stroke.length - 1]!;
     if (type === 'drag_moved' && t !== undefined && last[2] !== undefined && t - last[2] < pointEvery) return true;
     if (at[0] !== last[0] || at[1] !== last[1]) {
-      pen.stroke.push(at);
-      if (type === 'drag_moved') log(clientId, type, data);
+      // A stroke's last point past the budget is dropped and the stroke still ends, where it got to.
+      if (drain(ink, MAX_POINTS_PER_SECOND, MAX_POINTS_PER_SECOND)) {
+        pen.stroke.push(at);
+        if (type === 'drag_moved') log(clientId, type, data);
+      } else if (type === 'drag_moved') return false;
     }
     // A stroke no flush has written yet, a quick click's, stays in the row for one, so live queries see the pen go down.
     if (type === 'drag_ended') {
@@ -830,11 +867,12 @@ async function serveFile(pathname: string, res: http.ServerResponse) {
 
 /** A page streams from the last event its replay held (`?since=`); `curl` with no `since` gets the replay first. */
 function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: string, from: string | null) {
+  const who = sender(ip);
   let fromIp = 0;
-  for (const owner of streams.values()) if (owner === ip) fromIp++;
+  for (const owner of streams.values()) if (owner === who) fromIp++;
   if (streams.size >= MAX_STREAMS || fromIp >= MAX_STREAMS_PER_IP) return res.writeHead(503).end();
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
-  streams.set(res, ip);
+  streams.set(res, who);
   res.on('error', () => streams.delete(res));
   const after = Number(from);
   if (from !== null && Number.isSafeInteger(after)) {
@@ -896,12 +934,14 @@ function takeBatch(body: { events?: unknown; sentAt?: unknown; clientId?: unknow
 }
 
 async function takeEvents(req: http.IncomingMessage, res: http.ServerResponse, ip: string) {
-  let body: { events?: unknown; sentAt?: unknown; clientId?: unknown };
+  let body: { events?: unknown; sentAt?: unknown; clientId?: unknown } | null;
   try {
     body = JSON.parse((await readBody(req)) || '{}');
   } catch {
     return res.writeHead(400).end();
   }
+  // `null`, a number and a string are JSON too.
+  if (typeof body !== 'object' || body === null) return res.writeHead(400).end();
   res.writeHead(takeBatch(body, ip) ? 429 : 204).end();
 }
 
@@ -914,9 +954,10 @@ const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 const socketsFrom = new Map<string, number>();
 
 function openSocket(req: http.IncomingMessage, socket: Duplex, head: Buffer, ip: string) {
-  if (sockets.clients.size >= MAX_STREAMS || (socketsFrom.get(ip) ?? 0) >= MAX_STREAMS_PER_IP) return socket.destroy();
+  const from = sender(ip);
+  if (sockets.clients.size >= MAX_STREAMS || (socketsFrom.get(from) ?? 0) >= MAX_STREAMS_PER_IP) return socket.destroy();
   sockets.handleUpgrade(req, socket, head, (ws) => {
-    socketsFrom.set(ip, (socketsFrom.get(ip) ?? 0) + 1);
+    socketsFrom.set(from, (socketsFrom.get(from) ?? 0) + 1);
     ws.on('message', (data) => {
       try {
         takeBatch(JSON.parse(String(data)), ip);
@@ -926,11 +967,23 @@ function openSocket(req: http.IncomingMessage, socket: Duplex, head: Buffer, ip:
     });
     ws.on('error', () => ws.terminate());
     ws.on('close', () => {
-      const left = (socketsFrom.get(ip) ?? 1) - 1;
-      if (left > 0) socketsFrom.set(ip, left);
-      else socketsFrom.delete(ip);
+      const left = (socketsFrom.get(from) ?? 1) - 1;
+      if (left > 0) socketsFrom.set(from, left);
+      else socketsFrom.delete(from);
     });
   });
+}
+
+/**
+ * Deletes strokes a few seconds after they have faded from every page, events beyond the newest 5,000, and cursors once
+ * nobody has moved them for a while.
+ */
+function prune() {
+  return sql`
+    with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval),
+      logged as (delete from events where id <= (select max(id) from events) - 5000)
+    delete from cursors where at < clock_timestamp() - ${`${CURSOR_TTL_MS / 1000} seconds`}::interval
+  `;
 }
 
 async function main() {
@@ -988,13 +1041,13 @@ async function main() {
       (select extversion from pg_extension where extname = 'kyber') as kyber
   `;
   info = { pg: row!.pg, kyber: row!.kyber };
+  // Before the live queries: a `strokes` past what a live query's result may hold would stop every start here.
+  await prune();
   await follow();
 
   setInterval(() => void flush(), FLUSH_EVERY_MS);
   setInterval(() => broadcast(statusFrame()), STATUS_EVERY_MS);
   nextFile();
-  // Strokes go a few seconds after they have faded from every page, events beyond the newest 5,000, and cursors once nobody has
-  // moved them for a while.
   setInterval(() => {
     const quiet = Date.now() - CURSOR_TTL_MS;
     for (const [id, pen] of pens) {
@@ -1008,47 +1061,53 @@ async function main() {
       pens.delete(id);
       hovering.delete(id);
     }
-    sql`
-      with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval),
-        logged as (delete from events where id <= (select max(id) from events) - 5000)
-      delete from cursors where at < clock_timestamp() - ${`${CURSOR_TTL_MS / 1000} seconds`}::interval
-    `.catch((err) => fail('delete', err));
+    prune().catch((err) => fail('delete', err));
   }, PRUNE_EVERY_MS);
 
   // Cloudflare passes the visitor's address; without it, this is a direct connection.
   const ipOf = (req: http.IncomingMessage) => String(req.headers['cf-connecting-ip'] ?? req.socket.remoteAddress ?? '');
+  // Node ends the process on a throw in a listener and on a rejection nothing handles: a request that fails here costs
+  // that request alone.
+  const answer = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const url = URL.parse(req.url ?? '/', 'http://x');
+    if (!url) return res.writeHead(400).end();
+    const ip = ipOf(req);
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-headers', 'content-type, authorization');
+    if (req.method === 'OPTIONS') return res.writeHead(204).end();
+    if (req.method === 'GET' && url.pathname === '/api/demo/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, ...info, subscribers: watching() }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/demo/stream') return openStream(req, res, ip, url.searchParams.get('since'));
+    // The clock the live files go by, which a page's own may be minutes off.
+    if (req.method === 'GET' && url.pathname === '/api/demo/live') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ now: Date.now(), every: FILE_MS, copies: copies() }));
+    }
+    const file = /^\/api\/demo\/(live|start)\/(\d{1,12})\.bin$/.exec(url.pathname);
+    if (req.method === 'GET' && file) return void sendFile(res, file[1]!, Number(file[2])).catch((err) => fail('live file', err));
+    if (req.method === 'GET' && url.pathname === '/api/demo/replay') {
+      const gzipped = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(gzipped ? { 'content-encoding': 'gzip' } : {}) });
+      const doc = latestReplay();
+      if (!gzipped) return res.end(doc.text);
+      return void doc.gz.then((body) => res.end(body), (err) => fail('replay', err));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/demo/events') return takeEvents(req, res, ip);
+    if (req.method === 'GET') return serveFile(url.pathname, res);
+    res.writeHead(404).end();
+  };
   http
     .createServer((req, res) => {
-      const url = new URL(req.url ?? '/', 'http://x');
-      const ip = ipOf(req);
-      res.setHeader('access-control-allow-origin', '*');
-      res.setHeader('access-control-allow-headers', 'content-type, authorization');
-      if (req.method === 'OPTIONS') return res.writeHead(204).end();
-      if (req.method === 'GET' && url.pathname === '/api/demo/health') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, ...info, subscribers: watching() }));
-      }
-      if (req.method === 'GET' && url.pathname === '/api/demo/stream') return openStream(req, res, ip, url.searchParams.get('since'));
-      // The clock the live files go by, which a page's own may be minutes off.
-      if (req.method === 'GET' && url.pathname === '/api/demo/live') {
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        return res.end(JSON.stringify({ now: Date.now(), every: FILE_MS, copies: copies() }));
-      }
-      const file = /^\/api\/demo\/(live|start)\/(\d{1,12})\.bin$/.exec(url.pathname);
-      if (req.method === 'GET' && file) return void sendFile(res, file[1]!, Number(file[2])).catch((err) => fail('live file', err));
-      if (req.method === 'GET' && url.pathname === '/api/demo/replay') {
-        const gzipped = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(gzipped ? { 'content-encoding': 'gzip' } : {}) });
-        const doc = latestReplay();
-        if (!gzipped) return res.end(doc.text);
-        return void doc.gz.then((body) => res.end(body), (err) => fail('replay', err));
-      }
-      if (req.method === 'POST' && url.pathname === '/api/demo/events') return void takeEvents(req, res, ip);
-      if (req.method === 'GET') return void serveFile(url.pathname, res);
-      res.writeHead(404).end();
+      answer(req, res).catch((err) => {
+        console.error('request:', err instanceof Error ? err.message : err);
+        if (!res.headersSent) res.writeHead(400);
+        res.end();
+      });
     })
     .on('upgrade', (req, socket, head) => {
-      if (new URL(req.url ?? '/', 'http://x').pathname !== '/api/demo/events') return socket.destroy();
+      if (URL.parse(req.url ?? '/', 'http://x')?.pathname !== '/api/demo/events') return socket.destroy();
       openSocket(req, socket, head, ipOf(req));
     })
     .listen(PORT, HOST, () => console.log(`http://${HOST}:${PORT} (Postgres ${info.pg}, kyber ${info.kyber})`));

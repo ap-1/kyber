@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -55,7 +56,7 @@ test('the server bundle holds kybersql from its source, beside a kybersql/dist b
   assert.ok(!chunk.code.includes(DECOY));
 });
 
-test('the bundle starts on a host that runs live queries on a standby, sends a posted cursor back, and drops what a blocked visitor sends', { skip: routed }, async () => {
+test('the bundle starts on a host that runs live queries on a standby, sends a posted cursor back, drops what a blocked visitor sends, and outlives requests that each stopped it once', { skip: routed }, async () => {
   const { proxy } = await import('../../kybersql/test/helpers.ts');
   const { postgres } = await import('../../kybersql/src/index.ts');
   const clusters = join(root, 'clusters');
@@ -186,6 +187,36 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     } finally {
       await db.end();
     }
+
+    // Requests that each stopped the server once: a body of `null`, a path `URL` can't read, as a request and as a
+    // socket's upgrade, a socket's message of `null`, and times `cursors.t` can't hold, which the next flush wrote.
+    const raw = (text: string) =>
+      new Promise<string>((resolve) => {
+        let reply = '';
+        const socket = connect(base + 2, '127.0.0.1', () => socket.write(text));
+        socket.on('data', (d) => (reply += d)).on('error', () => {}).on('close', () => resolve(reply.split('\r\n')[0]!));
+      });
+    const post = async (body: string) => (await fetch(`${url}/api/demo/events`, { method: 'POST', headers: { 'cf-connecting-ip': '203.0.113.20' }, body })).status;
+    assert.equal(await post('null'), 400);
+    assert.equal(await post('"text"'), 400);
+    assert.equal(await raw('GET //a:b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'), 'HTTP/1.1 400 Bad Request');
+    await raw('GET //a:b HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+    const ws = new WebSocket(`${url.replace('http:', 'ws:')}/api/demo/events`);
+    await new Promise((resolve) => ws.addEventListener('open', resolve));
+    ws.send('null');
+    assert.equal(await new Promise((resolve) => ws.addEventListener('close', (e) => resolve(e.code))), 1003);
+    const timed = (t: number) => [
+      { type: 'cursor_moved', data: { x: 1, y: 2, t } },
+      { type: 'clicked', data: { x: 1, y: 2, color: 'red', width: 8, t } },
+      { type: 'drag_started', data: { x: 3, y: 4, color: 'red', width: 8, t } },
+      { type: 'drag_moved', data: { x: 5, y: 6, t } },
+      { type: 'drag_ended', data: { x: 7, y: 8, t } },
+    ];
+    for (const t of [1e300, -1e300, 2 ** 63]) assert.equal(await post(JSON.stringify({ clientId: 'reloaded', events: timed(t) })), 204);
+    await new Promise((r) => setTimeout(r, 300));
+    await draw('survivor', '203.0.113.21');
+    await shows('survivor');
+    assert.equal(server.exitCode, null);
     await reader.cancel();
     // The standby was asked for each live query, and main for the one on `cursors`.
     const asked = host.seen.map((s) => s['kyber.live']).filter(Boolean);
