@@ -97,6 +97,38 @@ dict_find(const Dictionary *d, const PackedKey *k)
 }
 
 /*
+ * Posting a read set's keys, or taking them back, looks each up in a table far larger than the
+ * processor's caches, in the order of the keys, which is no order there: nearly every lookup waits for
+ * memory, twice, for its chain's head and for its slot. So the next KEYS_AHEAD keys are asked for
+ * together, and the waits overlap.
+ */
+#define KEYS_AHEAD 16
+
+#if defined(__GNUC__)
+#define ask_for(p) __builtin_prefetch(p)
+#else
+#define ask_for(p) ((void) (p))
+#endif
+
+/* The next keys of a set, from the i-th, at most KEYS_AHEAD of them, into `k`, their slots asked for: how many. */
+static int
+keys_ahead(const Dictionary *d, const KeySet *ks, uint32 i, PackedKey *k)
+{
+	int			n = (int) Min(ks->n - i, KEYS_AHEAD);
+	int			j;
+
+	for (j = 0; j < n; j++)
+	{
+		keyset_get(ks, i + j, &k[j]);
+		if (d->capacity)
+			ask_for(&d->heads[k[j].hash & (d->capacity - 1)]);
+	}
+	for (j = 0; j < n && d->capacity; j++)
+		ask_for(&d->slots[d->heads[k[j].hash & (d->capacity - 1)]]);
+	return n;
+}
+
+/*
  * Twice the slots and chains, every slot being in use. Nothing changes until both are allocated: an
  * error there, caught by a probe, leaves the dictionary as it was.
  */

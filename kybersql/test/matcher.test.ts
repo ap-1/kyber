@@ -134,6 +134,96 @@ describe("the index by value", { skip }, () => {
     }
   });
 
+  test("a rerun that reads much the rows the last one did keeps their places in the index by key, for keys of every shape", async () => {
+    // Every commit runs, and each result holds keys enough for its next read set to take the last one's places.
+    await admin.query(`alter database ${name} set kyber.delta_path = off`);
+    const keys = [
+      { name: "int", type: "int", value: (i: number) => String(i) },
+      { name: "text", type: "text", value: (i: number) => "k".repeat(i % 9) + i },
+      { name: "long text", type: "text", value: (i: number) => (i % 5 === 0 ? "long".repeat(60) : "k") + i },
+      { name: "uuid and text", type: "uuid", value: (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`, second: (i: number) => "second-" + i },
+    ];
+    let seed = 11;
+    const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), (seed >> 8) % n);
+    for (const key of keys) {
+      const table = "m_again_" + key.name.replace(/ /g, "_");
+      const pk = key.second ? "k, k2" : "k";
+      await sql.query(`create table ${table} (k ${key.type}, ${key.second ? "k2 text, " : ""}i int not null, g int not null, n int not null, primary key (${pk}))`);
+      await sql.query(`create index on ${table} (g)`);
+      const row = (i: number) => (key.second ? [key.value(i), key.second(i)] : [key.value(i)]);
+      const insert = (i: number, g: number) => sql.query(`insert into ${table} (${pk}, i, g, n) values (${row(i).map((_, at) => `$${at + 1}`)}, ${i}, ${g}, 0)`, row(i));
+      for (let i = 0; i < 300; i++) await insert(i, i % 3);
+      await sql.query(`analyze ${table}`);
+      const statements = [
+        ...[0, 0, 1, 2].map((g) => ({ text: `select ${pk}, n from ${table} where g = $1 order by ${pk}`, params: [g] })),
+        // A page in the key's own order: what its range holds is not in the index by key, and the range moves with the rows.
+        ...[0, 40].map((i) => ({ text: `select ${pk}, n from ${table} where k > $1 order by ${pk} limit 64`, params: [key.value(i)] })),
+      ];
+      const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(s.text, s.params)));
+      const agree = async (what: string) => {
+        for (let s = 0; s < statements.length; s++) {
+          await lives[s]!.sync();
+          assert.deepEqual(lives[s]!.data, [...(await sql.query(statements[s]!.text, statements[s]!.params))], `${key.name}, ${what}: ${statements[s]!.text} ${statements[s]!.params}`);
+        }
+      };
+      let next = 300;
+      for (let round = 0; round < 40; round++) {
+        const i = rand(next);
+        switch (rand(6)) {
+          case 0: await sql.query(`update ${table} set n = n + 1 where i = ${i}`); break;
+          case 1: await sql.query(`update ${table} set g = ${rand(4)} where i = ${i}`); break;
+          case 2: await sql.query(`update ${table} set k = $1 where i = ${i}`, [key.value(next++)]); break;
+          case 3: await sql.query(`delete from ${table} where i = ${i}`); break;
+          case 4: await sql.query(`update ${table} set g = ${rand(4)} where i % 11 = ${rand(11)}`); break;
+          default: await insert(next++, rand(3)); break;
+        }
+        await agree(`round ${round}`);
+      }
+      // Whatever the last read set says is watched, is: a change to any row reaches each query that shows it.
+      for (let m = 0; m < 4; m++) {
+        await sql.query(`update ${table} set n = n + 1 where i % 4 = ${m}`);
+        await agree(`every fourth row from ${m}`);
+      }
+      // And what it no longer says is not: the places of the queries that close are given back, and no change finds one.
+      const left = lives.splice(1);
+      await Promise.all(left.map((l) => l.close()));
+      statements.splice(1);
+      await sql.query(`update ${table} set n = n + 1, g = (g + 1) % 3`);
+      await agree("every row, with one query left");
+      await lives[0]!.close();
+    }
+    // A new index gives the statement another plan: the range that covered every key is gone, and the rows left in the result are watched by their keys.
+    await sql.query("create table m_replanned (k int primary key, g int not null, n int not null)");
+    await sql.query("insert into m_replanned select i, i % 30, 0 from generate_series(1, 6000) i");
+    await sql.query("analyze m_replanned");
+    const text = "select k, n from m_replanned where g = $1 and k > $2 order by k";
+    const live = await sql.as({ settings: { enable_seqscan: "off" } }).watch<{ k: number; n: number }>(text, [0, 10]);
+    await sql.query("create index on m_replanned (g, k)");
+    for (const write of ["update m_replanned set n = 1 where k = 2100", "update m_replanned set g = 1 where k = 2400", "update m_replanned set g = 1 where k = 2700"]) {
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, [...(await sql.query(text, [0, 10]))], write);
+    }
+    await live.close();
+    // An empty key has no bytes, alone in a read set or beside others.
+    await sql.query("create table m_empty (k text primary key, g int not null, n int not null)");
+    await sql.query("insert into m_empty select case when i = 0 then '' else 'k' || i end, i % 500, 0 from generate_series(0, 4999) i");
+    await sql.query("create index on m_empty (g)");
+    await sql.query("analyze m_empty");
+    const alone = "select k, n from m_empty where k = $1";
+    const beside = "select k, n from m_empty where g = $1 order by k";
+    const empties = [await sql.watch<{ k: string; n: number }>(alone, [""]), await sql.watch<{ k: string; n: number }>(beside, [0])];
+    for (const write of ["update m_empty set n = 1 where k = ''", "update m_empty set g = 1 where k = ''", "update m_empty set k = 'gone' where k = ''"]) {
+      await sql.query(write);
+      for (const [i, [text, param]] of ([[alone, ""], [beside, 0]] as const).entries()) {
+        await empties[i]!.sync();
+        assert.deepEqual(empties[i]!.data, [...(await sql.query(text, [param]))], `${write}: ${text}`);
+      }
+    }
+    await Promise.all(empties.map((l) => l.close()));
+    await admin.query(`alter database ${name} reset kyber.delta_path`);
+  });
+
   test("the index by key gives its room back once the queries that grew it close, and the query left still hears its rows", async () => {
     await sql.query("create table m_room (id int primary key, owner int not null, n int not null default 0)");
     await sql.query("create index on m_room (owner)");

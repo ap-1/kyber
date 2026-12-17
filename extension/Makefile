@@ -12,7 +12,8 @@ PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
-src/decoder.o src/decoder.bc: src/keys.h src/dictionary.h src/stabbing.h
+src/decoder.o src/decoder.bc: src/keys.h src/packed.h src/dictionary.h src/stabbing.h
+src/observer.o src/observer.bc: src/packed.h src/keypile.h
 
 # The PGXN release, kyber-<version>.zip: META.json and the sources of the commit checked out, without the crash hunt, which needs a Postgres built for it.
 EXTVERSION = $(shell sed -n "s/^default_version = '\(.*\)'/\1/p" kyber.control)

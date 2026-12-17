@@ -3113,8 +3113,8 @@ describe("the delta path", { skip }, () => {
           if (b.deltas > a.deltas) break;
           assert.ok(b.reruns > a.reruns, `${error}, maker ${maker}: it cost a run`);
         }
-        // An addition here makes 24 allocating calls, each of which failed once and cost a run.
-        assert.ok(last.reruns - first.reruns >= 20, `${error}, every step failed once: ${last.reruns - first.reruns} runs`);
+        // An addition here makes 18 allocating calls, each of which failed once and cost a run.
+        assert.ok(last.reruns - first.reruns >= 15, `${error}, every step failed once: ${last.reruns - first.reruns} runs`);
         await Promise.all([live!.close(), beside!.close()]);
       }
     } finally {

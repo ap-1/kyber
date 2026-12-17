@@ -79,6 +79,7 @@
 
 #include "kyber.h"
 #include "packed.h"
+#include "keypile.h"
 
 #define MAX_RANGES_PER_REL 256
 #define MAX_KEYS_PER_REL 20000
@@ -102,11 +103,6 @@ typedef struct Range
 	Term	   *terms;
 } Range;
 
-typedef struct KeyEntry
-{
-	char		key[KYBER_KEY_SIZE];
-} KeyEntry;
-
 typedef struct CapRel
 {
 	Oid			relid;
@@ -121,8 +117,7 @@ typedef struct CapRel
 	Oid			keytypes[INDEX_MAX_KEYS];
 	Oid			keysend[INDEX_MAX_KEYS];
 	List	   *ranges;
-	HTAB	   *keys;
-	long		nkeys;
+	KeyPile		keys;			/* of the rows its scans returned, where it is watched by key */
 	int			nscans;			/* the scans of it started in this capture, a function's body's among them */
 } CapRel;
 
@@ -357,12 +352,29 @@ coarsen(CapRel *rel)
 {
 	rel->coarse = true;
 	rel->ranges = NIL;
-	if (rel->keys)
+	if (rel->keys.data)
+		pfree(rel->keys.data);
+	if (rel->keys.pool)
+		pfree(rel->keys.pool);
+	memset(&rel->keys, 0, sizeof(KeyPile));
+}
+
+/* Every table's keys in order, each there once, and the table whole where they are too many: before anything asks what was read whole, or writes it out. */
+static void
+settle_keys(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, cap_rels)
 	{
-		hash_destroy(rel->keys);
-		rel->keys = NULL;
+		CapRel	   *rel = lfirst(lc);
+
+		if (rel->keys.settled == rel->keys.n)
+			continue;
+		pile_settle(&rel->keys, cap_run_cxt);
+		if (rel->keys.n > MAX_KEYS_PER_REL)
+			coarsen(rel);
 	}
-	rel->nkeys = 0;
 }
 
 /* A type's send and receive functions, when it has both: values travel in binary. */
@@ -423,18 +435,12 @@ kyber_append_key_part(StringInfo key, const char *hex)
 }
 
 /*
- * A key's part made straight from the value, as its type's send function and kyber_append_key_part would make it, for the types most keys are of: those two cost a function lookup, two allocations and a copy for every row a scan returns. False for any other type, and for a value to detoast.
+ * A key column's value as its type's send function would write it, for the types most keys are of: a function lookup and an allocation for every row a scan returns would cost more than all the rest of recording it. `buf` is room for a number's bytes. False for any other type, and for a value to detoast.
  */
-bool
-kyber_append_key_datum(StringInfo key, Oid send, Datum value)
+static bool
+key_bytes(Oid send, Datum value, unsigned char buf[8], const unsigned char **bytes, size_t *len)
 {
-	static const char digits[] = "0123456789abcdef";
-	unsigned char bytes[8];
-	const unsigned char *from = bytes;
-	size_t		len;
-	size_t		i;
-	char	   *to;
-
+	*bytes = buf;
 	switch (send)
 	{
 		case F_INT4SEND:
@@ -442,8 +448,8 @@ kyber_append_key_datum(StringInfo key, Oid send, Datum value)
 			{
 				uint32		v = pg_hton32((uint32) DatumGetInt32(value));
 
-				memcpy(bytes, &v, len = sizeof(v));
-				break;
+				memcpy(buf, &v, *len = sizeof(v));
+				return true;
 			}
 		case F_INT8SEND:
 		case F_TIMESTAMP_SEND:
@@ -451,36 +457,53 @@ kyber_append_key_datum(StringInfo key, Oid send, Datum value)
 			{
 				uint64		v = pg_hton64((uint64) DatumGetInt64(value));
 
-				memcpy(bytes, &v, len = sizeof(v));
-				break;
+				memcpy(buf, &v, *len = sizeof(v));
+				return true;
 			}
 		case F_INT2SEND:
 			{
 				uint16		v = pg_hton16((uint16) DatumGetInt16(value));
 
-				memcpy(bytes, &v, len = sizeof(v));
-				break;
+				memcpy(buf, &v, *len = sizeof(v));
+				return true;
 			}
 		case F_UUID_SEND:
-			from = (const unsigned char *) DatumGetPointer(value);
-			len = 16;
-			break;
+			*bytes = (const unsigned char *) DatumGetPointer(value);
+			*len = 16;
+			return true;
 		case F_TEXTSEND:
 		case F_VARCHARSEND:
 		case F_BPCHARSEND:
 			{
-				/* Sent in the client's encoding, which a key is made in the server's: the bytes as they are (binary_hex). */
+				/* Sent in the server's encoding, as binary_hex has it: the bytes as they are. */
 				struct varlena *v = (struct varlena *) DatumGetPointer(value);
 
 				if (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
 					return false;
-				from = (const unsigned char *) VARDATA_ANY(v);
-				len = VARSIZE_ANY_EXHDR(v);
-				break;
+				*bytes = (const unsigned char *) VARDATA_ANY(v);
+				*len = VARSIZE_ANY_EXHDR(v);
+				return true;
 			}
 		default:
 			return false;
 	}
+}
+
+/*
+ * A key's part made straight from the value, as its type's send function and kyber_append_key_part would make it, for the types most keys are of: those two cost a function lookup, two allocations and a copy for every row a scan returns. False for any other type, and for a value to detoast.
+ */
+bool
+kyber_append_key_datum(StringInfo key, Oid send, Datum value)
+{
+	static const char digits[] = "0123456789abcdef";
+	unsigned char buf[8];
+	const unsigned char *from;
+	size_t		len;
+	size_t		i;
+	char	   *to;
+
+	if (!key_bytes(send, value, buf, &from, &len))
+		return false;
 	kyber_append_uint(key, len * 2);
 	enlargeStringInfo(key, (int) (len * 2) + 1);
 	to = key->data + key->len;
@@ -616,15 +639,6 @@ note_rel(Relation relation, bool coarse)
 				rel->coarse = true;
 			rel->nkeyatts++;
 		}
-	}
-	if (rel->mode == 'K' && !rel->coarse)
-	{
-		HASHCTL		ctl;
-
-		ctl.keysize = KYBER_KEY_SIZE;
-		ctl.entrysize = sizeof(KeyEntry);
-		ctl.hcxt = cap_run_cxt;
-		rel->keys = hash_create("kyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	}
 	rel->coarse_by_plan = rel->coarse;
 	cap_rels = lappend(cap_rels, rel);
@@ -835,34 +849,90 @@ keys_changed(KeySource *src)
 static void
 record_key(CapRel *rel, TupleTableSlot *slot)
 {
+	uint8		shape[INDEX_MAX_KEYS];
+	unsigned char raw[PACKED_MAX];
+	int			rawlen = 0;
+	bool		fits = true;
 	int			i;
-	bool		found;
 
 	if (rel->coarse || rel->mode != 'K' || slot == NULL || TupIsNull(slot))
 		return;
-	resetStringInfo(key_buf);
 	for (i = 0; i < rel->nkeyatts; i++)
 	{
 		bool		isnull;
 		Datum		d = slot_getattr(slot, rel->keyatts[i], &isnull);
-		char	   *hex;
+		unsigned char buf[8];
+		const unsigned char *bytes;
+		size_t		len;
 
 		if (isnull)
 		{
 			coarsen(rel);
 			return;
 		}
-		if (kyber_append_key_datum(key_buf, rel->keysend[i], d))
+		if (!fits)
 			continue;
-		hex = binary_hex(rel->keysend[i], d);
-		kyber_append_key_part(key_buf, hex);
-		/* Every row a scan returns comes through here, in the capture's memory, however few its keys. */
-		pfree(hex);
+		/* One whose text would be as long as a read set's longest is the text's to fit, below: five bytes a part are its length and the colon. */
+		if (key_bytes(rel->keysend[i], d, buf, &bytes, &len) && (rawlen + len) * 2 + (i + 1) * 5 < KYBER_KEY_SIZE)
+		{
+			shape[i] = (uint8) len;
+			memcpy(raw + rawlen, bytes, len);
+			rawlen += (int) len;
+		}
+		else
+			fits = false;
 	}
-	/* A key too long to hold whole is held as its digest, which a change to it names too. */
-	key_fit(key_buf);
-	hash_search(rel->keys, key_buf->data, HASH_ENTER, &found);
-	if (!found && ++rel->nkeys > MAX_KEYS_PER_REL)
+#ifdef USE_ASSERT_CHECKING
+	/* key_bytes repeats what the send functions write: a build with assertions makes each such key by them too, and holds the two to be one. */
+	if (fits)
+	{
+		PackedKey	k;
+		unsigned char sent[PACKED_MAX];
+		bool		packed;
+
+		resetStringInfo(key_buf);
+		for (i = 0; i < rel->nkeyatts; i++)
+		{
+			bool		isnull;
+			char	   *hex = binary_hex(rel->keysend[i], slot_getattr(slot, rel->keyatts[i], &isnull));
+
+			kyber_append_key_part(key_buf, hex);
+			pfree(hex);
+		}
+		key_fit(key_buf);
+		packed = pack_key_text(key_buf->data, key_buf->len, &k);
+		Assert(packed && k.nparts == rel->nkeyatts && k.rawlen == rawlen && memcmp(k.shape, shape, k.nparts) == 0);
+		packed_raw(&k, sent);
+		Assert(memcmp(sent, raw, rawlen) == 0);
+	}
+#endif
+	if (fits)
+		pile_add(&rel->keys, shape, rel->nkeyatts, raw, rawlen, cap_run_cxt);
+	else
+	{
+		PackedKey	k;
+
+		resetStringInfo(key_buf);
+		for (i = 0; i < rel->nkeyatts; i++)
+		{
+			bool		isnull;
+			char	   *hex = binary_hex(rel->keysend[i], slot_getattr(slot, rel->keyatts[i], &isnull));
+
+			kyber_append_key_part(key_buf, hex);
+			/* Every row a scan returns can come through here, in the capture's memory, however few its keys. */
+			pfree(hex);
+		}
+		/* A key too long to hold whole is held as its digest, which a change to it names too. */
+		key_fit(key_buf);
+		if (!pack_key_text(key_buf->data, key_buf->len, &k))
+		{
+			coarsen(rel);
+			return;
+		}
+		packed_raw(&k, raw);
+		pile_add(&rel->keys, k.shape, k.nparts, raw, k.rawlen, cap_run_cxt);
+	}
+	if (rel->keys.settled > MAX_KEYS_PER_REL)
 		coarsen(rel);
 }
 
@@ -4662,6 +4732,7 @@ kyber_capture_reads_whole(void)
 {
 	ListCell   *lc;
 
+	settle_keys();
 	foreach(lc, cap_rels)
 		if (!((CapRel *) lfirst(lc))->coarse)
 			return false;
@@ -4689,18 +4760,8 @@ kyber_capture_next_run(void)
 		CapRel	   *rel = lfirst(lc);
 
 		rel->ranges = NIL;
-		rel->nkeys = 0;
-		rel->keys = NULL;
+		memset(&rel->keys, 0, sizeof(KeyPile));	/* with cap_run_cxt */
 		rel->coarse = rel->coarse_by_plan;
-		if (rel->mode == 'K' && !rel->coarse)
-		{
-			HASHCTL		ctl;
-
-			ctl.keysize = KYBER_KEY_SIZE;
-			ctl.entrysize = sizeof(KeyEntry);
-			ctl.hcxt = cap_run_cxt;
-			rel->keys = hash_create("kyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
-		}
 	}
 	foreach(lc, cap_sources)
 	{
@@ -4885,6 +4946,7 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 {
 	ListCell   *lc;
 
+	settle_keys();
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);
@@ -4929,15 +4991,7 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 				}
 			}
 		}
-		if (rel->keys)
-		{
-			HASH_SEQ_STATUS seq;
-			KeyEntry   *e;
-
-			hash_seq_init(&seq, rel->keys);
-			while ((e = hash_seq_search(&seq)) != NULL)
-				append_bytes(readset, "I", e->key);
-		}
+		pile_write(readset, &rel->keys);
 	}
 }
 
@@ -4959,6 +5013,7 @@ kyber_capture_coarse(MemoryContext cxt, const KyberHybridFilter *filters)
 	StringInfoData names;
 
 	names.data = NULL;
+	settle_keys();
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);

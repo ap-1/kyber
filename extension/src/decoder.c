@@ -187,7 +187,6 @@ typedef struct DRel
 	KeySet		keys;
 	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
 	int			nstale;			/* digests of long keys whose rows left the result, which it keeps (kyber_decoder_drop_key) */
-	List	   *pending;		/* the keys while the read set is parsed, in the parse's own memory */
 	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
 	int			sec_idx;		/* -1, or secondary joined table index (0..KYBER_DELTA_MAX_SEC-1) probed on change */
@@ -379,7 +378,7 @@ typedef struct State
 	HTAB	   *byrel;			/* the index by relation: each read set's entries, kept as it is registered and dropped */
 	HTAB	   *by_value;		/* Bucket by ValueKey */
 	Size		key_bytes;		/* the indexes by key (dictionary.h), counted as they change: no query's own */
-	MemoryContext parse_cxt;	/* a read set's keys while it is parsed, reset after */
+	MemoryContext parse_cxt;	/* a probe's read set while it is compared, reset after */
 	PackedKey	change_key;		/* the change's row key (ChangeView.key_done), packed */
 	PackedKey	learned_key;	/* a new row's key, for the delta path */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
@@ -639,8 +638,10 @@ index_keys(State *st, Watcher *w)
 {
 	ByRel	   *br = w->br;
 	KeySet	   *ks = &w->rel->keys;
-	PackedKey	k;
+	PackedKey	k[KEYS_AHEAD];
 	uint32		i;
+	int			n;
+	int			j;
 
 	if (br->dict == NULL)
 	{
@@ -650,11 +651,12 @@ index_keys(State *st, Watcher *w)
 		br->dict->cxt = cxt;
 	}
 	w->widx = dict_add_watcher(br->dict, w);
-	for (i = 0; i < ks->n; i++)
+	for (i = 0; i < ks->n; i += n)
 	{
-		keyset_get(ks, i, &k);
-		if (!key_covered(w, &k))
-			dict_post(br->dict, w->widx, &k);
+		n = keys_ahead(br->dict, ks, i, k);
+		for (j = 0; j < n; j++)
+			if (!key_covered(w, &k[j]))
+				dict_post(br->dict, w->widx, &k[j]);
 	}
 	charge_keys(st, br->dict);
 }
@@ -688,17 +690,20 @@ unindex_keys(State *st, Watcher *w)
 {
 	Dictionary *d;
 	KeySet	   *ks;
-	PackedKey	k;
+	PackedKey	k[KEYS_AHEAD];
 	uint32		i;
+	int			n;
+	int			j;
 
 	/* A watcher with no number was never posted, and may have no relation yet. */
 	if (w->widx == 0 || (d = w->br->dict) == NULL)
 		return;
 	ks = &w->rel->keys;
-	for (i = 0; i < ks->n; i++)
+	for (i = 0; i < ks->n; i += n)
 	{
-		keyset_get(ks, i, &k);
-		dict_unpost(d, w->widx, &k);
+		n = keys_ahead(d, ks, i, k);
+		for (j = 0; j < n; j++)
+			dict_unpost(d, w->widx, &k[j]);
 	}
 	dict_remove_watcher(d, w->widx);
 	w->widx = 0;
@@ -1032,18 +1037,24 @@ check_unindexed(State *st, DSub *sub)
 #endif
 
 static void
+free_sub(State *st, DSub *sub)
+{
+	unindex_sub(st, sub);
+#ifdef KYBER_FAULTS
+	if (kyber_extend_faults > 0)
+		check_unindexed(st, sub);
+#endif
+	MemoryContextDelete(sub->cxt);
+}
+
+static void
 drop_sub(State *st, int64 id)
 {
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
 
 	if (e == NULL)
 		return;
-	unindex_sub(st, e->sub);
-#ifdef KYBER_FAULTS
-	if (kyber_extend_faults > 0)
-		check_unindexed(st, e->sub);
-#endif
-	MemoryContextDelete(e->sub->cxt);
+	free_sub(st, e->sub);
 	hash_search(st->subs, &id, HASH_REMOVE, NULL);
 }
 
@@ -1161,32 +1172,6 @@ flush_terms(DRange *range, List **terms)
 	*terms = NIL;
 }
 
-/* Each table's keys, as read, into its KeySet in the subscription's memory. What they were read into is the caller's to reset. */
-static void
-sort_keys(DSub *sub, MemoryContext keys_cxt)
-{
-	ListCell   *lc;
-
-	foreach(lc, sub->rels)
-	{
-		DRel	   *rel = lfirst(lc);
-		ListCell   *kc;
-		unsigned char **keys;
-		int			n = 0;
-		MemoryContext old;
-
-		if (rel->pending == NIL)
-			continue;
-		old = MemoryContextSwitchTo(keys_cxt);
-		keys = palloc(sizeof(unsigned char *) * list_length(rel->pending));
-		foreach(kc, rel->pending)
-			keys[n++] = lfirst(kc);
-		MemoryContextSwitchTo(old);
-		rel->pending = NIL;
-		keyset_build(&rel->keys, keys, n, sub->cxt);
-	}
-}
-
 /* A read set's snapshot, its first line, `S <xmin> <xmax> <xip>,…`, of any length, since it lists every transaction in progress; *p ends past it. False for a malformed one. */
 static bool
 read_snapshot(const char **p, const char *end, Snap *snap)
@@ -1230,7 +1215,7 @@ read_snapshot(const char **p, const char *end, Snap *snap)
  * an error: the caller watches every table instead, and says why.
  */
 static const char *
-parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
+parse_readset(DSub *sub, const char *p, const char *end)
 {
 	DRel	   *rel = NULL;
 	DRange	   *range = NULL;
@@ -1328,25 +1313,12 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 					terms = lappend(terms, t);
 					break;
 				}
-			case 'I':
+			case 'K':
 				{
-					size_t		len;
-					char	   *key;
-					PackedKey	k;
-					MemoryContext old;
+					KeyBlock	b;
 
-					if (rel == NULL || sscanf(line, "I %zu", &len) < 1)
-						return "a malformed key";
-					/* The key's text and the list are the parse's; only the KeySet is the subscription's. */
-					old = MemoryContextSwitchTo(keys_cxt);
-					key = read_value(&p, end, len);
-					if (key != NULL && rel->keyed && pack_key(key, len, &k))
-						rel->pending = lappend(rel->pending, packed_copy(&k));
-					else if (key != NULL)
-						rel->coarse = true;
-					MemoryContextSwitchTo(old);
-					if (key == NULL)
-						return "a key runs past the end";
+					if (rel == NULL || !rel->keyed || rel->keys.n > 0 || !block_open(&b, line, &p, end) || !keyset_read(&rel->keys, &b, sub->cxt))
+						return "malformed keys";
 					break;
 				}
 			default:
@@ -1354,29 +1326,7 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 		}
 	}
 	flush_terms(range, &terms);
-	sort_keys(sub, keys_cxt);
 	return NULL;
-}
-
-/*
- * parse_readset, with the keys read into the parse's own memory, which is let go of after: a
- * malformed read set leaves no key behind. A parse an error stopped, which a probe catches, left its
- * lists in that memory, so they are cleared before as well as after.
- */
-static const char *
-parse_into(State *st, DSub *sub, const char *p, const char *end)
-{
-	const char *bad;
-	ListCell   *lc;
-
-	foreach(lc, sub->rels)
-		((DRel *) lfirst(lc))->pending = NIL;
-	MemoryContextReset(st->parse_cxt);
-	bad = parse_readset(sub, p, end, st->parse_cxt);
-	foreach(lc, sub->rels)
-		((DRel *) lfirst(lc))->pending = NIL;
-	MemoryContextReset(st->parse_cxt);
-	return bad;
 }
 
 /* A transaction's list of what the subtransaction `xid` reached, made if `txn` is given. */
@@ -1621,7 +1571,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = 0;
-		if (!good || parse_into(st, sub, p, end))
+		if (!good || parse_readset(sub, p, end))
 			sub->all = true;
 		else
 		{
@@ -1683,7 +1633,7 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	}
 	sub->has_text = false;
 	old = MemoryContextSwitchTo(sub->cxt);
-	if (!good || parse_into(st, sub, p, end))
+	if (!good || parse_readset(sub, p, end))
 		sub->all = true;
 	MemoryContextSwitchTo(old);
 	if (sub->calls_bodies && !sub->indexed_bodies)
@@ -1954,23 +1904,52 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 					keep = range;
 					break;
 				}
-			case 'I':
+			case 'K':
 				{
-					size_t		len;
-					char	   *key;
-					PackedKey	k;
-					ListCell   *lc;
+					KeyBlock	b;
+					StringInfoData left;	/* the keys it does not hold, as their block has them */
+					uint32		nleft = 0;
+					const char *shape;
+					uint32		i;
 
-					if (sscanf(line, "I %zu", &len) < 1 || (key = read_value(&p, end, len)) == NULL)
+					keep = false;
+					if (!block_open(&b, line, &p, end))
 					{
 						bad = true;
 						break;
 					}
-					keep = !whole;
-					if (keep && pack_key(key, len, &k))
-						foreach(lc, holders)
-							if (keyset_has(&((DRel *) lfirst(lc))->keys, &k))
-								keep = false;
+					if (whole)
+						break;
+					initStringInfo(&left);
+					for (i = 0; i < b.n && !bad; i++)
+					{
+						const char *from = b.at;
+						PackedKey	k;
+						bool		held = false;
+						ListCell   *lc;
+
+						if (!block_next(&b, &k))
+							bad = true;
+						else
+							foreach(lc, holders)
+								held |= keyset_has(&((DRel *) lfirst(lc))->keys, &k);
+						if (bad || held)
+							continue;
+						appendBinaryStringInfo(&left, from, (int) (b.at - from));
+						nleft++;
+					}
+					if (bad || nleft == 0)
+						break;
+					if (head != NULL)
+						appendBinaryStringInfo(&out, head, headlen);
+					head = NULL;
+					/* The block's own line, with fewer keys. */
+					appendStringInfo(&out, "K %u", nleft);
+					shape = strchr(line + 2, ' ');
+					appendBinaryStringInfo(&out, shape, (int) (strrchr(line, ' ') - shape));
+					appendStringInfo(&out, " %d\n", left.len);
+					appendBinaryStringInfo(&out, left.data, left.len);
+					appendStringInfoChar(&out, '\n');
 					break;
 				}
 			default:
@@ -3393,7 +3372,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
-	st->parse_cxt = AllocSetContextCreate(ctx->context, "kyber read set keys", ALLOCSET_SMALL_SIZES);
+	st->parse_cxt = AllocSetContextCreate(ctx->context, "kyber read set parse", ALLOCSET_SMALL_SIZES);
 	draw_key_seed();
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);

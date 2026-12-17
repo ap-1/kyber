@@ -364,112 +364,168 @@ keyset_remove(KeySet *ks, const PackedKey *k, MemoryContext cxt)
 	return true;
 }
 
-static int
-packed_ptr_cmp(const void *a, const void *b)
+/*
+ * A read set's keys of one table as the observer writes them (pile_write), while they are read: what
+ * is left of them, in hex.
+ */
+typedef struct KeyBlock
 {
-	const unsigned char *x = *(const unsigned char *const *) a;
-	const unsigned char *y = *(const unsigned char *const *) b;
-	uint16		xl,
-				yl;
+	uint32		n;
+	int			nshape;			/* -1: each key its packed length in two bytes, and its packed bytes */
+	uint8		shape[INDEX_MAX_KEYS];
+	int32		width;			/* the shape's bytes */
+	const char *at;
+	const char *end;
+} KeyBlock;
 
-	memcpy(&xl, x, sizeof(xl));
-	memcpy(&yl, y, sizeof(yl));
-	return packed_cmp(x + sizeof(xl), xl, y + sizeof(yl), yl);
+static bool
+block_bytes(KeyBlock *b, unsigned char *out, Size n)
+{
+	const unsigned char *p = (const unsigned char *) b->at;
+	uint8		bad = 0;
+	Size		i;
+
+	if ((Size) (b->end - b->at) < n * 2)
+		return false;
+	for (i = 0; i < n; i++)
+	{
+		uint8		hi = hex_digit[p[i * 2]];
+		uint8		lo = hex_digit[p[i * 2 + 1]];
+
+		bad |= (hi == 0) | (lo == 0);
+		out[i] = (unsigned char) (((hi - 1) << 4) | ((lo - 1) & 15));
+	}
+	b->at += n * 2;
+	return !bad;
 }
 
-/*
- * A read set's keys, from the packed keys its parse read: each a length in two bytes and the packed
- * key, in a context the caller resets. Sorted, each once, in the subscription's context.
- */
-static void
-keyset_build(KeySet *out, unsigned char **keys, int n, MemoryContext cxt)
+/* Opens the block whose first line is `line`, its keys at *p, which moves past them: false for a malformed one. */
+static bool
+block_open(KeyBlock *b, const char *line, const char **p, const char *end)
 {
-	PackedKey	pk;
-	PackedKey  *k = &pk;
-	KeySet		b = {0};
-	KeySet	   *ks = &b;
-	int			kept = 0;
-	int			i;
-	bool		fixed = true;
+	const char *s = line + 1;
+	char	   *to;
+	unsigned long len;
 
-	/* Empty until the set is whole: an error in an allocation, caught by a probe, leaves an empty set. */
-	memset(out, 0, sizeof(KeySet));
-	if (n == 0)
-		return;
-	qsort(keys, n, sizeof(unsigned char *), packed_ptr_cmp);
-	for (i = 0; i < n; i++)
-		if (kept == 0 || packed_ptr_cmp(&keys[kept - 1], &keys[i]) != 0)
-			keys[kept++] = keys[i];
-	/* One shape for all, or none. */
-	for (i = 0; i < kept && fixed; i++)
+	memset(b, 0, sizeof(KeyBlock));
+	b->n = (uint32) strtoul(s, &to, 10);
+	if (to == s || *to++ != ' ' || b->n == 0)
+		return false;
+	if (*to == '-')
 	{
-		uint16		l;
-
-		memcpy(&l, keys[i], sizeof(l));
-		memcpy(k->bytes, keys[i] + sizeof(l), l);
-		k->len = l;
-		packed_shape(k);
-		if (i == 0)
-		{
-			ks->nshape = (uint8) k->nparts;
-			memcpy(ks->shape, k->shape, ks->nshape);
-			ks->width = k->rawlen;
-		}
-		else
-			fixed = k->nparts == ks->nshape && memcmp(k->shape, ks->shape, ks->nshape) == 0;
+		b->nshape = -1;
+		to++;
 	}
-	ks->room = kept;
-	if (fixed)
-	{
-		ks->data = MemoryContextAllocHuge(cxt, (Size) Max(ks->width, 1) * kept);
-		for (i = 0; i < kept; i++)
+	else
+		for (;;)
 		{
-			uint16		l;
+			unsigned long part;
 
-			memcpy(&l, keys[i], sizeof(l));
-			memcpy(k->bytes, keys[i] + sizeof(l), l);
-			k->len = l;
-			packed_shape(k);
-			packed_raw(k, (unsigned char *) ks->data + (Size) i * ks->width);
+			s = to;
+			part = strtoul(s, &to, 10);
+			if (to == s || part > PG_UINT8_MAX || b->nshape == INDEX_MAX_KEYS)
+				return false;
+			b->shape[b->nshape++] = (uint8) part;
+			b->width += (int32) part;
+			if (*to != ',')
+				break;
+			to++;
+		}
+	/* Keys of no bytes are all one key, and a set holds a key once: the count is not taken for the room to make. */
+	if (b->width + b->nshape > PACKED_MAX || (b->nshape >= 0 && b->width == 0 && b->n > 1) || *to++ != ' ')
+		return false;
+	s = to;
+	len = strtoul(s, &to, 10);
+	if (to == s || len > (Size) (end - *p) || (b->nshape >= 0 && len != (unsigned long) b->n * b->width * 2))
+		return false;
+	b->at = *p;
+	b->end = *p += len;
+	if (*p < end && **p == '\n')
+		(*p)++;
+	return true;
+}
+
+/* A block's next key, without its hash, for as many as it has: false for a malformed one. */
+static bool
+block_next(KeyBlock *b, PackedKey *k)
+{
+	if (b->nshape >= 0)
+	{
+		int			i;
+
+		k->len = 0;
+		for (i = 0; i < b->nshape; i++)
+		{
+			k->bytes[k->len++] = b->shape[i];
+			if (!block_bytes(b, k->bytes + k->len, b->shape[i]))
+				return false;
+			k->len += b->shape[i];
 		}
 	}
 	else
 	{
-		uint32		total = 0;
+		unsigned char two[sizeof(uint16)];
+		uint16		l;
+		int			i;
+		int			parts = 0;
 
-		ks->width = -1;
-		ks->nshape = 0;
-		for (i = 0; i < kept; i++)
+		if (!block_bytes(b, two, sizeof(two)))
+			return false;
+		memcpy(&l, two, sizeof(l));
+		if (l == 0 || l > PACKED_MAX || !block_bytes(b, k->bytes, l))
+			return false;
+		for (i = 0; i < l && parts < INDEX_MAX_KEYS; parts++)
+			i += 1 + k->bytes[i];
+		if (i != l)
+			return false;
+		k->len = l;
+	}
+	packed_shape(k);
+	return true;
+}
+
+/* A read set's keys, from the block they were written in: false for a malformed one, or one out of order. In the subscription's context. */
+static bool
+keyset_read(KeySet *out, KeyBlock *b, MemoryContext cxt)
+{
+	KeySet		ks = {0};
+	uint32		i;
+
+	ks.n = ks.room = b->n;
+	if (b->nshape >= 0)
+	{
+		ks.width = b->width;
+		ks.nshape = (uint8) b->nshape;
+		memcpy(ks.shape, b->shape, b->nshape);
+		ks.data = MemoryContextAllocHuge(cxt, (Size) Max(ks.width, 1) * ks.n);
+		if (!block_bytes(b, (unsigned char *) ks.data, (Size) ks.width * ks.n))
+			return false;
+		for (i = 1; i < ks.n; i++)
+			if (memcmp(keyset_fixed_at(&ks, i - 1), keyset_fixed_at(&ks, i), ks.width) >= 0)
+				return false;
+	}
+	else
+	{
+		PackedKey	k;
+
+		ks.width = -1;
+		ks.size = (uint32) ((b->end - b->at) / 2);
+		/* A key takes three bytes at least: no more is allocated than the block has. */
+		if (ks.size / 3 < ks.n)
+			return false;
+		ks.data = MemoryContextAllocHuge(cxt, sizeof(uint32) * ks.n);
+		ks.pool = MemoryContextAllocHuge(cxt, ks.size);
+		for (i = 0; i < ks.n; i++)
 		{
-			uint16		l;
+			int			len;
+			const unsigned char *last = i ? keyset_var_at(&ks, i - 1, &len) : NULL;
 
-			memcpy(&l, keys[i], sizeof(l));
-			total += sizeof(l) + l;
-		}
-		ks->data = MemoryContextAllocHuge(cxt, sizeof(uint32) * kept);
-		ks->pool = MemoryContextAllocHuge(cxt, total);
-		ks->size = total;
-		for (i = 0; i < kept; i++)
-		{
-			uint16		l;
-
-			memcpy(&l, keys[i], sizeof(l));
-			((uint32 *) ks->data)[i] = keyset_pool_add(ks, keys[i] + sizeof(l), l, cxt);
+			if (!block_next(b, &k) || (last && packed_cmp(last, len, k.bytes, k.len) >= 0))
+				return false;
+			((uint32 *) ks.data)[i] = keyset_pool_add(&ks, k.bytes, k.len, cxt);
 		}
 	}
-	ks->n = kept;
-	*out = b;
+	/* Whole, or not there: an error in an allocation, caught by a probe, leaves an empty set. */
+	*out = ks;
+	return b->at == b->end;
 }
-
-/* A key as a parse keeps it until keyset_build: its packed length in two bytes, then the key. */
-static unsigned char *
-packed_copy(const PackedKey *k)
-{
-	uint16		l = (uint16) k->len;
-	unsigned char *out = palloc(sizeof(l) + k->len);
-
-	memcpy(out, &l, sizeof(l));
-	memcpy(out + sizeof(l), k->bytes, k->len);
-	return out;
-}
-
