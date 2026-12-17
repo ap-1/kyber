@@ -151,7 +151,7 @@ Live queries work without preloading. Adding `shared_preload_libraries = 'kyber'
 
 ## Upgrades and DROP DATABASE
 
-Because the worker's logical replication slot is temporary, a stopped server holds no slot. To upgrade Kyber, install the new files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database. For major Postgres upgrades, install Kyber for the target version and run `pg_upgrade` as usual.
+Because the worker's logical replication slot is temporary, a stopped server holds no slot. To upgrade Kyber, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. Upgrading from `v0.1.x` to `v0.2.0`? Remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards first — only test builds expose them in `v0.2.0`. For major Postgres upgrades, install Kyber for the target version and run `pg_upgrade` as usual.
 
 Without preloading, `DROP DATABASE` fails while a worker holds its slot even with `WITH (FORCE)`. Disallow connections first so the worker exits, then drop:
 

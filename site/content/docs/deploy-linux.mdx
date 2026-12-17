@@ -12,12 +12,12 @@ Choose the package format that matches your Postgres installation:
 
 ```sh tab="Debian / Ubuntu (.deb)"
 # PGDG Postgres 14-19 on Debian 12/13 or Ubuntu 22.04/24.04 (amd64 or arm64)
-curl -fsSLO https://github.com/reylosql/kyber/releases/download/v0.1.2/postgresql-18-kyber_0.1.2-1_amd64.deb
-sudo apt install ./postgresql-18-kyber_0.1.2-1_amd64.deb
+curl -fsSLO https://github.com/reylosql/kyber/releases/download/v0.2.0/postgresql-18-kyber_0.2.0-1_amd64.deb
+sudo apt install ./postgresql-18-kyber_0.2.0-1_amd64.deb
 ```
 
 ```sh tab="PGXN"
-# 0.1.2 is published with testing status on PGXN
+# 0.2.0 is published with testing status on PGXN
 pgxn install --testing kyber
 ```
 
@@ -38,7 +38,7 @@ make -C extension PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
 make -C extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
 ```
 
-Browse all `.deb` architectures and Postgres major versions on the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2). When compiling from source for more than one Postgres major version in the same checkout, run `make -C extension clean PG_CONFIG=...` between builds.
+Browse all `.deb` architectures and Postgres major versions on the [v0.2.0 release](https://github.com/reylosql/kyber/releases/tag/v0.2.0). When compiling from source for more than one Postgres major version in the same checkout, run `make -C extension clean PG_CONFIG=...` between builds.
 
 To build a PGDG Debian source package (`.dsc`) for an internal APT repository (requires `dpkg-dev`, `debhelper`, and `postgresql-server-dev-all`):
 
@@ -81,7 +81,7 @@ Check the installed extension version:
 sudo -u postgres psql -d app -c "SELECT kyber.version()"
 ```
 
-A fresh install returns `0.1.2`. To inspect the database worker's live status JSON:
+A fresh install returns `0.2.0`. To inspect the database worker's live status JSON:
 
 ```sh
 sudo -u postgres psql -d app -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
@@ -95,7 +95,7 @@ Because Kyber's logical replication slot is temporary, a stopped server holds no
 
 ### Kyber upgrades
 
-Install the new `.deb`, PGXN release, or source build. Restart Postgres (even without preloading) so the worker and every session load the new library, then update the extension in each database:
+If upgrading from `v0.1.x` to `v0.2.0`, remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards first — release builds no longer expose them. Then install the new `.deb`, PGXN release, or source build, restart Postgres (even without preloading) so the worker and every session load the new library, and update the extension in each database:
 
 ```sh
 sudo systemctl restart postgresql

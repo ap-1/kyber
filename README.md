@@ -52,15 +52,15 @@ export DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
 npm install kybersql
 ```
 
-Multi-arch images (`amd64` and `arm64`) cover Postgres 14 through 19 (`ghcr.io/reylosql/kyber:<major>` and `<major>-0.1.2`; CloudNativePG ImageVolume images are at `ghcr.io/reylosql/kyber-cnpg:18-0.1.2` and `:19-0.1.2`). Each sets `wal_level = logical` on Postgres 14–18 and creates the extension on first start.
+Multi-arch images (`amd64` and `arm64`) cover Postgres 14 through 19 (`ghcr.io/reylosql/kyber:<major>` and `<major>-0.2.0`; CloudNativePG ImageVolume images are at `ghcr.io/reylosql/kyber-cnpg:18-0.2.0` and `:19-0.2.0`). Each sets `wal_level = logical` on Postgres 14–18 and creates the extension on first start.
 
 ### Existing Postgres 14–19 server
 
-Install the extension with a `.deb` package from the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2), PGXN, or a source build:
+Install the extension with a `.deb` package from the [v0.2.0 release](https://github.com/reylosql/kyber/releases/tag/v0.2.0), PGXN, or a source build:
 
 ```sh
 # Debian / Ubuntu (PGDG Postgres 14–19, amd64 and arm64)
-sudo apt install ./postgresql-18-kyber_0.1.2-1_amd64.deb
+sudo apt install ./postgresql-18-kyber_0.2.0-1_amd64.deb
 
 # Or PGXN (testing status)
 pgxn install --testing kyber
@@ -76,7 +76,7 @@ ALTER SYSTEM SET wal_level = logical; -- Postgres 14–18 only, then restart Pos
 CREATE EXTENSION kyber;
 ```
 
-To upgrade an existing installation, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. On CloudNativePG, update the `Cluster` extension image (`ghcr.io/reylosql/kyber-cnpg:18-0.1.2` or `:19-0.1.2`), wait for the pods to roll, and then update the `Database` extension version.
+To upgrade an existing installation, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. Upgrading from `v0.1.x` to `v0.2.0`? Remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards first — release builds no longer expose them. On CloudNativePG, update the `Cluster` extension image (`ghcr.io/reylosql/kyber-cnpg:18-0.2.0` or `:19-0.2.0`), wait for the pods to roll, and then update the `Database` extension version.
 
 ## TypeScript driver
 

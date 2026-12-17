@@ -16,7 +16,7 @@ docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_leve
 
 ## Image tags and defaults
 
-Tags `14` through `19` track each Postgres major (plus pinned tags like `18-0.1.2`) at `ghcr.io/reylosql/kyber`. Beyond Kyber, each image matches the official `postgres` image:
+Tags `14` through `19` track each Postgres major (plus pinned tags like `18-0.2.0`) at `ghcr.io/reylosql/kyber`. Beyond Kyber, each image matches the official `postgres` image:
 
 - Runs `CREATE EXTENSION IF NOT EXISTS kyber` in `POSTGRES_DB` during first boot via `/docker-entrypoint-initdb.d/10-kyber.sh`.
 - Sets `wal_level = logical` in `postgresql.conf.sample` on Postgres 14 through 18 (Postgres 19 enables logical WAL automatically).
@@ -31,7 +31,7 @@ Pin a release tag, mount a named volume, add a healthcheck, and pass production 
 ```yaml title="compose.yaml"
 services:
   postgres:
-    image: ghcr.io/reylosql/kyber:18-0.1.2
+    image: ghcr.io/reylosql/kyber:18-0.2.0
     restart: unless-stopped
     environment:
       POSTGRES_DB: app
@@ -120,8 +120,9 @@ Pass `--build-arg PG_TAG=19rc2` as well when building against a pre-release Post
 
 Kyber's logical replication slot is temporary, so stopping the container leaves no slot behind. To upgrade Kyber within the same Postgres major version:
 
-1. Update the image tag in `compose.yaml` and pull the new image.
-2. Recreate the container (restarting Postgres even without preloading) so the worker and every session load the new library.
-3. Run `ALTER EXTENSION kyber UPDATE;` as a superuser in each database with Kyber installed.
+1. If upgrading from `v0.1.x` to `v0.2.0`, remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards (only test builds expose them in `v0.2.0`).
+2. Update the image tag in `compose.yaml` and pull the new image.
+3. Recreate the container (restarting Postgres even without preloading) so the worker and every session load the new library.
+4. Run `ALTER EXTENSION kyber UPDATE;` as a superuser in each database with Kyber installed.
 
 Major Postgres upgrades (`17` to `18`) follow standard `pg_dump` or `pg_upgrade` steps with no slot cleanup.

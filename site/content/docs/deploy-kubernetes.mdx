@@ -4,7 +4,7 @@ description: Deploy Kyber on Kubernetes with CloudNativePG ImageVolume extension
 ---
 
 
-Kyber publishes multi-arch CloudNativePG `ImageVolume` extension images (`ghcr.io/reylosql/kyber-cnpg:18-0.1.2` and `:19-0.1.2`) for Postgres 18 and 19, alongside standard Postgres container images for older versions or clusters without `ImageVolume`.
+Kyber publishes multi-arch CloudNativePG `ImageVolume` extension images (`ghcr.io/reylosql/kyber-cnpg:18-0.2.0` and `:19-0.2.0`) for Postgres 18 and 19, alongside standard Postgres container images for older versions or clusters without `ImageVolume`.
 
 ## CloudNativePG with ImageVolume
 
@@ -26,10 +26,10 @@ spec:
     extensions:
       - name: kyber
         image:
-          reference: ghcr.io/reylosql/kyber-cnpg:18-0.1.2
+          reference: ghcr.io/reylosql/kyber-cnpg:18-0.2.0
 ```
 
-Prebuilt `ghcr.io/reylosql/kyber-cnpg:<major>` and `<major>-0.1.2` images ship on GHCR for Postgres 18 and 19 (`amd64` and `arm64`). Built against Debian 12 PGDG headers, one image per Postgres major runs on both `bookworm` and `trixie` operand images. To build your own image instead:
+Prebuilt `ghcr.io/reylosql/kyber-cnpg:<major>` and `<major>-0.2.0` images ship on GHCR for Postgres 18 and 19 (`amd64` and `arm64`). Built against Debian 12 PGDG headers, one image per Postgres major runs on both `bookworm` and `trixie` operand images. To build your own image instead:
 
 ```sh
 docker build -f packaging/cnpg/Dockerfile \
@@ -53,15 +53,16 @@ spec:
     name: app-db
   extensions:
     - name: kyber
-      version: "0.1.2"
+      version: "0.2.0"
 ```
 
 ## Upgrades
 
 To upgrade Kyber on a CloudNativePG `ImageVolume` cluster (even without preloading):
 
-1. Update the extension image reference in the `Cluster` manifest (for example, to `ghcr.io/reylosql/kyber-cnpg:18-0.1.2` or `:19-0.1.2`) and wait for CloudNativePG to roll every primary and standby pod onto the new image.
-2. Update `spec.extensions[].version` in each `Database` resource (or run `ALTER EXTENSION kyber UPDATE` in each database).
+1. If upgrading from `v0.1.x` to `v0.2.0`, remove `kyber.delta_probation` from `spec.postgresql.parameters` and `probation_passes` / `probation_failures` from dashboards (release builds no longer expose them).
+2. Update the extension image reference in the `Cluster` manifest (for example, to `ghcr.io/reylosql/kyber-cnpg:18-0.2.0` or `:19-0.2.0`) and wait for CloudNativePG to roll every primary and standby pod onto the new image.
+3. Update `spec.extensions[].version` in each `Database` resource (or run `ALTER EXTENSION kyber UPDATE` in each database).
 
 ## Preloading
 
@@ -109,12 +110,12 @@ Without `ImageVolume` (or on Postgres 14–17), build a custom operand image or 
 
 ### Custom CloudNativePG operand image
 
-Extend the CloudNativePG operand image by installing the matching `.deb` package from the [v0.1.2 release](https://github.com/reylosql/kyber/releases/tag/v0.1.2) and returning to the `postgres` UID (`26`):
+Extend the CloudNativePG operand image by installing the matching `.deb` package from the [v0.2.0 release](https://github.com/reylosql/kyber/releases/tag/v0.2.0) and returning to the `postgres` UID (`26`):
 
 ```dockerfile title="Dockerfile.cnpg"
 FROM ghcr.io/cloudnative-pg/postgresql:17
 USER root
-ADD https://github.com/reylosql/kyber/releases/download/v0.1.2/postgresql-17-kyber_0.1.2-1_amd64.deb /tmp/kyber.deb
+ADD https://github.com/reylosql/kyber/releases/download/v0.2.0/postgresql-17-kyber_0.2.0-1_amd64.deb /tmp/kyber.deb
 RUN apt-get update \
     && apt-get install -y --no-install-recommends /tmp/kyber.deb \
     && rm -rf /tmp/kyber.deb /var/lib/apt/lists/*
@@ -125,7 +126,7 @@ Reference the resulting image in `spec.imageName` and omit `spec.postgresql.exte
 
 ### Standalone StatefulSet
 
-Run the official `ghcr.io/reylosql/kyber:18-0.1.2` image directly in a `StatefulSet` backed by a `PersistentVolumeClaim`:
+Run the official `ghcr.io/reylosql/kyber:18-0.2.0` image directly in a `StatefulSet` backed by a `PersistentVolumeClaim`:
 
 ```yaml title="statefulset.yaml"
 apiVersion: apps/v1
@@ -145,7 +146,7 @@ spec:
     spec:
       containers:
         - name: postgres
-          image: ghcr.io/reylosql/kyber:18-0.1.2
+          image: ghcr.io/reylosql/kyber:18-0.2.0
           ports:
             - containerPort: 5432
           env:

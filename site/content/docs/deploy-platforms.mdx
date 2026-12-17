@@ -8,14 +8,14 @@ Any platform that runs custom Docker images with a persistent disk can host Kybe
 
 ## Fly.io
 
-Run `ghcr.io/reylosql/kyber:18-0.1.2` as a private Fly Machines app backed by a Fly Volume. Leaving `[http_service]` and `[[services]]` out keeps Postgres off the public internet, reachable from your other Fly apps over 6PN private networking:
+Run `ghcr.io/reylosql/kyber:18-0.2.0` as a private Fly Machines app backed by a Fly Volume. Leaving `[http_service]` and `[[services]]` out keeps Postgres off the public internet, reachable from your other Fly apps over 6PN private networking:
 
 ```toml title="fly.toml"
 app = "my-kyber-db"
 primary_region = "iad"
 
 [build]
-  image = "ghcr.io/reylosql/kyber:18-0.1.2"
+  image = "ghcr.io/reylosql/kyber:18-0.2.0"
 
 [env]
   POSTGRES_DB = "app"
@@ -49,11 +49,11 @@ postgres://postgres:<password>@my-kyber-db.internal:5432/app
 
 ## Railway
 
-Add a **Docker Image** service in your Railway project pointing at `ghcr.io/reylosql/kyber:18-0.1.2` and attach a volume:
+Add a **Docker Image** service in your Railway project pointing at `ghcr.io/reylosql/kyber:18-0.2.0` and attach a volume:
 
 | Setting | Value |
 | --- | --- |
-| Source image | `ghcr.io/reylosql/kyber:18-0.1.2` |
+| Source image | `ghcr.io/reylosql/kyber:18-0.2.0` |
 | Volume mount path | `/var/lib/postgresql` (`PG 14–17`: `/var/lib/postgresql/data`) |
 | Variables | `POSTGRES_PASSWORD` (required), plus optional `POSTGRES_DB` and `POSTGRES_USER` |
 | Public networking | Off — connect inside the project via `${{kyber-db.RAILWAY_PRIVATE_DOMAIN}}` |
@@ -73,7 +73,7 @@ Create a **Private Service** using an existing image so port `5432` stays inside
 | Setting | Value |
 | --- | --- |
 | Service type | Private Service (Existing Image) |
-| Image URL | `ghcr.io/reylosql/kyber:18-0.1.2` |
+| Image URL | `ghcr.io/reylosql/kyber:18-0.2.0` |
 | Persistent disk mount | `/var/lib/postgresql` (`PG 14–17`: `/var/lib/postgresql/data`) |
 | Environment variables | `POSTGRES_PASSWORD`, plus optional `POSTGRES_DB` |
 | Connection URL | `postgres://postgres:<password>@<service-name>:5432/postgres` |

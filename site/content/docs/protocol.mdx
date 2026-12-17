@@ -4,7 +4,7 @@ description: SQL functions, channels, leases, epochs, row edit bodies, FNV-1a di
 ---
 
 
-A live query is a sequence of plain SQL function calls over an ordinary Postgres connection, so any language with a Postgres driver can build a Kyber client without a separate transport or proxy. Start a subscription and read its initial result directly in `psql`:
+A live query is a sequence of plain SQL function calls over an ordinary Postgres connection, so any language with a Postgres driver can build a Kyber client without a separate transport or proxy. This reference targets Kyber `0.2.0`. Start a subscription and read its initial result directly in `psql`:
 
 ```sql
 select * from kyber.subscribe(
