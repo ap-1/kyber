@@ -1,6 +1,7 @@
 /* Shared stylesheet from Darjeeling (synced from ~/Documents/docs-kit). Below it, only Kyber's
-   restrained neutral palette, deep Mace Windu violet accent, and brand wordmark overline. */
-@import './fonts.css';
+   restrained neutral palette, deep Mace Windu violet accent, and brand wordmark overline.
+   Font faces live in `./fonts.css`, linked directly from `app/root.tsx` so `vite dev` hydration
+   never tears down and re-declares `@font-face` rules. */
 @import 'darjeeling/style.css';
 
 .driver-tabs [role='tablist'] {

@@ -6,8 +6,10 @@ import type { Route } from 'darjeeling/route';
 import type { ReactNode } from 'react';
 import geistLatin from '../assets/fonts/geist-latin.woff2?url';
 import geistMonoLatin from '../assets/fonts/geist-mono-latin.woff2?url';
+import fontsCss from './fonts.css?url';
 
 export const links: Route.LinksFunction = () => [
+  { rel: 'stylesheet', href: fontsCss },
   ...[geistLatin, geistMonoLatin].map((href) => ({
     rel: 'preload',
     href,

@@ -120,6 +120,7 @@
   font-weight: 600;
   letter-spacing: -0.028em;
   line-height: 1.15;
+  text-wrap: balance;
   color: var(--color-fd-headings);
 }
 
@@ -127,6 +128,7 @@
   margin: 0.75rem 0 0;
   font-size: 1rem;
   line-height: 1.6;
+  text-wrap: pretty;
   color: var(--color-fd-muted-foreground);
 }
 
@@ -193,6 +195,7 @@
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.35;
+  text-wrap: balance;
   color: var(--color-fd-headings);
   transition: color 140ms;
 }
@@ -204,6 +207,7 @@
 .kb-blog-row-desc {
   font-size: 0.875rem;
   line-height: 1.55;
+  text-wrap: pretty;
   color: var(--color-fd-muted-foreground);
 }
 
@@ -249,6 +253,10 @@
   text-decoration: underline;
   text-decoration-color: color-mix(in oklab, var(--color-fd-primary) 55%, transparent);
   text-underline-offset: 3px;
+}
+
+.kb-blog-article :is(h2, h3) {
+  text-wrap: balance;
 }
 
 .kb-blog-post-head {
