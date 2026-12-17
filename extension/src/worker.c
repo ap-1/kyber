@@ -4267,6 +4267,8 @@ static bool ring_types_bodies = false;
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
+	/* A composite type's attributes are a relation's, which a plan's verdict read: whatever a cache forgot, the verdict asks again. */
+	kyber_verdicts_moved();
 	/* Emptying the caches changes no catalog: what changed one came as its own message. */
 	if (emptying_caches)
 		return;
@@ -4291,6 +4293,8 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 	int			i;
 	uint64		name_key = watch_key(RELNAMENSP, hashvalue);
 
+	/* A cast, a function's language, a type: what a plan's verdict read and no plan depends on. */
+	kyber_verdicts_moved();
 	if (emptying_caches)
 		return;
 	/*
@@ -8451,7 +8455,7 @@ rows_noop(DestReceiver *self)
 }
 
 /*
- * Whether planning this statement could fold a function's result into the plan: a function of the database's own that says it is IMMUTABLE, which the planner calls once and replaces by what it returned. One that reads a setting makes a plan made for one identity answer for another (keep_types), and one whose body holds a table's row type leaves no plan that names it (kyber_capture_note_bodies). Nothing shows that the planner did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in.
+ * Whether planning this statement could fold a function's result into the plan: a function of the database's own that says it is IMMUTABLE, which the planner calls once and replaces by what it returned. One that reads a setting makes a plan made for one identity answer for another (keep_types), and one whose body holds a table's row type leaves no plan that names it (kyber_capture_note_bodies). Nothing shows that the planner did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in. A literal of a type whose values run the database's code as they are made counts as well (`'(y,1)'::pair`, where an attribute is of a domain): the parser ran the check, the planner can fold the literal away and leave no node of its type (`('(y,1)'::pair).n`), and whichever query's turn parses the statement again runs the check again. With a plan to each identity, that turn is one of its own.
  */
 typedef struct FoldCheck
 {
@@ -8553,6 +8557,9 @@ fold_walker(Node *node, void *context)
 	if (node == NULL)
 		return false;
 	if (check_functions_in_node(node, function_folds, context))
+		return true;
+	/* A literal of a type whose values run the database's code as they are made (kyber_type_runs_own) ran it as the statement was parsed, and the planner may leave no node of its type. */
+	if (IsA(node, Const) && !((Const *) node)->constisnull && ((Const *) node)->consttype >= FirstNormalObjectId && kyber_type_runs_own(((Const *) node)->consttype))
 		return true;
 	if (IsA(node, Query))
 		return query_tree_walker((Query *) node, fold_walker, context, 0);
@@ -15307,24 +15314,6 @@ force_rescan(PlanState *ps, void *context)
 	return false;
 }
 
-/*
- * Whether reading a parameter of this type runs nothing but the type's input function: a domain's check can call anything, and a composite's or range's fields can be of a domain.
- */
-static bool
-parameter_runs_no_check(Oid type)
-{
-	char		typtype;
-
-	if (type < FirstNormalObjectId)
-		return true;
-	typtype = get_typtype(type);
-	if (typtype == TYPTYPE_ENUM)
-		return true;
-	if (typtype != TYPTYPE_BASE)
-		return false;
-	return !OidIsValid(get_element_type(type)) || parameter_runs_no_check(get_element_type(type));
-}
-
 /* Whether the plan cache gives its generic plan to every run now, as choose_custom_plan says under this plan_cache_mode, whatever the values. */
 static bool
 generic_plan_chosen(CachedPlanSource *ps, int mode)
@@ -15410,8 +15399,9 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		cplan = verified && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
+		/* A parameter's value is read in its query's turn, by its type's input, and by whatever that runs. */
 		for (i = 0; i < first->nptypes && can_share; i++)
-			can_share = parameter_runs_no_check(first->ptypes[i]);
+			can_share = !kyber_type_runs_own(first->ptypes[i]);
 		if (!can_share)
 		{
 			if (verified)
@@ -16683,7 +16673,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		}
 		can_share = kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < q->nptypes && can_share; i++)
-			can_share = parameter_runs_no_check(q->ptypes[i]);
+			can_share = !kyber_type_runs_own(q->ptypes[i]);
 		/* A plan that calls a function of the database's own, or a domain's check, a parameter's among them, serves q's keys alone, in this subtransaction of q's (on a standby, at this nest level of q's): the others probe in their own turns. */
 		alone = !can_share && kyber_plan_probes_alone(stmt);
 		if (!can_share && !alone)

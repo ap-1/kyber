@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, restartWorker, sameAsRun } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, restartWorker, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -679,6 +679,272 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
     });
 
+    // Code of the database's own that Postgres's own functions run for a value's type, with no node of the plan to name it.
+    describe("code a type runs for its values keeps every query's run to itself", () => {
+      type Typed = { id: number; owner: number; seen: string | null };
+      // Each leaves the identity it ran as in app.seen, as leaves_a_mark does above, in an expression no plan of the executor's runs: only a rollback undoes it.
+      const marks = "ignored := set_config('app.seen', coalesce(current_setting('app.user', true), ''), false);";
+      const watchTyped = (t: TestContext, text: string, users = [0, 1, 2]) =>
+        Promise.all(users.map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Typed>(text, [], { key: (r) => r.id }))).then((lives) => closing(t, lives));
+      const write = (table: string) => `update ${table} set n = n + 1 where id <= 12`;
+      /** No family ran `write`, and no query's rows show the mark another identity's turn left. */
+      const alone = async (lives: { sync(): Promise<void>; data: readonly Typed[] }[], table: string, what: string) => {
+        assert.equal((await counted(lives, write(table))).families, 0, what);
+        lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => !r.seen || r.seen === String(u)), `${what}: ${JSON.stringify(l.data)}`));
+      };
+      const marked = async (table: string, columns: string) => {
+        await sql.query(`create table ${table} (id int primary key, owner int not null, n int not null default 0, ${columns}) with (autovacuum_enabled = false)`);
+        await sql.query(`create index on ${table} (owner)`);
+        await sql.query(`insert into ${table} (id, owner) select g, g % 3 from generate_series(1, 30) g`);
+        await sql.query(`grant select on ${table} to family_user`);
+        await sql.query(`alter table ${table} enable row level security`);
+        await sql.query(`create policy mine on ${table} using (owner = current_setting('app.user')::int)`);
+        await sql.query(`analyze ${table}`);
+      };
+
+      before(async () => {
+        // STABLE, so it passes for harmless, and PL/pgSQL may still call set_config.
+        await sql.query(`create function f_marks(text) returns boolean stable language plpgsql as $$ declare ignored text; begin ${marks} return true; end $$`);
+        await sql.query("create domain f_marked as text check (f_marks(value))");
+        await sql.query("create type f_comp as (v f_marked, n int)");
+        await sql.query("create type f_pair as (a int, b int)");
+        await sql.query("create type f_kind as enum ('a', 'b')");
+        await sql.query("create type f_cast as enum ('a', 'b')");
+        await sql.query(`create function f_cast_json(f_cast) returns json stable language plpgsql as $$
+          declare seen text := current_setting('app.seen', true); ignored text;
+          begin ${marks} return to_json(coalesce(seen, '')); end $$`);
+        await sql.query("create cast (f_cast as json) with function f_cast_json(f_cast)");
+        await sql.query(`create function f_span_diff(int4, int4) returns float8 immutable language plpgsql as $$ declare ignored text; begin ${marks} return ($1 - $2)::float8; end $$`);
+        await sql.query("create type f_span as range (subtype = int4, subtype_diff = f_span_diff)");
+        // Types that run none of the database's code, and a domain only read.
+        await marked("typed", `kind f_kind not null default 'a', pair f_pair not null default '(1,2)', label f_marked, data jsonb not null default '{"v": "x", "n": 1}', doc text not null default '<r><c>(x,1)</c></r>'`);
+        await marked("coded", "cast_kind f_cast not null default 'a', span f_span not null default '[1,5)'");
+        await sql.query("update coded set span = f_span(id, id + 5)");
+        await sql.query("analyze coded");
+      });
+      after(async () => {
+        await sql.query("drop table typed, coded");
+        await sql.query("drop type f_comp, f_pair, f_kind, f_cast, f_span cascade");
+        await sql.query("drop domain f_marked");
+        await sql.query("drop function f_marks(text), f_span_diff(int4, int4)");
+      });
+
+      test("a composite that holds a domain, filled by jsonb_populate_record: the check is run with no node to name it", async (t) => {
+        // The mark is read before the row's own check sets it.
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::f_comp, data)).n as n from typed order by id");
+        await warm(lives, write("typed"));
+        await alone(lives, "typed", "jsonb_populate_record");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a composite column of XMLTABLE, read by the composite's input", async (t) => {
+        // The subquery reads the mark for a row before XMLTABLE fills that row's composite.
+        const lives = await watchTyped(
+          t,
+          "select t.id, t.owner, t.seen, (x.c).n as n from (select id, owner, doc, current_setting('app.seen', true) as seen from typed offset 0) t, xmltable('/r' passing (t.doc::xml) columns c f_comp path 'c') x order by t.id",
+        );
+        await warm(lives, write("typed"));
+        await alone(lives, "typed", "xmltable");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a type's cast to json, which to_json looks up for itself", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, to_json(cast_kind) #>> '{}' as seen from coded order by id");
+        await warm(lives, write("coded"));
+        await alone(lives, "coded", "to_json");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a range's difference function, which the planner runs to estimate a condition on its column", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen from coded where span && '[3,20)'::f_span order by id");
+        await warm(lives, write("coded"));
+        await alone(lives, "coded", "a range's difference function");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("types that run none of the database's code share a run: an enum, a composite of Postgres's own types, a domain's column only read", async (t) => {
+        const text = "select id, owner, kind, to_json(kind) as j, (pair).a as a, to_json(pair) as p, label from typed where label is null or label <> 'x' order by id";
+        const lives = await watchTyped(t, text);
+        await warm(lives, write("typed"));
+        await asFamily(lives, write("typed"));
+        lives.forEach((l, u) => assert.deepEqual([...new Set(l.data.map((r) => r.owner))], [u]));
+        await Promise.all(lives.map((l) => l.close()));
+        // A row filled from JSON, as the statements below that run alone fill one: its type holds no domain, so the family forms.
+        const filled = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::f_pair, data)).a as a from typed order by id");
+        await warm(filled, write("typed"));
+        await asFamily(filled, write("typed"));
+        await Promise.all(filled.map((l) => l.close()));
+        // A parameter's value is made by record_in, which runs int4in and nothing else.
+        const keyed = "select id from rows_f where owner = ($1::f_pair).a order by id";
+        const pairs = closing(t, await Promise.all([31, 32].map((o) => sql.watch<{ id: number }>(keyed, [`(${o},0)`], { key: (r) => r.id }))));
+        const owners = "update rows_f set body = body || '.' where owner in (31, 32)";
+        await warm(pairs, owners);
+        await asFamily(pairs, owners);
+        for (const [i, o] of [31, 32].entries()) assert.equal(JSON.stringify(pairs[i]!.data), await fresh(keyed, [`(${o},0)`]));
+        await Promise.all(pairs.map((l) => l.close()));
+      });
+
+      test("a parameter of a composite that holds a domain is made in its query's turn alone", async (t) => {
+        const keyed = "select id from rows_f where owner = ($1::f_comp).n order by id";
+        const lives = closing(t, await Promise.all([31, 32].map((o) => sql.watch<{ id: number }>(keyed, [`(x,${o})`], { key: (r) => r.id }))));
+        const owners = "update rows_f set body = body || '.' where owner in (31, 32)";
+        await warm(lives, owners);
+        assert.equal((await counted(lives, owners)).families, 0);
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a cast to json made after its type's queries shared a run reaches them: they run again, each alone", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, to_json(kind) #>> '{}' as seen from typed order by id");
+        await warm(lives, write("typed"));
+        await asFamily(lives, write("typed"));
+        lives.forEach((l) => assert.ok(l.data.every((r) => r.seen === "a")));
+        await sql.query(`create function f_kind_json(f_kind) returns json stable language plpgsql as $$
+          declare seen text := current_setting('app.seen', true); ignored text;
+          begin ${marks} return to_json(coalesce(seen, '')); end $$`);
+        await sql.query("create cast (f_kind as json) with function f_kind_json(f_kind)");
+        try {
+          // The cast alone, with no row written, changes what each returns.
+          await Promise.all(lives.map((l) => l.sync()));
+          lives.forEach((l, u) => assert.ok(l.data.every((r) => !r.seen || r.seen === String(u)), `after the cast: ${JSON.stringify(l.data)}`));
+          await warm(lives, write("typed"));
+          await alone(lives, "typed", "a cast made after");
+          await Promise.all(lives.map((l) => l.close()));
+        } finally {
+          await sql.query("drop cast (f_kind as json)");
+          await sql.query("drop function f_kind_json(f_kind)");
+        }
+      });
+
+      test("a type given a send function its owner wrote, after its queries shared a run: no plan depends on a type's row, and no sweep follows", async (t) => {
+        // A base type made of Postgres's own functions, as a superuser makes one.
+        await sql.query("create type f_code");
+        await sql.query("create function f_code_in(cstring) returns f_code immutable strict language internal as 'int4in'");
+        await sql.query("create function f_code_out(f_code) returns cstring immutable strict language internal as 'int4out'");
+        await sql.query("create type f_code (input = f_code_in, output = f_code_out, like = int4)");
+        await sql.query(`create function f_code_send(f_code) returns bytea stable strict language plpgsql as $$ declare ignored text; begin ${marks} return int4send(0); end $$`);
+        t.after(async () => {
+          await sql.query("drop table if exists sent");
+          await sql.query("drop type f_code cascade");
+        });
+        await marked("sent", "code f_code not null default '1'");
+        // The column itself: from Postgres 19 the planner folds a test for NULL on a NOT NULL column away, and with it the statement's one value of the type.
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, code from sent order by id");
+        await warm(lives, write("sent"));
+        await asFamily(lives, write("sent"));
+        await sql.query("alter type f_code set (send = f_code_send)");
+        // Each query runs alone once after any catalog message, which says nothing of the plan's answer: the writes that follow are grouped by it.
+        await warm(lives, write("sent"));
+        await alone(lives, "sent", "a send function");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a row filled from JSON makes a value of a type that only a column names", async (t) => {
+        // A record built in place keeps its column's domain, and jsonb_populate_record_valid returns a boolean: no node's own type is the domain's.
+        const texts = [`select id, owner, current_setting('app.seen', true) as seen, jsonb_populate_record(row(label), '{"f1": "y"}') is not null as ok from typed order by id`];
+        const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int as version")) as [{ version: number }];
+        if (version >= 170000) texts.push(`select id, owner, current_setting('app.seen', true) as seen, jsonb_populate_record_valid(typed, '{"label": "y"}') as ok from typed order by id`);
+        for (const text of texts) {
+          const lives = await watchTyped(t, text);
+          await warm(lives, write("typed"));
+          await alone(lives, "typed", text);
+          await Promise.all(lives.map((l) => l.close()));
+        }
+      });
+
+      test("a type's input called as a function, for a type its argument names", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, record_in('(y,1)', 'f_comp'::regtype, -1) is not null as ok from typed order by id");
+        await warm(lives, write("typed"));
+        await alone(lives, "typed", "record_in");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a domain is found however deep a type holds it", async (t) => {
+        await sql.query("create type f_outer as (c f_comp, k int)");
+        await sql.query("create type f_list as (vs f_marked[], k int)");
+        await sql.query("create domain f_num as int check (f_marks(value::text))");
+        await sql.query("create type f_nums as range (subtype = f_num, multirange_type_name = f_numm)");
+        await sql.query("create type f_ranged as (r f_nums, k int)");
+        await sql.query("create type f_multi as (m f_numm, k int)");
+        await sql.query("create domain f_checked as f_pair check (f_marks(((value).a)::text))");
+        t.after(async () => {
+          await sql.query("drop domain f_checked");
+          await sql.query("drop type f_outer, f_list, f_ranged, f_multi");
+          await sql.query("drop type f_nums");
+          await sql.query("drop domain f_num");
+        });
+        const filled = (type: string, json: string, field: string) => `select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::${type}, '${json}')).${field} as n from typed order by id`;
+        const texts: [string, string][] = [
+          ["a composite's composite", filled("f_outer", '{"c": {"v": "y", "n": 1}, "k": 1}', "k")],
+          ["an array", filled("f_list", '{"vs": ["y"], "k": 1}', "k")],
+          ["a range's subtype", filled("f_ranged", '{"r": "[1,3)", "k": 1}', "k")],
+          ["a multirange", filled("f_multi", '{"m": "{[1,3)}", "k": 1}', "k")],
+          ["a domain of a composite", filled("f_checked", '{"a": 1, "b": 2}', "a")],
+          // The subquery reads the mark for a row before the function fills that row's columns.
+          ["a FROM item's column list", "select t.id, t.owner, t.seen, x.n from (select id, owner, data, current_setting('app.seen', true) as seen from typed offset 0) t, jsonb_to_record(t.data) as x(v f_marked, n int) order by t.id"],
+        ];
+        for (const [what, text] of texts) {
+          const lives = await watchTyped(t, text);
+          await warm(lives, write("typed"));
+          await alone(lives, "typed", what);
+          await Promise.all(lives.map((l) => l.close()));
+        }
+      });
+
+      test("a range's canonical function whose body its owner replaced", async (t) => {
+        // Made from one of Postgres's own, as a superuser makes a discrete range's, and then given a body in a language any role can write.
+        await sql.query("create type f_disc");
+        await sql.query("create function f_disc_canon(f_disc) returns f_disc immutable strict language internal as 'int4range_canonical'");
+        await sql.query("create type f_disc as range (subtype = int4, canonical = f_disc_canon)");
+        t.after(async () => {
+          await sql.query("drop table if exists ranged");
+          await sql.query("drop type f_disc cascade");
+        });
+        await marked("ranged", "disc f_disc");
+        await sql.query("update ranged set disc = f_disc(id, id + 5)");
+        await sql.query("analyze ranged");
+        await sql.query(`create or replace function f_disc_canon(f_disc) returns f_disc immutable strict language plpgsql as $$ declare ignored text; begin ${marks} return $1; end $$`);
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, isempty(disc * disc) as e from ranged order by id");
+        await warm(lives, write("ranged"));
+        await alone(lives, "ranged", "a canonical function");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a literal the parser checked and the planner folded away gives each identity a plan of its own", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen from typed where ('(y,1)'::f_comp).n = 1 order by id");
+        await warm(lives, write("typed"));
+        for (let round = 0; round < 3; round++) {
+          // A message that names no table of the statement's: the worker empties its caches, and the plan cache parses the statement again in the turn of whichever query runs first.
+          await sql.query("analyze rows_f");
+          await alone(lives, "typed", "a folded literal");
+        }
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a sub-select hashed on a domain's column shares a run: its values are only handed on", async (t) => {
+        await sql.query("create domain f_room as int check (value > 0)");
+        await sql.query("create table f_members (usr int not null, room f_room not null, primary key (usr, room)) with (autovacuum_enabled = false)");
+        await sql.query("insert into f_members select u, r from generate_series(0, 2) u, generate_series(1, 6) r where (u + r) % 2 = 0");
+        await sql.query("create table f_posts (id int primary key, room f_room not null, n int not null default 0) with (autovacuum_enabled = false)");
+        await sql.query("insert into f_posts (id, room) select g, g % 6 + 1 from generate_series(1, 60) g");
+        await sql.query("grant select on f_members, f_posts to family_user");
+        await sql.query("alter table f_posts enable row level security");
+        await sql.query("create policy rooms on f_posts using (room in (select m.room from f_members m where m.usr = current_setting('app.user')::int))");
+        await sql.query("analyze f_members");
+        await sql.query("analyze f_posts");
+        t.after(async () => {
+          await sql.query("drop table f_posts, f_members");
+          await sql.query("drop domain f_room");
+        });
+        const text = "select id, room, n from f_posts order by id";
+        const lives = closing(t, await Promise.all([0, 1, 2].map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<{ id: number; room: number; n: number }>(text, [], { key: (r) => r.id }))));
+        const posted = "update f_posts set n = n + 1 where id <= 12";
+        await warm(lives, posted);
+        await asFamily(lives, posted);
+        lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => (u + r.room) % 2 === 0), JSON.stringify(l.data)));
+        await Promise.all(lives.map((l) => l.close()));
+      });
+    });
+
     test("a plan whose partitions are pruned as the executor starts runs per query: they are pruned by its parameters", async (t) => {
       await sql.query("create table parted (id int, owner int not null, primary key (owner, id)) partition by list (owner)");
       for (const o of [1, 2, 3]) await sql.query(`create table parted_${o} partition of parted for values in (${o}) with (autovacuum_enabled = false)`);
@@ -874,3 +1140,94 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     });
   });
 });
+
+faultsTest("a cast to json made for a type under a batch that has its snapshot keeps that batch's queries to themselves", { skip, timeout: 240_000 }, async () => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_family_late";
+  type Late = { id: number; owner: number; seen: string | null };
+  try {
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // Each batch stops once it has its snapshot. DDL committed then is one the snapshot does not show, so the batch does not wait for decoding to reach it: its first run takes the message in, after its queries were grouped, and the plan cache keeps the plan they share through it, since no plan depends on a cast.
+    for (const setting of ["kyber.catch_up_pause = 1000", "kyber.delta_path = off", "kyber.rerun_max_share = 100"]) await admin.query(`alter database ${name} set ${setting}`);
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
+    try {
+      const slow = ((await admin.query<{ debug_assertions: string }>("show debug_assertions")) as [{ debug_assertions: string }])[0].debug_assertions === "on";
+      const marks = "ignored := set_config('app.seen', coalesce(current_setting('app.user', true), ''), false);";
+      await db.query("create extension kyber");
+      await db.query("do $$ begin if not exists (select from pg_roles where rolname = 'family_user') then create role family_user nologin; end if; end $$");
+      await db.query("create type late_kind as enum ('a', 'b')");
+      await db.query(`create function late_kind_json(late_kind) returns json stable language plpgsql as $$
+        declare seen text := current_setting('app.seen', true); ignored text;
+        begin ${marks} return to_json(coalesce(seen, '')); end $$`);
+      await db.query("create table late (id int primary key, owner int not null, n int not null default 0, kind late_kind not null default 'a') with (autovacuum_enabled = false)");
+      await db.query("create index on late (owner)");
+      await db.query("insert into late (id, owner) select g, g % 3 from generate_series(1, 30) g");
+      await db.query("grant select on late to family_user");
+      await db.query("alter table late enable row level security");
+      await db.query("create policy mine on late using (owner = current_setting('app.user')::int)");
+      await db.query("analyze late");
+      const families = async () => (JSON.parse(((await db.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { families: number }).families;
+      const write = "update late set n = n + 1 where id <= 12";
+      /** The worker's stop after a batch's snapshot it is in, counted from its start, or 0. */
+      const stop = async () => {
+        const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
+        return Number(/^kyber\.catch_up_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+      };
+      /** Until the worker is in no such stop, or in one, which it returns. */
+      const stopped = async (wanted: boolean) => {
+        for (let i = 0; i < 3000; i++) {
+          const n = await stop();
+          if ((n > 0) === wanted) return n;
+          await sleep(5);
+        }
+        return assert.fail(wanted ? "the worker never stopped after a batch's snapshot" : "the worker never left its stop");
+      };
+      const ddl = "create cast (late_kind as json) with function late_kind_json(late_kind)";
+      const lives = await Promise.all(
+        [0, 1, 2].map((u) => db.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Late>("select id, owner, to_json(kind) #>> '{}' as seen from late order by id", [], { key: (r) => r.id })),
+      );
+      try {
+        // The plan cache's generic plan, and a family on it: the type runs none of the database's code yet.
+        let shared = false;
+        for (let i = 0; i < 16 && !shared; i++) {
+          const before = await families();
+          await db.query(write);
+          await Promise.all(lives.map((l) => l.sync()));
+          shared = (await families()) > before;
+        }
+        // A server with assertions can take past 10 ms over any statement, and a query that does runs alone: where none of these writes made a family, there is none for the cast to reach.
+        if (!shared && slow) return;
+        assert.ok(shared, "no write ran the queries as a family");
+        for (let attempt = 1; ; attempt++) {
+          // The stop that follows is of the batch that runs for this write: the worker was in none when it was made.
+          await stopped(false);
+          const before = await families();
+          await db.query(write);
+          const at = await stopped(true);
+          await db.query(ddl);
+          const within = (await stop()) === at;
+          await Promise.all(lives.map((l) => l.sync()));
+          if (within) {
+            // The count is what shows a family that ran on the plan's old answer: the rows it delivered are replaced, before the sync returns, by the runs the cast's own sweep makes.
+            assert.equal((await families()) - before, 0, "the queries shared a run");
+            lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => !r.seen || r.seen === String(u)), JSON.stringify(l.data)));
+            break;
+          }
+          // The stop ended before the cast committed, on a machine that slow: undone, and tried again.
+          assert.ok(attempt < 5, "no cast committed within the worker's stop");
+          await db.query("drop cast (late_kind as json)");
+          await Promise.all(lives.map((l) => l.sync()));
+        }
+      } finally {
+        await Promise.all(lives.map((l) => l.close()));
+      }
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await dropWithWorker(admin, name);
+    await admin.end();
+  }
+});
+

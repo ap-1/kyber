@@ -779,6 +779,39 @@ describe("the index by value", { skip }, () => {
       }
     });
 
+  test("a type that runs none of the database's code leaves a setting the run's own, until a cast to json is made for it under the live query", async () => {
+    await sql.query("create type m_kind as enum ('a')");
+    await sql.query("create table m_flip (id int primary key, room int not null, owner int not null, kind m_kind not null default 'a') with (fillfactor = 50)");
+    await sql.query("create index on m_flip (room)");
+    await sql.query("insert into m_flip values (1, 1, 5), (2, 1, 2), (3, 1, 3)");
+    try {
+      const client = sql.as({ settings: { "app.uid": "2", enable_seqscan: "off", enable_bitmapscan: "off" } });
+      const text = "select m_flip.id, to_json(kind) is not null as flipped from m_flip where room = 1 and owner = current_setting('app.uid')::int offset 0";
+      const ids = (rows: readonly { id: number }[]) => rows.map((r) => r.id).sort();
+      const live = await client.watch<{ id: number }>(text, []);
+      assert.deepEqual(ids(live.data), [2]);
+      // An enum's own functions are Postgres's, so the setting is what it was for every row: another owner's row in the room asks no run of the query.
+      const before = await server();
+      await sql.query("insert into m_flip (id, room, owner) values (4, 1, 3)");
+      await live.sync();
+      const now = await server();
+      if (!(await onRing(sql))) assert.equal(now.reruns + now.deltas - before.reruns - before.deltas, 0, "a row of another owner woke the query");
+      assert.deepEqual(ids(live.data), [2]);
+      // The cast sets the setting as the first row is written out, with no row written and no plan made again by Postgres: the query runs again, and reads by what the setting is for each row.
+      for (const ddl of kindCast) await sql.query(ddl);
+      await live.sync();
+      assert.deepEqual(ids(live.data), ids(await client.query<{ id: number }>(text, [])));
+      assert.deepEqual(ids(live.data), [2, 3, 4]);
+      await sql.query("insert into m_flip (id, room, owner) values (5, 1, 3)");
+      await live.sync();
+      assert.deepEqual(ids(live.data), [2, 3, 4, 5]);
+      await live.close();
+    } finally {
+      await sql.query("drop table m_flip");
+      await sql.query("drop type if exists m_kind cascade");
+    }
+  });
+
   test("the role is the run's own: a function that would set it under a live query is refused", async () => {
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'm_other') then create role m_other nologin; end if; end $$");
     await sql.query("create table m_flip (id int primary key, room int not null, owner name not null)");
