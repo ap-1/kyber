@@ -2928,6 +2928,8 @@ typedef struct PlanCalls
 	bool		function_scan;
 	bool		custom;
 	bool		gather;			/* a Gather or Gather Merge, which hands its workers the plan's parameters once, as they start */
+	List	   *hashed;			/* the plan ids of the sub-selects an expression keeps as a hash table */
+	bool		hashed_twice;	/* two expressions keep one of them, each in a hash table of its own: see kyber_plan_shares_a_run */
 	NodeTag		unknown;		/* a plan node this walk does not know: T_Invalid for none */
 	/* What a cast to a date or a time reads as the plan runs: see cast_reads. */
 	char	   *cast_text;		/* a constant with a date's word in it */
@@ -3325,6 +3327,15 @@ calls_walker(Node *node, void *context)
 		case T_CoerceToDomain:
 			c->domain = true;
 			break;
+		case T_SubPlan:
+			if (((SubPlan *) node)->useHashTable)
+			{
+				if (list_member_int(c->hashed, ((SubPlan *) node)->plan_id))
+					c->hashed_twice = true;
+				else
+					c->hashed = lappend_int(c->hashed, ((SubPlan *) node)->plan_id);
+			}
+			break;
 		default:
 			break;
 	}
@@ -3586,6 +3597,7 @@ free_plan_calls(PlanCalls *c)
 	list_free(c->wins);
 	list_free(c->support);
 	list_free(c->types);
+	list_free(c->hashed);
 	bms_free(c->cast_params);
 	if (c->cast_text)
 		pfree(c->cast_text);
@@ -3801,7 +3813,7 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *ca
 #endif
 	*cannot_probe = c.unknown != T_Invalid || any_unrepeatable_function(c.funcs) || any_unrepeatable_function(c.opfuncs) || any_unrepeatable_function(c.aggs) || any_unrepeatable_function(c.wins) ||
 		c.pruning || c.cte || c.function_scan || c.custom || c.gather || c.cast_params != NULL;
-	*cannot_share = *cannot_probe || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) || c.domain;
+	*cannot_share = *cannot_probe || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) || c.domain || c.hashed_twice;
 	/* A domain's check is an expression no plan holds, which can call anything. */
 	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain;
 	/* See session_fixed. pg_input_is_valid and its kind are among the unrepeatable. */
@@ -4364,7 +4376,7 @@ kyber_sql_body_clock_literal(const char *source)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start.
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start. Nor do they share a plan in which two expressions hash one sub-select, as the copies of a policy's `in (select …)` in each partition's scan do: each copy keeps a hash table of its own, the one plan under them says once that it is to run again, the first copy asked takes that, and the others would go on reading the last query's rows.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)
@@ -4373,7 +4385,7 @@ kyber_plan_shares_a_run(PlannedStmt *stmt)
 }
 
 /*
- * Whether one query can run this plan for each of its keys, one after another on one executor state, where several queries cannot: in a subtransaction of its own, rolled back and the session's state reset (reset_session_state) before any other query's turn, as a run alone is (run_one). Its keys share one role and one set of settings, so a function of the database's own and a domain's check may be in it: what they do to the session reaches only the same query's later keys, as a run's earlier rows reach its later ones, and the rollback keeps it from every other identity. A key's equality is a parameter of the plan's own, so what kyber_plan_shares_a_run keeps from a change of parameters still needs an executor per key: a partition pruned as the executor starts, a WITH query's plan, a function in FROM, a custom scan and a Gather. So does a cast that reads a date or a time from a parameter (cast_reads), a volatile function, which can answer for a call before, and a node kyber does not know.
+ * Whether one query can run this plan for each of its keys, one after another on one executor state, where several queries cannot: in a subtransaction of its own, rolled back and the session's state reset (reset_session_state) before any other query's turn, as a run alone is (run_one). Its keys share one role and one set of settings, so a function of the database's own and a domain's check may be in it: what they do to the session reaches only the same query's later keys, as a run's earlier rows reach its later ones, and the rollback keeps it from every other identity. A key's equality is a parameter of the plan's own, so what kyber_plan_shares_a_run keeps from a change of parameters still needs an executor per key: a partition pruned as the executor starts, a WITH query's plan, a function in FROM, a custom scan and a Gather. So does a cast that reads a date or a time from a parameter (cast_reads), a volatile function, which can answer for a call before, and a node kyber does not know. A sub-select two expressions hash needs none: a key's equality is on the driving table, or on each arm of a UNION, so the sub-select reads nothing of it, and a copy that keeps its table between keys keeps what this query read at this snapshot.
  */
 bool
 kyber_plan_probes_alone(PlannedStmt *stmt)

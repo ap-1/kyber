@@ -485,10 +485,14 @@ Read only WAL that is known to be flushed, or flush it first. The page reader `r
 
 ### Executor rewinds
 
-A rescan through `ExecReScan` works out again only what depends on a changed parameter. An InitPlan with no parameter of its own, a function in `FROM` and a `WITH` query all keep their last values.
+A rescan through `ExecReScan` works out again only what depends on a changed parameter. An InitPlan with no parameter of its own, a function in `FROM` and a `WITH` query all keep their last values. So does state an expression holds outside any plan node: a hashed sub-select's table belongs to its expression, and expressions that are copies of one sub-select share the plan whose changed parameter says to build it again. The worker's mark is a parameter in no plan's `allParam`, so a node's rescan cannot put it back on a plan a first copy has cleared, as it would a parameter that really changed.
 
-- **Taught by:** a family's runs returned the previous query's rows (9f9ff59).
-- **Check:** code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM`, a `WITH` query or a Gather, which hands its workers the parameters once, as they start (`kyber_plan_probes_alone`).
+- **Taught by:**
+  - A family's runs returned the previous query's rows (9f9ff59).
+  - Under a policy's `team in (select …)` on a partitioned table, each partition's scan held a copy of the sub-select. The first copy asked rebuilt its table and cleared the shared plan's mark, and the other partitions filtered the next identity's rows by the last one's teams. Postgres's own fix for copies (5b730e81fb, in the minor releases of November 2026) gives each copy a flag, set as its node is rescanned while the plan under it is still marked: a node rescanned after the first copy rebuilt finds no mark, so the flag does not help a rescan the worker forces.
+- **Check:**
+  - Code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM`, a `WITH` query or a Gather, which hands its workers the parameters once, as they start (`kyber_plan_probes_alone`).
+  - A plan in which two expressions hash one sub-select runs for one query alone (`kyber_plan_shares_a_run`), and a verdict is asked of the plan the executor runs, never of another plan of the same statement (the batch probe's). New executor state kept by an expression, not by a plan node, needs the same question: what tells each copy to start over.
 
 ### SQL signatures and the library
 

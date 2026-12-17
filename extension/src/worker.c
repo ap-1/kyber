@@ -17469,17 +17469,27 @@ probe_reserve:
 				int			before[KYBER_DELTA_MAX_SEC + 1];
 
 				bstmt = kyber_probe_batch_stmt(k->delta, k->plan, q->nptypes);
-				bno_param = list_length(bstmt->paramExecTypes);
-				bqd = CreateQueryDesc(bstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
-				if (capture)
-					probe_scans(k->delta, driving, ndriving, before);
-				ExecutorStart(bqd, EXEC_FLAG_REWIND);
-				kyber_capture_release_starts(held_starts);
-				if (capture)
+				/* The batch's plan is a plan of its own, and what keeps an executor from another query's turn, or from a query's next keys, can be in it where the plan that takes one key has none: it is asked for itself. Where it cannot serve as that plan does, the keys go one at a time. */
+				if (!(can_share ? kyber_plan_shares_a_run(bstmt) : kyber_plan_probes_alone(bstmt)))
 				{
-					probe_scans(k->delta, driving, ndriving, bscans);
-					for (j = 0; j <= kyber_delta_nsec(k->delta); j++)
-						bscans[j] -= before[j];
+					kyber_capture_release_starts(held_starts);
+					batch_type = InvalidOid;
+					batch_run = false;
+				}
+				else
+				{
+					bno_param = list_length(bstmt->paramExecTypes);
+					bqd = CreateQueryDesc(bstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
+					if (capture)
+						probe_scans(k->delta, driving, ndriving, before);
+					ExecutorStart(bqd, EXEC_FLAG_REWIND);
+					kyber_capture_release_starts(held_starts);
+					if (capture)
+					{
+						probe_scans(k->delta, driving, ndriving, bscans);
+						for (j = 0; j <= kyber_delta_nsec(k->delta); j++)
+							bscans[j] -= before[j];
+					}
 				}
 			}
 #if HAVE_KYBER_CORE

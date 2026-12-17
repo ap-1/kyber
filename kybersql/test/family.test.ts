@@ -83,6 +83,173 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
+  // One hashed sub-select the plan holds in several places: each copy keeps a hash table of its own over one plan, so a query's turn on the executor another's just left has to make every copy again.
+  describe("copies of one hashed sub-select in a plan: each query reads by its own", () => {
+    type Copied = { role?: string; user: number; text: string; room: number };
+    const as = (w: { role?: string; user: number }) => sql.as({ ...(w.role ? { role: w.role } : {}), settings: { "app.user": String(w.user) } });
+    const identities = (role: string | undefined, text: string): Copied[] => [1, 2, 3].flatMap((user) => [0, 1].map((room) => ({ ...(role ? { role } : {}), user, text, room })));
+    /** A write every query of a room answers, so that those of one statement run one after another. */
+    const rooms = (table: string) => [0, 1, 0, 1, 0, 1].map((room) => `update ${table} set n = n + 1 where room = ${room}`);
+    /** The plan of `text` has `least` hashed copies: a planner that stopped making them would leave a test here testing nothing. */
+    const hashed = async (text: string, least: number, role?: string) => {
+      const plan = (await as({ ...(role ? { role } : {}), user: 1 }).query<{ "QUERY PLAN": string }>(`explain (verbose, costs off) ${text.replace("$1", "0")}`, [])).map((r) => r["QUERY PLAN"]).join("\n");
+      assert.ok((plan.match(/hashed SubPlan/g) ?? []).length >= least, `fewer than ${least} hashed copies in\n${plan}`);
+    };
+    /** Each query's result is its own fresh run's, at first and after each write, and holds no row `forbidden` to its user. */
+    const each = async (watched: Copied[], writes: string[], forbidden?: (user: number, row: Record<string, unknown>) => boolean) => {
+      const lives = await Promise.all(watched.map((w) => as(w).watch<Record<string, unknown>>(w.text, [w.room])));
+      const compare = async (what: string) => {
+        for (const [j, live] of lives.entries()) {
+          const w = watched[j]!;
+          await live.sync();
+          if (forbidden) assert.deepEqual(live.data.filter((r) => forbidden(w.user, r)), [], `${what}: user ${w.user} reads rows its policy keeps from it`);
+          assert.deepEqual(live.data, [...(await as(w).query(w.text, [w.room]))], `${what}: ${w.text} as ${w.user} in room ${w.room}`);
+        }
+      };
+      await compare("first runs");
+      for (const write of writes) {
+        await sql.query(write);
+        await compare(write);
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    };
+    const teams: Record<number, number[]> = { 1: [1], 2: [2], 3: [1, 2] };
+    const others = (user: number, row: Record<string, unknown>) => !teams[user]!.includes(row.team as number);
+    const policy = "team in (select team from c_crew where uid = current_setting('app.user')::int)";
+    const parted = async (using: string, rows = 8) => {
+      await sql.query("create table c_parted (id int primary key, room int not null, team int not null, n int not null default 0) partition by range (id)");
+      for (const p of [0, 1, 2]) await sql.query(`create table c_parted_${p} partition of c_parted for values from (${p * 1000}) to (${p * 1000 + 1000}) with (autovacuum_enabled = false)`);
+      await sql.query("create index on c_parted (room)");
+      await sql.query("alter table c_parted enable row level security");
+      await sql.query(`create policy member on c_parted using (${using})`);
+      await sql.query("grant select on c_parted to family_user");
+      await sql.query(`insert into c_parted (id, room, team) select p * 1000 + g, g % 2, 1 + g % 2 from generate_series(0, 2) p, generate_series(1, ${rows}) g`);
+      await sql.query("analyze c_parted");
+    };
+
+    before(async () => {
+      await sql.query("create table c_crew (uid int, team int, primary key (uid, team)) with (autovacuum_enabled = false)");
+      await sql.query("insert into c_crew values (1, 1), (2, 2), (3, 1), (3, 2)");
+      await sql.query("grant select on c_crew to family_user");
+      await sql.query("analyze c_crew");
+    });
+    after(() => sql.query("drop table c_crew"));
+
+    test("a policy's `in (select …)` in each partition's scan, and the same sub-select written into the WHERE", async () => {
+      await parted(policy);
+      try {
+        const under = "select id, team, n from c_parted where room = $1 order by id";
+        // With a role the policy does not bind, and an OR that keeps the sub-select from becoming a join.
+        const written = `select id, team, n from c_parted where room = $1 and (${policy} or id < 0) order by id`;
+        await hashed(under, 2, "family_user");
+        await hashed(written, 2);
+        await each(
+          [...identities("family_user", under), ...identities(undefined, written)],
+          // The rooms' writes, then a partition with no row for one room, and then one.
+          [...rooms("c_parted"), "delete from c_parted where id >= 2000 and room = 0", "insert into c_parted (id, room, team) values (2500, 0, 2)"],
+          others,
+        );
+      } finally {
+        await sql.query("drop table c_parted");
+      }
+    });
+
+    test("a policy's `in (select …)` in the scan of each child of an inheritance parent", async () => {
+      await sql.query("create table c_inh (id int, room int not null, team int not null, n int not null default 0) with (autovacuum_enabled = false)");
+      for (const p of [0, 1, 2]) await sql.query(`create table c_inh_${p} () inherits (c_inh) with (autovacuum_enabled = false)`);
+      for (const p of [0, 1, 2]) await sql.query(`insert into c_inh_${p} (id, room, team) select ${p * 1000} + g, g % 2, 1 + g % 2 from generate_series(1, 8) g`);
+      await sql.query("alter table c_inh enable row level security");
+      await sql.query(`create policy member on c_inh using (${policy})`);
+      await sql.query("grant select on c_inh to family_user");
+      await sql.query("analyze c_inh");
+      try {
+        const text = "select id, team, n from c_inh where room = $1 order by id";
+        await hashed(text, 2, "family_user");
+        await each(identities("family_user", text), rooms("c_inh"), others);
+      } finally {
+        await sql.query("drop table c_inh cascade");
+      }
+    });
+
+    test("a policy's `not in (select …)` in each partition's scan", async () => {
+      await parted("team not in (select team from c_crew where uid = current_setting('app.user')::int and team > 1)");
+      try {
+        const text = "select id, team, n from c_parted where room = $1 order by id";
+        await hashed(text, 2, "family_user");
+        await each(identities("family_user", text), rooms("c_parted"), (user, row) => row.team === 2 && teams[user]!.includes(2));
+      } finally {
+        await sql.query("drop table c_parted");
+      }
+    });
+
+    test("a policy's `exists (select …)`, which Postgres hashes in each partition's scan where it expects to ask it often", async () => {
+      // Rows and members enough for the hashed form of the EXISTS to be the cheaper one.
+      await parted("exists (select 1 from c_crew where c_crew.team = c_parted.team and c_crew.uid = current_setting('app.user')::int)", 400);
+      await sql.query("insert into c_crew select g, 3 + g % 5 from generate_series(10, 2000) g");
+      await sql.query("analyze c_crew");
+      try {
+        await each(identities("family_user", "select id, team, n from c_parted where room = $1 order by id"), rooms("c_parted"), others);
+      } finally {
+        await sql.query("drop table c_parted");
+        await sql.query("delete from c_crew where uid >= 10");
+        await sql.query("analyze c_crew");
+      }
+    });
+
+    test("a sub-select an equality carries into the scans of both tables of a join, and into two conditions of one scan", async () => {
+      await sql.query("create table c_a (id int primary key, room int, flag int, flag2 int, n int default 0) with (autovacuum_enabled = false)");
+      await sql.query("create table c_b (id int primary key, flag int) with (autovacuum_enabled = false)");
+      await sql.query("insert into c_a select g, g % 2, (g / 2) % 2, (g / 2) % 2 from generate_series(1, 40) g");
+      await sql.query("insert into c_b select g, (g / 2) % 2 from generate_series(1, 40) g");
+      await sql.query("analyze c_a");
+      await sql.query("analyze c_b");
+      try {
+        const member = "(1 = any(select team from c_crew where uid = current_setting('app.user')::int))::int";
+        const joined = `select a.id, a.flag, a.n from c_a a join c_b b on b.id = a.id where a.room = $1 and a.flag = b.flag and b.flag = ${member} order by a.id`;
+        const alone = `select id, flag, n from c_a where room = $1 and flag = flag2 and flag2 = ${member} order by id`;
+        await each([...identities(undefined, joined), ...identities(undefined, alone)], rooms("c_a"));
+      } finally {
+        await sql.query("drop table c_a, c_b");
+      }
+    });
+
+    test("on the delta path: a key's rows, a batch of keys across partitions, and a change of teams", async () => {
+      await admin.query("alter database kyber_test_family set kyber.delta_path = on");
+      await admin.query("alter database kyber_test_family set plan_cache_mode = force_generic_plan");
+      await restart();
+      try {
+        await parted(policy);
+        const text = "select id, team, n from c_parted where room = $1 order by id";
+        const before = (await server()) as unknown as { deltas: number };
+        await each(
+          identities("family_user", text),
+          [
+            // Runs that seed the path, then one key, keys of several partitions one at a time and as a batch, a user who joins a team and leaves it, and rows that change teams.
+            ...[0, 1, 2].map(() => "update c_parted set n = n where room in (0, 1)"),
+            "update c_parted set n = n + 1 where id = 1002",
+            "update c_parted set n = n + 1 where id in (2, 2004)",
+            "update c_parted set n = n + 1 where id in (2, 1004, 2006)",
+            "update c_parted set n = n + 1 where room = 0",
+            "update c_parted set n = n + 1 where room = 1",
+            "update c_parted set n = n + 1 where id in (1, 3, 1001, 1003, 2001, 2003)",
+            "insert into c_crew values (1, 2)",
+            "update c_parted set n = n + 1 where room = 0",
+            "delete from c_crew where uid = 1 and team = 2",
+            "update c_parted set n = n + 1 where room = 0",
+            "update c_parted set team = 3 - team where id in (2, 1002, 2002, 4)",
+            "update c_parted set n = n + 1 where room = 0",
+          ],
+        );
+        assert.ok(((await server()) as unknown as { deltas: number }).deltas > before.deltas, "no change was answered on the delta path");
+      } finally {
+        await sql.query("drop table if exists c_parted");
+        await admin.query("alter database kyber_test_family set kyber.delta_path = off");
+        await admin.query("alter database kyber_test_family reset plan_cache_mode");
+        await restart();
+      }
+    });
+  });
+
   test("a setting Postgres itself reads keeps a plan per value: it can change what the statement parses to", async (t) => {
     const at = (zone: string) => sql.as({ settings: { TimeZone: zone } }).watch<{ t: string }>("select '2020-01-01 00:00'::timestamptz::text as t from notes limit 1", []);
     const counts = await settling(t);
