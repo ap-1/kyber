@@ -1778,7 +1778,11 @@ export class LiveManager {
 
   /** A new group's identities as the list another group already has, where they are the same, so that the two share their edits from here. */
   #canon<T>(sub: Subscription<T>, state: State<T>, ids: string[]): string[] {
-    if (!state.list) return ids;
+    // The first group has no other to share with: its text is made if a second comes, from the groups there are then.
+    if (!state.list || sub.groups.size === 0) {
+      sub.canon = undefined;
+      return ids;
+    }
     let canon = sub.canon;
     if (canon?.state !== state) {
       canon = sub.canon = { state, ids: new Map() };
@@ -3306,7 +3310,7 @@ class Server {
       // A whole result: what came before it no longer matters, whatever its number. Its rows are this subscription's own
       // array, which later edits change in place: another subscription can have been given the same body.
       const rows = (body.rows as (string | null)[][]).slice();
-      held = { rows, fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })), n, digest: Digest.of(rows) };
+      held = { rows, fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })), n, digest: Digest.ofBody(body.rows as Text[]) };
     } else if (Array.isArray(body.edits)) {
       // Edits apply to the result the body before them left: one missed, or seen twice, and they do not.
       if (!held || (n !== undefined && held.n !== undefined && n !== held.n + 1)) return this.#repair(sub);

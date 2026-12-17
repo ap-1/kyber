@@ -77,24 +77,6 @@ function hashInto(row: readonly (string | null)[]): void {
 
 const hex = (h: Hash) => h[0].toString(16).padStart(8, "0") + h[1].toString(16).padStart(8, "0");
 
-/**
- * A held row's hash and its hex, by its text array, which nothing changes once it holds a row: a row is hashed once
- * however many deliveries name it as the first or the last, and however many subscriptions it was delivered to in one body.
- */
-const HELD = new WeakMap<readonly (string | null)[], { hash: Hash; hex: string }>();
-
-function held(row: readonly (string | null)[]): { hash: Hash; hex: string } {
-  let h = HELD.get(row);
-  if (h === undefined) {
-    const hash = rowHash(row);
-    h = { hash, hex: hex(hash) };
-    HELD.set(row, h);
-  }
-  return h;
-}
-
-const NONE = hex([0, 0]);
-
 /** A row's values together, in UTF-16 units, up to which it is hashed again where it is needed: below it, hashing costs less than remembering the hash by the row (a WeakMap entry, which every collection walks). */
 export const SHORT_ROW = 256;
 
@@ -108,7 +90,7 @@ export function short(row: readonly (string | null)[]): boolean {
   return true;
 }
 
-/** The hashes of long rows, by their text arrays, as HELD keeps them but without the hex, which the comparison below never makes. */
+/** The hashes of long rows, by their text arrays, which nothing changes once they hold a row. */
 const LONG = new WeakMap<readonly (string | null)[], Hash>();
 
 /** Puts a row's hash in `hash`: worked out again for a short row and remembered for a long one, and no array made for it. */
@@ -161,6 +143,16 @@ function rowAt(text: string, at: number, row: readonly (string | null)[] | undef
   return hexAt(text, at, rhi) && hexAt(text, at + 8, rlo);
 }
 
+/** A row's hash as the worker writes it, 0 for none. */
+function rowHex(row: readonly (string | null)[] | undefined | 0): string {
+  if (!row) return "0000000000000000";
+  hashOf(row);
+  return hex([hash.hi, hash.lo]);
+}
+
+/** The digests of whole results, by the array a body carried their rows in. */
+const BODIES = new WeakMap<readonly (readonly (string | null)[])[], Digest>();
+
 /** The digest a held result is kept with: its rows' XOR, updated row by row. */
 export class Digest {
   hi = 0;
@@ -168,9 +160,9 @@ export class Digest {
 
   /** Adds a row to the XOR, or takes it out: XOR is its own inverse. */
   toggle(row: readonly (string | null)[]): void {
-    const [hi, lo] = held(row).hash;
-    this.hi = (this.hi ^ hi) >>> 0;
-    this.lo = (this.lo ^ lo) >>> 0;
+    hashOf(row);
+    this.hi = (this.hi ^ hash.hi) >>> 0;
+    this.lo = (this.lo ^ hash.lo) >>> 0;
   }
 
   /** The digest of `rows`, whose XOR this holds, as the worker writes it. */
@@ -180,7 +172,7 @@ export class Digest {
 
   /** The digest of `count` rows, whose XOR this holds, from the first and the last of them alone. */
   ends(count: number, first: readonly (string | null)[] | undefined, last: readonly (string | null)[] | undefined): string {
-    return `${count}:${hex([this.hi, this.lo])}:${count && first ? held(first).hex : NONE}:${count && last ? held(last).hex : NONE}`;
+    return `${count}:${hex([this.hi, this.lo])}:${rowHex(count && first)}:${rowHex(count && last)}`;
   }
 
   /** Another digest holding this one's XOR, to change without changing this one. */
@@ -196,5 +188,12 @@ export class Digest {
     const d = new Digest();
     for (const row of rows) d.toggle(row);
     return d;
+  }
+
+  /** The same of a body's own rows, which nothing changes: one body can be many subscriptions' result, and is read once. */
+  static ofBody(rows: readonly (readonly (string | null)[])[]): Digest {
+    let d = BODIES.get(rows);
+    if (d === undefined) BODIES.set(rows, (d = Digest.of(rows)));
+    return d.copy();
   }
 }
