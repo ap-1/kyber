@@ -344,7 +344,7 @@ Changes to non-driving tables can still stay on the delta path when Kyber can ma
 Under the default replica identity, WAL names an updated or deleted row by its key and leaves out the rest of the old row. A query that needs its old group, window partition, sublink value or `UNION` row keeps a map of the rows it has read, from each row's key to those values:
 
 - **How a map is made:** the observer hands the worker every row a run's scans return, and the worker notes the row's key and values. No other statement reads the table, and the map holds only rows the query read.
-- **How it stays current:** a turn moves each row its commits changed. A row can also come into view through another table's change, and the probe that reads it adds it to the map.
+- **How it stays current:** a turn moves each row its commits changed. A row can also come into view with no change of its own: through another table's change, or when a sub-select that stopped at an earlier row reads on. The probe that reads it adds it to the map.
 - **What an absent row means:** the query never read it, so the row was in none of its groups and its change has no old value to probe.
 - **When a map is too dear:** each query notes up to 10,000 rows of a table at every run. It notes more only while the run has taken 1 µs for each row and worker memory is under half its limit. The first change that needs a missing map runs, and that run makes the map whatever it costs.
 - **The cap:** a map holds at most `kyber.delta_members` rows (100,000). Past that, an update or a delete runs, and an insert stays on the path.

@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -3513,6 +3513,60 @@ describe("the delta path", { skip }, () => {
       await live.close();
     }
     assert.equal((await server()).delta_mismatches, 0, "no check found a difference");
+  });
+
+  test("a sub-select that stops at its first row reads on once that row goes: the rows it comes to are remembered as its run's are", async () => {
+    await sql.query("create table delta_es_items (id int primary key, owner int not null, g int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_es_notes (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_es_notes (g, v)");
+    await sql.query("insert into delta_es_items select x, x % 3, x % 6 from generate_series(1, 18) x");
+    // Four notes behind each value: a sub-select that needs one of them leaves the others unread, and the log of a note's update or deletion does not say its value.
+    await sql.query("insert into delta_es_notes select x, x % 6, 30 + x from generate_series(1, 24) x");
+    await sql.query("analyze delta_es_items, delta_es_notes");
+    const byIndex = sql.as({ settings: { enable_seqscan: "off", enable_bitmapscan: "off", enable_hashjoin: "off", enable_mergejoin: "off", enable_hashagg: "off" } });
+    const statements: [string, string][] = [
+      ["an exists", "select id from delta_es_items i where owner = $1 and exists (select 1 from delta_es_notes n where n.g = i.g and n.v > 30) order by id"],
+      ["a not exists", "select id from delta_es_items i where owner = $1 and not exists (select 1 from delta_es_notes n where n.g = i.g and n.v > 30) order by id"],
+      ["an in", "select id from delta_es_items i where owner = $1 and g in (select g from delta_es_notes n where n.v > 30) order by id"],
+      ["a max", "select id, (select max(v) from delta_es_notes n where n.g = i.g) as top from delta_es_items i where owner = $1 order by id"],
+      ["a min", "select id, (select min(v) from delta_es_notes n where n.g = i.g) as least from delta_es_items i where owner = $1 order by id"],
+      ["a limit", "select id, (select v from delta_es_notes n where n.g = i.g order by v desc limit 1) as top from delta_es_items i where owner = $1 order by id"],
+    ];
+    const lives: LiveQuery<Record<string, unknown>[]>[] = [];
+    for (const [, text] of statements) lives.push(await byIndex.watch<Record<string, unknown>>(text, [1]));
+    const step = async (write: string, said: string) => {
+      await sql.query(write);
+      for (const [k, [what, text]] of statements.entries()) {
+        await lives[k]!.sync();
+        await sameAsRun(lives[k]!.data, sql, text, [1], `${what}: ${said}`);
+      }
+    };
+    // Each query's first changes, which put it on the path with what its run read.
+    await step("update delta_es_items set g = g where id = 1", "an item it shows");
+    await step("update delta_es_notes set v = v + 1 where id = 6", "a note");
+    const start = await server();
+    // A value's notes go one at a time, from the end an index scan starts at: each deletion leaves the sub-select the next note, which no run has read.
+    for (const id of [1, 7, 13, 19]) await step(`delete from delta_es_notes where id = ${id}`, `value 1 loses note ${id}, the least of its notes`);
+    for (const id of [22, 16, 10, 4]) await step(`delete from delta_es_notes where id = ${id}`, `value 4 loses note ${id}, the greatest of its notes`);
+    // And the same by updates, which move a note to another value or under the sub-select's filter.
+    for (const id of [2, 8, 14, 20]) await step(`update delta_es_notes set g = 5 where id = ${id}`, `note ${id} moves from value 2 to value 5`);
+    for (const id of [3, 9, 15, 21]) await step(`update delta_es_notes set v = 0 where id = ${id}`, `note ${id} of value 3 falls under the filter`);
+    // Then writes of no order, to notes and items alike.
+    const rand = randomFrom(71);
+    let next = 100;
+    for (let round = 0; round < 150; round++) {
+      const kind = rand(10);
+      const [{ id }] = (await sql.query<{ id: number | null }>(`select (select id from delta_es_notes order by id offset ${rand(8)} limit 1) as id`)) as [{ id: number | null }];
+      if (kind < 3 || id === null) await step(`insert into delta_es_notes values (${next++}, ${rand(6)}, ${20 + rand(40)})`, `round ${round}, a note comes`);
+      else if (kind < 6) await step(`delete from delta_es_notes where id = ${id}`, `round ${round}, note ${id} goes`);
+      else if (kind < 8) await step(`update delta_es_notes set v = ${20 + rand(40)} where id = ${id}`, `round ${round}, note ${id} changes`);
+      else if (kind < 9) await step(`update delta_es_notes set g = ${rand(6)} where id = ${id}`, `round ${round}, note ${id} moves`);
+      else await step(`update delta_es_items set g = ${rand(6)}, owner = ${rand(2)} where id = ${1 + rand(18)}`, `round ${round}, an item moves`);
+    }
+    const end = await server();
+    assert.ok(end.deltas > start.deltas, "the path answered them");
+    assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
+    await Promise.all(lives.map((live) => live.close()));
   });
 
   test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, from the first run on and after each event that classifies the statement again", async () => {

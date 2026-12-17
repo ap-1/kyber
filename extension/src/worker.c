@@ -8024,29 +8024,20 @@ notes_run(MapNotes *n, LiveQuery *q, MemoryContext cxt)
 }
 
 /*
- * A probe's turn of `q` starts: what it reads joins the maps it has, once the result takes what it found (delta_finish). A row comes into what the query reads by a change of its own, which moves its map itself, or by another table's, after changes the query never saw: so the driving table's rows are noted where a secondary changed, and a secondary's where the driving table or another secondary did.
+ * A probe's turn of `q` starts: what it reads joins the maps it has, once the result takes what it found (delta_finish). A map says of a row it does not hold that the query never read it, so every row a probe reads goes to its table's map, whichever table's change the probe answers: a change brings in other rows of its own table too, where a scan that had stopped at the changed row (an EXISTS at its first match, a max through an index, a LIMIT) reads on to the row after it. Only a map that holds its tables whole has none to add.
  */
 static NotedMaps *
-notes_turn(MapNotes *n, LiveQuery *q, bool driving, List **secs, MemoryContext cxt)
+notes_turn(MapNotes *n, LiveQuery *q, MemoryContext cxt)
 {
 	DeltaQuery *d = q->delta;
 	int			nsec = kyber_delta_nsec(n->plan);
-	uint8		asked = 0;
-	int			s,
-				t;
+	uint8		asked = d->members != NULL ? 1 : 0;
+	int			s;
 
 	n->to = NULL;
 	for (s = 0; s < nsec; s++)
-	{
-		bool		others = driving;
-
-		if (d->members != NULL && secs[s] != NIL)
-			asked |= 1;
-		for (t = 0; t < nsec; t++)
-			others |= t != s && secs[t] != NIL;
-		if (d->corr[s] != NULL && others)
+		if (d->corr[s] != NULL)
 			asked |= 1 << (s + 1);
-	}
 	asked &= ~d->maps_whole;
 	return asked == 0 ? NULL : notes_ask(n, asked, 0xff, cxt);
 }
@@ -16852,7 +16843,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				}
 			}
 			if (noting)
-				noted = notes_turn(&notes, m, visible != NIL, sec_visible, batch);
+				noted = notes_turn(&notes, m, batch);
 			/* Its own limit, and only its own probes past it: a member before it that went past sent only itself to its run. */
 			dest.max_bytes = (Size) m->max_bytes;
 			dest.over = false;
@@ -17018,7 +17009,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						INSTR_TIME_ACCUM_DIFF(moving, rows_ended, rows_started);
 					}
 					else
+					{
 						kyber_maintain_delta_reset(kept);
+						/* What it read joined no read set, so a table it read whole is not one whose every change reaches the query: its rows stay in the maps, which may hold more than was read, and the maps are not said to hold their tables whole. */
+						if (noted != NULL)
+							noted->whole = 0;
+					}
 				}
 			}
 #if RING_PROBE_WATCHES

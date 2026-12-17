@@ -319,6 +319,18 @@ A later change to anything a probe read must reach its query, as a change to wha
   - The driving rows a probe reads by key reach the query by the ring's index of its keys (`ring_delta_note_key`), and its WatchLocks leave the driving tables out: a probe of a partitioned table reads every partition (`probes_partitions`), so they would reach the query with every write to a partition its statement prunes. A secondary probe reads driving rows by a partner's values, and keeps them.
   - On the ring, a commit the probe's snapshot does not show, which wrote before the probe's WatchLocks were installed, reaches the query too: by its frame where the batch read it (`ring_seen_after_probe`), and by the settle step where it is still to come (`ring_probe_settle`).
 
+### What a map says of a row it does not hold
+
+Where the log does not say what a row was, the worker's map of its table does (`DeltaQuery.members`, `corr`), and a row the map does not hold is taken as one the query never read: its change reaches no row of the result. So every row the statement's own plan reads goes to its table's map, in a run and in a probe alike, whichever table's change the probe answers.
+
+- **Taught by:**
+  - A probe noted a table's rows only where another table had changed, on the argument that a row comes into what a query reads by its own change or by another table's. A sub-select that stops at its first row (an `EXISTS` or `IN` under a nested loop, a `max` or `min` through an index, a `LIMIT 1`) reads on to the next row when the first is deleted: a row of the changed table itself, which no run had returned. Its own deletion then named a row the map did not hold, nothing was probed, and the result stayed as it was until a check repaired it (the fix that added this rule).
+- **Check:**
+  - `notes_turn` asks for every map the query holds, less those that hold their tables whole. A new condition there needs a proof that covers every plan that stops a scan early, not an argument from which table changed.
+  - Each executor a probe's turn starts whose rows can come into the result reads under `kyber_capture_note`: `kyber_capture_push` starts a capture that notes nothing until asked.
+  - A map is said to hold its table whole (`NotedMaps.whole`, `maps_whole`) only by a statement whose reads joined the read set: one abandoned part-way clears it.
+  - A test of a statement with a sub-select keeps several rows behind each value the sub-select looks up, and removes them one at a time from the end the scan starts at.
+
 ### A row's place past its snapshot
 
 A `ctid` names a row only while a snapshot that shows the row is held. After that, `VACUUM` can give its place to another row, and `TRUNCATE` numbers every place afresh.
