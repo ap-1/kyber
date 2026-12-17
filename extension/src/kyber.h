@@ -442,6 +442,15 @@ kyber_full_xid_near(TransactionId xid, uint64 near)
 /* How long a channel's lease lasts with no progress from its client (kyber_channel_touch). Past it the channel is lost: the worker drops its subscriptions (expire_channels), and its place in the table is the next channel's to take (take_slot). */
 #define KYBER_LEASE_SECONDS 60
 
+/*
+ * For a context a live query keeps while it lives: blocks of 1 kB, and whatever is over 128 bytes in a block of its
+ * own size. Doubling blocks would leave a third of a query's memory unused, in as many contexts as there are queries.
+ * The least size is the first block's, not zero: a context of no least size and a first block of 1 kB goes back to the
+ * list Postgres keeps its own small contexts on when it is deleted, and before the minor releases of November 2026 the
+ * next context to come off that list kept this one's limit of 128 bytes for a chunk in a block.
+ */
+#define KYBER_FITTED_SIZES 1024, 1024, 1024
+
 typedef struct KyberChannel KyberChannel;
 typedef enum KyberRoom
 {

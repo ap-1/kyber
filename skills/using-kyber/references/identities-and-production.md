@@ -266,7 +266,7 @@ Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.se
 | `conflicts`, `replay_misses` | Low (standby) | Tune `max_standby_streaming_delay` or shorten slow standby reruns |
 | `coalesced.dropped` | `0` | Inspect server logs for policies or constraints rejecting buffered writes at landing |
 
-Worker memory scales with result row count: with ~100-byte rows on the delta path (Postgres 18), a query holds about 15 KB at 20 rows, 23 KB at 100 rows, and 630 KB at 10,000 rows. Roughly 4,300 twenty-row queries fit in 64 MB.
+Worker memory scales with result row count: with ~100-byte rows on the delta path (Postgres 18), a query holds about 10 KB at 20 rows, 18 KB at 100 rows, and 610 KB at 10,000 rows. Roughly 6,600 twenty-row queries fit in 64 MB.
 
 ## Failure handling, types, and TLS
 

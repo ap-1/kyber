@@ -3323,6 +3323,7 @@ core_ring_hit_matches(int64 qid, const KyberRingTxnHeader *hdr, const char *chan
 }
 #endif
 static MemoryContext delta_cxt = NULL;
+static MemoryContext delta_queries_cxt = NULL;	/* the DeltaQueries alone: a slab, since any other context would round each up to 1 kB */
 static bool in_delta_check = false;
 
 /*
@@ -7193,7 +7194,7 @@ find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_s
 			return q;
 		}
 	}
-	cxt = AllocSetContextCreate(worker_cxt, "kyber query", ALLOCSET_SMALL_SIZES);
+	cxt = AllocSetContextCreate(worker_cxt, "kyber query", KYBER_FITTED_SIZES);
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
 	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	q->cxt = cxt;
@@ -12038,7 +12039,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 	kept->nslots = kept->nrows;
 	if (result->keys)
 	{
-		kept->seed_cxt = AllocSetContextCreate(q->cxt, "kyber delta rows", ALLOCSET_SMALL_SIZES);
+		kept->seed_cxt = AllocSetContextCreate(q->cxt, "kyber delta rows", KYBER_FITTED_SIZES);
 		MemoryContextSwitchTo(kept->seed_cxt);
 		kept->digests = palloc(sizeof(uint64) * kept->capacity);
 		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
@@ -12046,7 +12047,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		/* The rows the run read past its window, in a context of their own, which a query past the budget lets go of first (finish_run). */
 		if (result->ahead > 0 && kyber_delta_nsort(q->kept->delta) == 2)
 		{
-			kept->reserve_cxt = AllocSetContextCreate(q->cxt, "kyber delta reserve", ALLOCSET_SMALL_SIZES);
+			kept->reserve_cxt = AllocSetContextCreate(q->cxt, "kyber delta reserve", KYBER_FITTED_SIZES);
 			MemoryContextSwitchTo(kept->reserve_cxt);
 			kept->reserve = palloc(sizeof(DeltaSpare) * result->ahead);
 			for (i = 0; i < result->ahead; i++)
@@ -14530,7 +14531,7 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 	}
 	if (q->delta == NULL)
 	{
-		q->delta = MemoryContextAllocZero(delta_cxt, sizeof(DeltaQuery));
+		q->delta = MemoryContextAllocZero(delta_queries_cxt, sizeof(DeltaQuery));
 		q->delta->query = q;
 		dlist_init(&q->delta->ring_keys);
 		dlist_init(&q->delta->ring_rels);
@@ -20107,6 +20108,7 @@ kyber_worker_main(Datum arg)
 	sec_probe_faults_left = kyber_sec_probe_faults;
 #endif
 	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
+	delta_queries_cxt = SlabContextCreate(worker_cxt, "kyber delta query states", SLAB_DEFAULT_BLOCK_SIZE, sizeof(DeltaQuery));
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;

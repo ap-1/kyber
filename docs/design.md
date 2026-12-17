@@ -717,16 +717,17 @@ Measured on Postgres 18.7 (8-vCPU Google Axion VM, `kybersql/bench/key-memory.ts
 
 | Rows in each result | Off the path | On it, after a change | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
-| 1 | 6.6 KB | 9.2 KB | 10,000, 7,200 |
-| 20 | 9.7 KB | 15.3 KB | 6,800, 4,300 |
-| 100 | 12.7 KB | 23.3 KB | 5,100, 2,800 |
-| 10,000 | 201 KB | 630 KB | 325, 104 |
+| 1 | 4.7 KB | 7.0 KB | 14,000, 9,400 |
+| 20 | 6.1 KB | 9.9 KB | 10,700, 6,600 |
+| 100 | 11.3 KB | 17.7 KB | 5,800, 3,700 |
+| 10,000 | 200 KB | 610 KB | 327, 107 |
 
-Per-query overhead breaks down across four structures:
+Memory goes to five structures:
 
 - **Compact binary keys:** each row keeps a 16-byte hash plus its binary row key (just 4 bytes for fixed-width `int4`). On the delta path, rows also store keys, sort values, digest hashes, and (~20 bytes per row after the first change) key and order index entries.
 - **Shared key index:** each indexed key appears once per table regardless of how many queries hold it (~37 bytes/row when unshared). Twenty-four queries watching the same 10,000 rows (one statement or 24 RLS roles) hold 223 KB each vs. 1,317 KB without sharing, and memory returns as queries close.
-- **Shared statement text:** 2,000 parameterized queries on one statement hold 8.0 KB each whether the SQL is 53 bytes or 10 kB (vs. 28.2 KB if copied per query).
+- **Shared statement text:** 2,000 one-row parameterized queries on one statement hold 4.1 KB each whether the SQL is 40 bytes or 10 kB.
+- **Kept plans:** each distinct statement text keeps its own plan and classification, about 13 KB for a query of one table and 19 KB for a join of two, each with one live query, and 30 KB and 53 KB once a change has put the statement on the delta path. A 96 MB budget holds 6,800 of the first or 4,600 of the second before any change.
 - **RSS multiplier:** worker RSS is roughly 1.5× the budgeted context memory before counting touched shared buffers.
 
 ### Permanent Postgres allocations and sizing
@@ -735,7 +736,7 @@ Some allocations made during reruns remain inside the worker process for its lif
 
 - **Time-zone allowlist:** subscriber `TimeZone` must name a real file in Postgres's timezone directory (`pg_timezone_names`: 598 on Postgres 18, case-insensitive) or a fixed whole quarter-hour offset (`<+05:30>-05:30`); anything else is refused at subscribe time. Together these total ~700 zones (~17 MB worst case, more on system tzdata).
 - **Automatic recycling:** a worker whose budget fills with permanent allocations [recycles cleanly](#a-worker-that-holds-too-much) at most once every 10 minutes per database. Runs pushing such a worker past its budget wait for the next worker instead of failing, so an abusive role naming new custom settings or dropping functions causes at most a periodic resync rather than locking out other subscribers.
-- **Per-database sizing:** because the limit is per worker (per database), three active databases can use 3× as much. At the default 1/16 RAM share, a 1 GB host gets 64 MB (95–140 MB RSS, ~1/10 of RAM), a 4 GB host gets 256 MB (17,000–27,000 20-row queries), and a 32 GB host gets 2 GB (140,000–215,000 queries—more than one core can rerun simultaneously). Hosts running live queries in multiple databases should set an explicit absolute size.
+- **Per-database sizing:** because the limit is per worker (per database), three active databases can use 3× as much. At the default 1/16 RAM share, a 1 GB host gets 64 MB (95–140 MB RSS, ~1/10 of RAM), a 4 GB host gets 256 MB (26,000–43,000 20-row queries), and a 32 GB host gets 2 GB (210,000–340,000 queries—more than one core can rerun simultaneously). Hosts running live queries in multiple databases should set an explicit absolute size.
 
 ## A worker that holds too much
 

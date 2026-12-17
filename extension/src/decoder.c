@@ -144,20 +144,20 @@ may_fail(void)
 typedef struct DTerm
 {
 	AttrNumber	att;
+	char		kind;
+	bool		ready;
+	bool		unusable;		/* a type the plugin cannot read, or a term that raised: it is a match */
+	bool		costly;			/* it was stopped for the time it took (TERM_MS): a match the plugin presumes, as one past TERM_WORK is */
+	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
 	Oid			coltype;
 	Oid			fn;
 	Oid			coll;
 	Oid			type;
-	char		kind;
+	int			nelems;
 	char	   *hex;
-	bool		ready;
-	bool		unusable;		/* a type the plugin cannot read, or a term that raised: it is a match */
-	bool		costly;			/* it was stopped for the time it took (TERM_MS): a match the plugin presumes, as one past TERM_WORK is */
 	Size		bytes;			/* its value's length, as the read set gave it */
-	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
 	FmgrInfo	finfo;
 	Datum		value;
-	int			nelems;
 	Datum	   *elems;
 	bool	   *elemnulls;
 } DTerm;
@@ -174,9 +174,10 @@ typedef struct DRel
 	bool		coarse;
 	char		mode;
 	int			nkeyatts;
-	AttrNumber	keyatts[INDEX_MAX_KEYS];
-	Oid			keytypes[INDEX_MAX_KEYS];
-	Oid			keysend[INDEX_MAX_KEYS];
+	/* Each of nkeyatts, after the struct itself: a query that reads one key column need not hold room for 32. */
+	AttrNumber *keyatts;
+	Oid		   *keytypes;
+	Oid		   *keysend;
 	bool		keysend_ready;
 	List	   *ranges;
 	/*
@@ -1157,6 +1158,7 @@ snap_shows(Snap *s, TransactionId xid)
 	return true;
 }
 
+/* A range's terms in one piece, and each as its line was read let go of: the subscription's memory keeps one copy. */
 static void
 flush_terms(DRange *range, List **terms)
 {
@@ -1169,6 +1171,7 @@ flush_terms(DRange *range, List **terms)
 	range->terms = palloc(sizeof(DTerm) * range->nterms);
 	foreach(lc, *terms)
 		range->terms[i++] = *(DTerm *) lfirst(lc);
+	list_free_deep(*terms);
 	*terms = NIL;
 }
 
@@ -1251,31 +1254,40 @@ parse_readset(DSub *sub, const char *p, const char *end)
 					unsigned int relid;
 					char		mode;
 					int			off = 0;
+					int			nkeyatts = 0;
+					AttrNumber	keyatts[INDEX_MAX_KEYS];
+					Oid			keytypes[INDEX_MAX_KEYS];
 
 					if (sscanf(line, "R %u %c%n", &relid, &mode, &off) < 2)
 						return "a malformed table line";
-					rel = palloc0(sizeof(DRel));
-					rel->relid = relid;
-					rel->sec_idx = -1;
-					rel->coarse = mode == 'C';
-					rel->mode = mode;
 					if (mode == 'K')
 					{
 						char	   *s = line + off;
 
 						while (*s == ' ')
 							s++;
-						while (*s && rel->nkeyatts < INDEX_MAX_KEYS)
+						while (*s && nkeyatts < INDEX_MAX_KEYS)
 						{
-							rel->keyatts[rel->nkeyatts] = (AttrNumber) strtol(s, &s, 10);
+							keyatts[nkeyatts] = (AttrNumber) strtol(s, &s, 10);
 							if (*s != ':')
 								return "a malformed key column";
-							rel->keytypes[rel->nkeyatts++] = (Oid) strtoul(s + 1, &s, 10);
+							keytypes[nkeyatts++] = (Oid) strtoul(s + 1, &s, 10);
 							if (*s == ',')
 								s++;
 						}
-						rel->keyed = true;
 					}
+					rel = palloc0(sizeof(DRel) + nkeyatts * (2 * sizeof(Oid) + sizeof(AttrNumber)));
+					rel->keytypes = (Oid *) (rel + 1);
+					rel->keysend = rel->keytypes + nkeyatts;
+					rel->keyatts = (AttrNumber *) (rel->keysend + nkeyatts);
+					rel->nkeyatts = nkeyatts;
+					memcpy(rel->keytypes, keytypes, sizeof(Oid) * nkeyatts);
+					memcpy(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeyatts);
+					rel->relid = relid;
+					rel->sec_idx = -1;
+					rel->coarse = mode == 'C';
+					rel->mode = mode;
+					rel->keyed = mode == 'K';
 					sub->rels = lappend(sub->rels, rel);
 					range = NULL;
 					break;
@@ -1563,7 +1575,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	}
 	else
 	{
-		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
+		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", KYBER_FITTED_SIZES);
 		MemoryContext old = MemoryContextSwitchTo(cxt);
 
 		sub = palloc0(sizeof(DSub));
@@ -2222,11 +2234,14 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	fmgr_info_cxt(t->fn, &t->finfo, cxt);
 	getTypeBinaryInputInfo(type, &recv, &ioparam);
 	t->bytes = len;
-	initStringInfo(&buf);
-	enlargeStringInfo(&buf, len + 1);
+	/* As long as its bytes, and let go of once read: a StringInfo of its own would keep 1 kB for each term. */
+	buf.data = palloc(len + 1);
+	buf.maxlen = len + 1;
+	buf.cursor = 0;
 	buf.len = hex_decode(t->hex, len * 2, buf.data);
 	buf.data[buf.len] = '\0';
 	t->value = OidReceiveFunctionCall(recv, &buf, ioparam, -1);
+	pfree(buf.data);
 	if (t->kind == 'a')
 	{
 		Oid			elem = get_element_type(type);
