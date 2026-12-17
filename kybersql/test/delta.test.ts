@@ -1916,6 +1916,30 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("queries whose runs are slow and whose probes are not share one batch: a commit probes once for each", { timeout: 60_000 }, async () => {
+    await sql.query("create table delta_turns (id int primary key, owner int not null, s text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_turns (owner)");
+    await sql.query("insert into delta_turns select g, case when g <= 20 then 1 else 2 + g % 50 end, repeat('a', 49) || 'b' from generate_series(1, 2000) g");
+    await sql.query("analyze delta_turns");
+    // Twenty rows of a target that backtracks for a couple of milliseconds each, as in the test below: a run takes tens of milliseconds, and a probe of one row a twentieth of it.
+    const text = "select id, length(regexp_replace(s, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z')) as l from delta_turns where owner = 1 and id > $1::int order by id";
+    const n = 12;
+    const lives = await Promise.all(Array.from({ length: n }, (_, i) => sql.watch(text, [-i])));
+    const sync = () => Promise.all(lives.map((live) => live.sync({ timeout: 30_000 })));
+    await sync();
+    // A second run for each: after two slow ones in a row a query counts as expensive.
+    const first = await server();
+    await sql.query("alter table delta_turns alter column s set statistics 50");
+    for (const deadline = Date.now() + 30_000; (await server()).reruns < first.reruns + n; await sleep(20)) assert.ok(Date.now() < deadline, "the catalog change ran every query again");
+    await byPath((i) => sql.query("update delta_turns set s = s where id = $1", [i + 1]), sync, n, "a first change");
+    const before = await byPath((i) => sql.query("update delta_turns set s = s || 'c' where id = $1", [i + 6]), sync, n, "a change every query holds the row of");
+    const after = await server();
+    // Judged by their runs, each ended its batch, and the next batch probed for every query after it: up to 78 probes for 12 queries. A batch a stall cuts short leaves some to be probed for again.
+    assert.ok(after.probes - before.probes <= 2 * n, `${after.probes - before.probes} probes for ${n} queries`);
+    for (const [i, live] of lives.entries()) await sameAsRun(live.data, sql, text, [-i]);
+    await Promise.all(lives.map((live) => live.close()));
+  });
+
   test("a cheap probe turn between slow runs leaves the runs held to kyber.rerun_max_share", async () => {
     await sql.query("create table delta_share (id int primary key, owner int not null, s text) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_share (owner)");
