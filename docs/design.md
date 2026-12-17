@@ -2,7 +2,7 @@
 
 A live query re-reads its statement after every commit that can change the result, compares the new rows with the previous ones, and streams only the edits to the client. Both halves live in the `kyber` pure Postgres extension (`CREATE EXTENSION kyber`, plus `wal_level = logical` before Postgres 19): nothing runs outside Postgres except the driver over an ordinary connection, and a server without the extension refuses live queries while explaining what to install.
 
-- **Read half:** the observer records the index ranges each scan covered (as operator terms on any type) and the replica identity keys of returned rows, falling back to the whole table when a scan covers no range.
+- **Read half:** the observer records the range each scan covered, its index keys and [the rest of its `WHERE`](#conditions-beside-an-index) (as operator terms on any type), and the replica identity keys of returned rows, falling back to the whole table when a scan covers no range.
 - **Write half:** one background worker per database decodes WAL on that database's single logical slot.
 - **Who reruns:** the worker inside Postgres, using one snapshot per batch and one subtransaction per subscription under its own role.
 - **What reaches the client:** only the edits for results that actually changed.
@@ -32,7 +32,7 @@ The observer hooks into Postgres execution, so it sees what actually ran rather 
 
 - **Hidden scans:** scans inside row-level security policies and function bodies.
 - **Runtime probes:** the exact keys a nested loop probed during execution.
-- **Limited scans:** the rows a scan under `ORDER BY … LIMIT` returned before stopping. Under a top-level `LIMIT` over a B-tree index scan, the observer also records where the scan stopped: the last row's value in the first index column that varies. A write past such a window does not reach the query. Any other limited scan keeps its scan keys' range, or the whole table with none, so a write past its window reaches the query, which then finds nothing changed.
+- **Limited scans:** the rows a scan under `ORDER BY … LIMIT` returned before stopping. Under a top-level `LIMIT` over a B-tree index scan, the observer also records where the scan stopped: the last row's value in the first index column that varies. A write past such a window does not reach the query. Any other limited scan keeps the range of its scan keys and filter, or the whole table with neither, so a write past its window reaches the query, which then finds nothing changed.
 
 Static plans and SQL text miss all of these. Without the extension, live queries could only track table by table, rerunning on every commit to a read table and sending every change over the network ([Measured](#measured)). With the extension, commits reach only the queries whose ranges or returned rows they touched, and only the edits of changed results leave Postgres.
 
@@ -1043,8 +1043,43 @@ A commit can change a query's result only by making at least one scan return dif
 
 Scan capture handles special plan shapes conservatively so no change slips through:
 
-- **Unreturned rows and bitmap `AND`:** a row in a range that failed other filter conditions cannot alter the result unless updated into them; a bitmap `AND` records only its first child, which always executes and is a superset of the `AND`.
+- **Unreturned rows and bitmap `AND`:** a row in a range that failed other filter conditions cannot alter the result unless updated into them, so a range also holds [the conditions a term can say](#conditions-beside-an-index); a bitmap `AND` records its first child, which always executes and is a superset of the `AND`, with the conditions of the rest from the bitmap heap scan's recheck.
 - **Nested loops and replica identities:** a nested loop's inner scan records one range per distinct probed key so unprobed keys never trigger reruns. Under `REPLICA IDENTITY FULL`, old rows are checked against terms too; tables with no replica identity are watched whole because changes omit old rows; index-only scans are disabled during capture so scans always return row keys.
+
+### Conditions beside an index
+
+A scan checks the rest of its `WHERE` on each row its index finds, and returns only the rows that pass. Those conditions narrow the recorded range too:
+
+```sql
+select id, title from issues where project = 5 and assignee = 7 and not done
+-- with an index on project alone: reads project = 5 and assignee = 7 and done = false
+```
+
+A write to another assignee's issue then reaches no query on the project but its own. The observer records these conditions, on a scan of any kind:
+
+| Condition | Recorded |
+| --- | --- |
+| `assignee = $1`, and `<`, `<=`, `>`, `>=` | The comparison |
+| `status in ('open', 'doing')`, `id = any($1)` | The list, of up to 64 values |
+| `done`, `not done`, `done is true`, `deleted_at is null` | The value, or NULL |
+| `(at, id) < ($1, $2)` | Its first column's bound, `at <= $1` |
+| `assignee = $1 or reviewer = $1` | A range for each side, for the first `OR`, up to 16 sides |
+| A partial index's own `where` | Its conditions |
+| `owner = current_setting('app.user')::int` | The value the run compared with |
+| `owner = (select auth.uid())` | The value the sub-select returned |
+
+The last two are how a row-level security policy usually names its user, so a write to one user's row asks nothing of the others. Any other condition is left out, which only widens the range:
+
+- **Functions of the column:** `lower(email) = $1`.
+- **Conditions most rows pass:** `<>`, `not in` and `like`.
+- **Values that differ by row:** a join's other side, or a correlated sub-select.
+- **Functions of the application's own:** a PL/pgSQL `current_user_id()` called by itself is left out, and inside `(select …)` is recorded. A bare `current_setting(…)` or `current_user` is left out too where the statement could run code that sets it between two rows. That is a function or a type that is not Postgres's own (an enum, a domain, `citext`), or a Postgres function that runs a query, such as `table_to_xml`. `(select current_setting(…))` is recorded either way, since its value is taken once.
+
+Past a limit, a range keeps fewer of its conditions, down to its index keys alone, which only widens it:
+
+- **A range:** 16 such conditions, and a list of 64 values, since a write asks each value of every query it is checked against.
+- **Beside index keys:** a value of 32 kB.
+- **A table:** 64 ranges with conditions beside index keys, as under a nested loop, and 64 kB of their values together. Four ranges where a unique index finds each row, since the conditions would be asked of that row alone.
 
 ### Safe term evaluation
 
@@ -1090,9 +1125,9 @@ The output plugin indexes registered read sets by relation, row key, equality te
 Each read set is placed into the most selective index its scans allow:
 
 - **Row-key index:** keys returned by scans are stored once per table with all referencing read sets, so queries reading overlapping rows share entries. Keys longer than 157 bytes (such as URLs) are stored as a 16-byte digest—any digest collision only triggers an extra rerun that finds no change, so digests stay until the query's next run.
-- **Compound equality hash:** for each range, the plugin hashes all usable equality terms together (`tenant = 1 and owner = $1`).
+- **Compound equality hash:** for each range, the plugin hashes all usable equality terms together (`tenant = 1 and owner = $1`), its index's and its filter's. A range whose index gives it an interval and no equality keeps that interval, since a filter's equality that every page shares (`published and id < $1`) would put them all in one bucket.
 - **Priority search tree for intervals:** when a range lacks usable equalities, the plugin indexes an interval on one column—preferring bounded windows (`d >= $1 and d < $2`) over single bounds (`id > $1`). Each column's tree splits by lower bound and keeps the largest upper bound at every subtree root for `O(log n + k)` lookup across `n` intervals with `k` matches. It supports built-in, immutable, leakproof same-type comparisons on integers, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, and `text`/`varchar` under the `C` collation; bounds over 8 KiB stay on the scan list.
-- **Fallback verification:** ranges with neither equalities nor indexable intervals are checked on every table change. Every change looks up new-row values and old-row keys (or old-row values for whole-row read sets) and verifies candidates with their own operators; unplaceable changes (retyped column, unchanged TOASTed value, missing key) check every read set on the relation.
+- **Fallback verification:** ranges with neither equalities nor indexable intervals are checked on every table change. Every change looks up new-row values and old-row keys (or old-row values for whole-row read sets) and verifies candidates with their own operators; a change one hash group or interval column cannot place (retyped column, unchanged TOASTed value) checks that group's or that column's read sets, and one with no key checks every indexed read set on the relation.
 
 ### Indexed pages and type rules
 
@@ -1155,6 +1190,21 @@ Range and page matching on Postgres 18.7 (8-vCPU VM, `kybersql/bench/matcher.ts`
 | A date window | In one | 100,000, 1 | 31.5 ms, 0.47 ms |
 | A page with no bound (`order by id limit $2`) | Past every page | 100,000, 0 | 36.7 ms, 0.23 ms |
 | A page with no bound | Into one | 100,000, 1 | 37.2 ms, 1.1 ms |
+
+Conditions beside an index on Postgres 18.7 (8-vCPU VM, `kybersql/bench/matcher.ts`, 10,000 live queries that share `project = 1`, worker CPU per write, medians of three runs of 200 sequential single-row updates). Before, an index on the project alone woke every one of them on each write to it:
+
+| Each query's own condition | A write reaching none, before and now | A write reaching one, before and now |
+| --- | --- | --- |
+| `assignee = $1` | 34.6 ms, 0.05 ms | 24.0 ms, 0.09 ms |
+| `status in ('open', 'doing') and assignee = $1` | 36.2 ms, 0.06 ms | 24.0 ms, 0.35 ms |
+| `not done and assignee = $1` | 35.3 ms, 0.05 ms | 21.2 ms, 0.36 ms |
+| A row-level security policy's `assignee = (select current_setting('app.user')::int)` | 62.3 ms, 0.05 ms | 41.6 ms, 0.35 ms |
+| `(at, id) > ($1, 0)`, a page | 35.8 ms, 1.4 ms | 21.5 ms, 1.5 ms |
+| `at >= $1 and at < $2`, in the index | 1.9 ms, 1.9 ms | 2.1 ms, 2.0 ms |
+| `at in ($1, $2)`, in the index | 1.3 ms, 1.4 ms | 1.4 ms, 1.5 ms |
+
+- **The last three rows:** the queries share the project's bucket, so a write to it is checked against all 10,000 and wakes only those it reaches.
+- **Latency under the policy:** an update reached its live query in 0.09 ms at the median, down from 57 ms.
 
 Worker CPU per append past every page previously scaled linearly with query count and now sits below clock resolution over 20 writes (without the last-row upper bound, every page interval matched appends and the tree alone took 1.2 s CPU per append at 100,000 queries):
 
@@ -1276,7 +1326,7 @@ Kyber's test suites cover Postgres 14 through 19 across extension regression tes
 ### Extension, matching, and access tests
 
 - **`extension/test/` (`pg_regress`, Postgres 14–19):** exercises `kyber.subscribe` and `kyber.next` across query shapes and refusals (bitmap `AND` stopping early on generic plans, enum and array keys, rollbacks, `DateStyle` shifts, in-transaction column retypes, partition attaches).
-- **`kybersql/test/matcher.test.ts`:** verifies zero read-set checks on non-matching writes across `text`, `varchar`, compound indexes, intervals, and pages. With `KYBER_ORACLE`, fuzzes byte-distinct equal values (nondeterministic collations, `citext`, `bpchar`, `numeric`, `interval`, floats, domains, compressed/TOASTed text, compound indexes) and boundary moves against fresh runs; `-DKYBER_CHECK_INDEX` verifies every change against an exhaustive scan.
+- **`kybersql/test/matcher.test.ts`:** verifies zero read-set checks on non-matching writes across `text`, `varchar`, compound indexes, intervals, pages, and conditions beside an index. Random queries over every kind of condition, under random plans, and eleven forms of row-level security policy are held to fresh runs after random writes. With `KYBER_ORACLE`, fuzzes byte-distinct equal values (nondeterministic collations, `citext`, `bpchar`, `numeric`, `interval`, floats, domains, compressed/TOASTed text, compound indexes) and boundary moves against fresh runs; `-DKYBER_CHECK_INDEX` verifies every change against an exhaustive scan.
 - **`kybersql/test/terms.test.ts`:** tests `timestamptz` vs. `date`/`timestamp` under custom time zones (while sibling terms still narrow ranges), raising terms during decoding (altered composites, renamed enums, trailing-escape `LIKE` under `pg_trgm`) without killing the worker, and size/time-capped terms falling back to full runs (including on the commit ring).
 - **`kybersql/test/lockdown.test.ts`:** tests `REVOKE`/`GRANT` access control, `as_role` exemptions, live query termination on privilege or membership revocation, individual driver function revocations, persistence across `pg_dump`/`pg_restore`, `ALTER EXTENSION … UPDATE`, and `DROP`/`CREATE EXTENSION`, plus role-tightened `kyber.rerun_timeout` and `kyber.rerun_max_share`.
 - **`kybersql/test/settings.test.ts`:** compares live results against matching client sessions across `search_path`, policy settings, `pg_db_role_setting` precedence (excluding bootstrap role), `connection`/URL `options`, formatting settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`), cross-database `ALTER ROLE`/`ALTER DATABASE`, and config reloads.

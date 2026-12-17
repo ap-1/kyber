@@ -232,7 +232,7 @@ _PG_init(void)
 							   "Set in the statement that calls kyber.subscribe, so that the first result has every commit the primary had then. Ignored on a primary.",
 							   &kyber_subscribe_after, "", PGC_USERSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.qual_capture",
-							 "Whether to extract SeqScan WHERE predicates (qpqual) and ORDER BY ... LIMIT N watermarks into read sets.",
+							 "Whether the rest of a scan's WHERE and an ORDER BY ... LIMIT's last row narrow the range it is recorded to have read.",
 							 "Eliminates false wakeups on unindexed filters and historical writes outside top-N ordered windows.",
 							 &kyber_qual_capture, true, PGC_USERSET, 0, NULL, NULL, NULL);
 #ifdef KYBER_FAULTS

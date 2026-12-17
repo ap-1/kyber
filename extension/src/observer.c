@@ -5,9 +5,11 @@
  * A scan of a table records a dependency on it:
  *
  * - an index scan or a bitmap heap scan records the range its scan keys covered, each time its
- *   keys change (a nested loop's inner side rescans with a new key per outer row), and the
- *   replica identity key of every row it returned;
- * - any other scan (sequential, TID, index-only) records the whole table.
+ *   keys change (a nested loop's inner side rescans with a new key per outer row), with what its
+ *   filter checked beside them, and the replica identity key of every row it returned;
+ * - a sequential scan records what its filter checked as its range, and those keys;
+ * - any other scan (TID, index-only, in a parallel worker), and one whose filter says nothing a
+ *   term can, records the whole table.
  *
  * Every relation the plan depends on (a partitioned table's parent, a view) is recorded too, so
  * that DDL on it reaches the query.
@@ -30,6 +32,7 @@
 #include "postgres.h"
 
 #include "access/amapi.h"
+#include "access/detoast.h"
 #include "access/stratnum.h"
 #include "access/sysattr.h"
 #include "access/htup_details.h"
@@ -60,6 +63,7 @@
 #include "optimizer/cost.h"
 #include "optimizer/planner.h"
 #include "nodes/primnodes.h"
+#include "parser/parse_coerce.h"
 #include "parser/parser.h"
 #include "port/pg_bswap.h"
 #include "utils/array.h"
@@ -82,6 +86,15 @@
 #include "keypile.h"
 
 #define MAX_RANGES_PER_REL 256
+/* The terms of a filter that narrow a range, the arms of an OR that make a range each, the ranges of a table they narrow (fewer where each is one row, found by a unique index: its filter is asked of that row alone), the values of a list, each of which a write asks of every read set it is checked against, and beside an index's keys the bytes of a value, which each of those ranges holds again: past any, the range is the wider one without. */
+#define MAX_FILTER_TERMS 16
+#define MAX_FILTER_WAYS 16
+#define MAX_FILTERED_RANGES 64
+#define MAX_FILTERED_ROWS 4
+#define MAX_FILTER_LIST 64
+#define MAX_FILTER_VALUE 32768
+/* What the ranges of one table hold between them of the values of filters beside an index's keys, as they are kept, in hex: 64 kB of values. A term past it is left out. */
+#define MAX_FILTER_BYTES 131072
 #define MAX_KEYS_PER_REL 20000
 #define MAX_DEPENDENCIES 256
 #define MAX_TYPE_DEPENDENCIES 256
@@ -94,6 +107,7 @@ typedef struct Term
 	Oid			coll;
 	Oid			type;			/* the value's type; for an array, the array's */
 	char		kind;			/* v, a, n, m: see kyber.h */
+	bool		filter;			/* of a scan's filter, or its index's predicate, and not of its index's keys */
 	char	   *value;			/* the value's binary form, in hex */
 } Term;
 
@@ -117,6 +131,8 @@ typedef struct CapRel
 	Oid			keytypes[INDEX_MAX_KEYS];
 	Oid			keysend[INDEX_MAX_KEYS];
 	List	   *ranges;
+	int			spare;			/* of them, those an OR's arms made past the one a scan's keys would: they do not bring the table nearer to being read whole */
+	Size		filter_bytes;	/* the values its ranges hold of filters */
 	KeyPile		keys;			/* of the rows its scans returned, where it is watched by key */
 	int			nscans;			/* the scans of it started in this capture, a function's body's among them */
 } CapRel;
@@ -132,15 +148,22 @@ typedef struct KeySource
 	Datum	   *last;
 	int		   *lastflags;
 	bool		seen;
+	Term	   *predicate;		/* of a partial index: the terms every row it holds passes */
+	int			npredicate;
+	bool		one_row;		/* its keys find at most one row: they are equalities on every column of a unique index */
 } KeySource;
 
 /* Per-hook state owned by cap_cxt so it remains valid after ExecutorEnd frees es_query_cxt and removes NodeHook from node_hooks. */
 typedef struct CapHookState
 {
 	CapRel	   *rel;
-	/* Plan-independent SeqScan qpqual extraction */
+	/* A sequential scan's filter is the range it read */
 	bool		use_qual;
 	bool		qual_recorded;
+	/* What the scan's filter says of every row it returns, read at this run's first call, in cap_run_cxt */
+	bool		filter_read;
+	bool		filter_never;	/* no row passes it */
+	List	   *filter_ways;	/* Range: each way a row can pass it, one but for an OR's; NIL where it says nothing a term can */
 	/* ORDER BY ... LIMIT N watermark tracking */
 	bool		wm_active;
 	AttrNumber	wm_att;
@@ -174,6 +197,7 @@ typedef struct NodeHook
 	LimitState *wm_limit;		/* only read while es_query_cxt is alive */
 	CapHookState *state;		/* owned by cap_cxt */
 	bool		noted;			/* its rows are ones the worker asked to see (kyber_capture_note) */
+	struct EstateHooks *eh;		/* its executor state's */
 } NodeHook;
 
 /* The nodes one executor state hooked, removed when its memory goes. */
@@ -182,6 +206,7 @@ typedef struct EstateHooks
 	MemoryContextCallback cb;
 	PlanState  *root;
 	List	   *nodes;
+	Bitmapset  *fixed;			/* the executor parameters of one value for the whole run: its uncorrelated InitPlans' */
 } EstateHooks;
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
@@ -233,6 +258,7 @@ static List *cap_sources = NIL;	/* the key sources hooked: arrays that end at a 
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
 static bool cap_calls_bodies = false;	/* a plan called a function whose body no plan shows (any_procedural_function) */
+static bool cap_may_set = false;	/* a plan called what could set a setting or the role under the run (session_fixed) */
 static List *cap_types = NIL;	/* every type looked into for the relations of its composite types: see type_relations */
 static int	cap_type_relations = 0;	/* how many of cap_depends are those */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
@@ -266,6 +292,7 @@ typedef struct KyberCaptureFrame
 	List	   *cap_rels;
 	List	   *cap_depends;
 	bool		cap_calls_bodies;
+	bool		cap_may_set;
 	List	   *cap_types;
 	int			cap_type_relations;
 	List	   *cap_watches;
@@ -311,6 +338,7 @@ typedef struct PlanVerdict
 	bool		cannot_share;	/* see kyber_plan_shares_a_run */
 	bool		cannot_probe;	/* see kyber_plan_probes_alone */
 	bool		calls_bodies;	/* it calls a function whose body no plan shows: see any_procedural_function */
+	bool		may_set;		/* it calls what could set a setting or the role under the run: see session_fixed */
 	Bitmapset  *cast_params;	/* the parameters a cast reads as a date or a time at each run: see cast_reads */
 	Oid		   *types;			/* the types of the plan's values that are not Postgres's own: see made_type */
 	int			ntypes;
@@ -701,6 +729,30 @@ source_keys(KeySource *src, ScanKey *keys, Relation *index, bool *ready)
 	}
 }
 
+/* The key that holds a scan key's value: a row comparison's is its first column's. */
+static ScanKey
+value_key(ScanKey k)
+{
+	return k->sk_flags & SK_ROW_HEADER ? (ScanKey) DatumGetPointer(k->sk_argument) : k;
+}
+
+static void index_predicate(KeySource *src, Relation index, Relation heap);
+
+/* Whether a scan's keys are one equality for each column of a unique index. */
+static bool
+finds_one_row(const ScanKeyData *keys, int nkeys, Relation index)
+{
+	Bitmapset  *pinned = NULL;
+	int			i;
+
+	if (!index->rd_index->indisunique || index->rd_rel->relam != BTREE_AM_OID)
+		return false;
+	for (i = 0; i < nkeys; i++)
+		if (!(keys[i].sk_flags & (SK_ROW_HEADER | SK_SEARCHARRAY | SK_SEARCHNULL | SK_SEARCHNOTNULL)) && keys[i].sk_strategy == BTEqualStrategyNumber)
+			pinned = bms_add_member(pinned, keys[i].sk_attno);
+	return bms_num_members(pinned) == IndexRelationGetNumberOfKeyAttributes(index);
+}
+
 static void
 key_source(KeySource *src, PlanState *ps, Relation heap)
 {
@@ -719,53 +771,133 @@ key_source(KeySource *src, PlanState *ps, Relation heap)
 	src->lastflags = palloc0(sizeof(int) * Max(src->nkeys, 1));
 	for (i = 0; i < src->nkeys; i++)
 	{
-		ScanKey		k = &keys[i];
+		ScanKey		k = value_key(&keys[i]);
 
-		if (k->sk_flags & SK_ROW_HEADER)
-		{
-			src->typbyval[i] = true;	/* a pointer to the row's keys: compared by address */
-			continue;
-		}
 		src->types[i] = key_type(k, index, heap, k->sk_attno > 0 ? index->rd_index->indkey.values[k->sk_attno - 1] : 0);
 		if (OidIsValid(src->types[i]))
 			get_typlenbyval(src->types[i], &src->typlen[i], &src->typbyval[i]);
 		else
-			src->typbyval[i] = true;	/* unknown: the range is not recorded (record_range coarsens) */
+			src->typbyval[i] = true;	/* unknown: the range has no term of it (record_range) */
 	}
+	src->one_row = finds_one_row(keys, src->nkeys, index);
+	if (kyber_qual_capture && !cap_core_mode)
+		index_predicate(src, index, heap);
+}
+
+/* Whether an index's terms say what a filter's does: a partial index's predicate, or a condition the scan checks again. */
+static bool
+has_term(const Term *terms, int n, const Term *t)
+{
+	int			i;
+
+	for (i = 0; i < n; i++)
+		if (terms[i].att == t->att && terms[i].kind == t->kind && terms[i].fn == t->fn && terms[i].coll == t->coll && terms[i].type == t->type &&
+			(terms[i].value == t->value || (terms[i].value && t->value && strcmp(terms[i].value, t->value) == 0)))
+			return true;
+	return false;
+}
+
+/*
+ * Keeps a range a scan read: its index's terms, with those of its filter in each way a row can pass it. Fewer terms
+ * cover more rows, so a range is kept without its filter's past `most` of the table, as under a nested loop.
+ */
+static void
+keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, int most)
+{
+	List	   *ways = st->filter_ways;
+	Range	   *range;
+	ListCell   *lc;
+	bool		bare = false;
+	int			kept = 0;
+
+	if (st->filter_never)
+		return;
+	if (n > 0 && list_length(rel->ranges) + list_length(ways) > most)
+		ways = NIL;
+	if (ways == NIL)
+	{
+		/* No term: the scan read the whole table, or the whole index. */
+		if (n == 0)
+		{
+			coarsen(rel);
+			return;
+		}
+		range = palloc(sizeof(Range));
+		range->nterms = n;
+		range->terms = terms;
+		rel->ranges = lappend(rel->ranges, range);
+	}
+	foreach(lc, ways)
+	{
+		Range	   *way = lfirst(lc);
+		int			i;
+
+		range = palloc(sizeof(Range));
+		range->nterms = n;
+		range->terms = palloc(sizeof(Term) * (n + way->nterms));
+		if (n > 0)
+			memcpy(range->terms, terms, sizeof(Term) * n);
+		for (i = 0; i < way->nterms; i++)
+		{
+			Size		len = n > 0 && way->terms[i].value ? strlen(way->terms[i].value) : 0;
+
+			if (has_term(terms, n, &way->terms[i]) || rel->filter_bytes + len > MAX_FILTER_BYTES)
+				continue;
+			range->terms[range->nterms++] = way->terms[i];
+			rel->filter_bytes += len;
+		}
+		/* Arms that kept none of their terms are one range between them, of the index's keys alone. */
+		if (range->nterms == n && bare)
+			continue;
+		bare = bare || range->nterms == n;
+		rel->ranges = lappend(rel->ranges, range);
+		kept++;
+	}
+	/* A table is read whole past as many ranges of its scans' keys as ever: an OR's arms count as the one range they stand for. */
+	if (kept > 0)
+		rel->spare += kept - 1;
+	if (list_length(rel->ranges) - rel->spare > MAX_RANGES_PER_REL)
+		coarsen(rel);
+}
+
+/*
+ * The function that bounds a row comparison's first column: `(at, id) < (x, y)` holds no row whose `at` is above x, so
+ * it is that of `at <= x`. InvalidOid where the operator family has none.
+ */
+static Oid
+row_bound_fn(Oid opfamily, Oid lefttype, Oid righttype, int strategy)
+{
+	Oid			opno = get_opfamily_member(opfamily, lefttype, righttype,
+										   strategy == BTLessStrategyNumber || strategy == BTLessEqualStrategyNumber
+										   ? BTLessEqualStrategyNumber : BTGreaterEqualStrategyNumber);
+
+	return OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
 }
 
 /* Records the range a scan's keys cover now. */
 static void
-record_range(CapRel *rel, KeySource *src, Relation heap)
+record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 {
 	ScanKey		keys;
 	Relation	index;
 	bool		ready;
 	Term	   *terms;
+	int			most = src->one_row ? MAX_FILTERED_ROWS : MAX_FILTERED_RANGES;
 	int			n = 0;
 	int			i;
-	Range	   *range;
 
 	source_keys(src, &keys, &index, &ready);
-	terms = palloc0(sizeof(Term) * Max(src->nkeys, 1));
+	terms = palloc0(sizeof(Term) * Max(src->nkeys + src->npredicate, 1));
 	for (i = 0; i < src->nkeys; i++)
 	{
-		ScanKey		k = &keys[i];
-		AttrNumber	att;
+		ScanKey		k = value_key(&keys[i]);
+		AttrNumber	att = index->rd_index->indkey.values[k->sk_attno - 1];
 		Term	   *t = &terms[n];
+		Oid			send;
 
-		/* A row comparison is left out: fewer terms cover more rows. */
-		if (k->sk_flags & SK_ROW_HEADER)
-			continue;
-		att = index->rd_index->indkey.values[k->sk_attno - 1];
+		/* An index on an expression: the term is not on a column, so it is left out. */
 		if (att == 0)
-		{
-			/* An index on an expression: the term is not on a column. */
-			coarsen(rel);
-			return;
-		}
-		t->att = att;
-		t->coltype = TupleDescAttr(RelationGetDescr(heap), att - 1)->atttypid;
+			continue;
 		if (k->sk_flags & SK_ISNULL)
 		{
 			if (k->sk_flags & SK_SEARCHNULL)
@@ -777,40 +909,34 @@ record_range(CapRel *rel, KeySource *src, Relation heap)
 		}
 		else
 		{
-			Oid			send;
+			Oid			fn = k->sk_func.fn_oid;
 
+			if (k != &keys[i])
+				fn = index->rd_rel->relam == BTREE_AM_OID
+					? row_bound_fn(index->rd_opfamily[k->sk_attno - 1], index->rd_opcintype[k->sk_attno - 1],
+								   OidIsValid(k->sk_subtype) ? k->sk_subtype : index->rd_opcintype[k->sk_attno - 1], keys[i].sk_strategy)
+					: InvalidOid;
+			/* A stable operator may read a setting, and the decoder calls it under the worker's, not this run's: a timestamptz against a date reads TimeZone. The term is left out, as the decoder would count it a match, and the range covers more rows. */
+			if (!OidIsValid(fn) || !binary_io(src->types[i], &send) || func_volatile(fn) != PROVOLATILE_IMMUTABLE)
+				continue;
 			t->kind = (k->sk_flags & SK_SEARCHARRAY) ? 'a' : 'v';
 			t->type = src->types[i];
-			t->fn = k->sk_func.fn_oid;
+			t->fn = fn;
 			t->coll = k->sk_collation;
-			if (!OidIsValid(t->fn) || !binary_io(t->type, &send))
-			{
-				coarsen(rel);
-				return;
-			}
-			/* A stable operator may read a setting, and the decoder calls it under the worker's, not this run's: a timestamptz against a date reads TimeZone. The term is left out, as the decoder would count it a match, and the range covers more rows. */
-			if (func_volatile(t->fn) != PROVOLATILE_IMMUTABLE)
-			{
-				memset(t, 0, sizeof(Term));
-				continue;
-			}
 			t->value = binary_hex(send, k->sk_argument);
 		}
+		t->att = att;
+		t->coltype = TupleDescAttr(RelationGetDescr(heap), att - 1)->atttypid;
 		n++;
 	}
-	if (n == 0)
-	{
-		/* No term: the scan read the whole index. */
-		coarsen(rel);
-		return;
-	}
-	range = palloc(sizeof(Range));
-	range->nterms = n;
-	range->terms = terms;
-	rel->ranges = lappend(rel->ranges, range);
-	if (list_length(rel->ranges) > MAX_RANGES_PER_REL)
-		coarsen(rel);
+	if (n == 0 || list_length(rel->ranges) < most)
+		for (i = 0; i < src->npredicate; i++)
+			terms[n++] = src->predicate[i];
+	keep_range(rel, st, terms, n, most);
 }
+
+/* The flags that say what a scan key's value is: an index's own, such as a descending column's, come as its scan starts. */
+#define KEY_FLAGS (SK_ISNULL | SK_SEARCHARRAY | SK_SEARCHNULL | SK_SEARCHNOTNULL)
 
 /* Whether a scan's keys changed since they were last recorded, and the new keys kept if so. */
 static bool
@@ -825,9 +951,9 @@ keys_changed(KeySource *src)
 	source_keys(src, &keys, &index, &ready);
 	for (i = 0; i < src->nkeys && !changed; i++)
 	{
-		ScanKey		k = &keys[i];
+		ScanKey		k = value_key(&keys[i]);
 
-		if (k->sk_flags != src->lastflags[i])
+		if ((k->sk_flags & KEY_FLAGS) != src->lastflags[i])
 			changed = true;
 		else if (!(k->sk_flags & SK_ISNULL) && !datumIsEqual(k->sk_argument, src->last[i], src->typbyval[i], src->typlen[i]))
 			changed = true;
@@ -836,10 +962,10 @@ keys_changed(KeySource *src)
 		return false;
 	for (i = 0; i < src->nkeys; i++)
 	{
-		ScanKey		k = &keys[i];
+		ScanKey		k = value_key(&keys[i]);
 
-		src->lastflags[i] = k->sk_flags;
-		src->last[i] = (k->sk_flags & (SK_ISNULL | SK_ROW_HEADER)) || src->typbyval[i] ? k->sk_argument : datumCopy(k->sk_argument, false, src->typlen[i]);
+		src->lastflags[i] = k->sk_flags & KEY_FLAGS;
+		src->last[i] = (k->sk_flags & SK_ISNULL) || src->typbyval[i] ? k->sk_argument : datumCopy(k->sk_argument, false, src->typlen[i]);
 	}
 	src->seen = true;
 	return true;
@@ -936,11 +1062,7 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 		coarsen(rel);
 }
 
-/*
- * Plan-independent predicate extraction from Scan->plan.qual (qpqual): turns an
- * unindexed SeqScan with WHERE col = $1 into an exact predicate range instead
- * of a coarse whole-table watch.
- */
+/* Whether an operator is one of Postgres's own comparisons, which a term can make of a value outside the query. */
 static bool
 op_is_builtin_btree(Oid opno, Oid fn)
 {
@@ -1037,136 +1159,510 @@ has_qual_rhs_shape(Node *rhs, Oid *valtype)
 	return false;
 }
 
-static bool
-extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_out)
+/*
+ * What a scan's filter says of the rows it returns, as terms beside its index's: a filter `status = 'open'` over an
+ * index on `project` refuses every row of the project that is not open, so a change to one reaches no result. A clause
+ * no term can say, such as a function's, is left out, and the range covers more rows. So is one that takes its value
+ * from another row, which a join or a sublink passes down.
+ */
+typedef enum FilterSays
 {
-	List	   *quals = ss->ps.plan->qual;
-	Index		scanrelid = ((Scan *) ss->ps.plan)->scanrelid;
-	ListCell   *lc;
-	int			cap = list_length(quals);
-	Term	   *terms = NULL;
-	int			n = 0;
+	SAYS_NOTHING,
+	SAYS_TERM,
+	SAYS_NEVER					/* no row passes it */
+} FilterSays;
 
-	if (cap == 0)
+typedef struct FilterOf
+{
+	Relation	heap;
+	Index		varno;			/* the table's, in the clauses */
+	PlanState  *ps;				/* whose parameters they take; NULL for an index's predicate, which takes none */
+	const Bitmapset *fixed;		/* EstateHooks.fixed */
+	bool		shape;			/* whether a term could say each, and no more: as the executor starts, a probe's parameters have no values yet */
+	Size		most;			/* the longest value taken */
+} FilterOf;
+
+/* The table's column an expression is, through a cast that changes no byte. */
+static Var *
+filter_column(Node *node, const FilterOf *of)
+{
+	TupleDesc	desc = RelationGetDescr(of->heap);
+	Var		   *v;
+
+	while (node && IsA(node, RelabelType))
+		node = (Node *) ((RelabelType *) node)->arg;
+	if (node == NULL || !IsA(node, Var))
+		return NULL;
+	v = (Var *) node;
+	if (v->varno != of->varno || v->varlevelsup != 0 || v->varattno < 1 || v->varattno > desc->natts || TupleDescAttr(desc, v->varattno - 1)->attisdropped)
+		return NULL;
+	return v;
+}
+
+static bool hybrid_safe_scalar_type(Oid typid);
+
+/* A type whose values are read and written by code of Postgres's own that calls no other: a scalar of hybrid_safe_scalar_type's, a list of one, json, or a role's name. */
+static bool
+plain_type(Oid type)
+{
+	return type == JSONOID || type == JSONBOID || type == NAMEOID || hybrid_safe_scalar_type(type) ||
+		hybrid_safe_scalar_type(get_element_type(type));
+}
+
+/*
+ * Whether a setting and the role are for the whole run what they are now: nothing the run calls could set one between two rows of a scan. A function of the database's own can: a SQL function's body by a SET, a procedural one's by an expression no executor sees. So can whatever runs one with no plan naming it: a domain's check, a function of a type that is not Postgres's own (its cast to json, its comparison under a sort), a type a FROM item's column list names, a query that one of Postgres's own functions runs (table_to_xml and its kind, none of them parallel safe), a type's input run by name (pg_input_is_valid), a custom scan. A statement's own plan is noted before any of its scans reads a filter, and every other plan of the run is one of those started. set_config itself is refused. What only a superuser can add is not counted: an operator class's support function over one of Postgres's own types.
+ */
+static bool
+session_fixed(void)
+{
+	return !cap_may_set && !cap_calls_bodies;
+}
+
+/* Whether a function gives one value for the whole run: one of Postgres's own that looks at nothing but what it is given, or current_setting where the session's state is fixed (session_fixed). */
+static bool
+fixed_function(Oid fn)
+{
+	if (fn == F_CURRENT_SETTING_TEXT || fn == F_CURRENT_SETTING_TEXT_BOOL)
+		return session_fixed();
+	return fn < FirstNormalObjectId && func_volatile(fn) == PROVOLATILE_IMMUTABLE && !get_func_retset(fn) && plain_type(get_func_rettype(fn));
+}
+
+/*
+ * Whether an expression could have a value for one row of the run and another for the next, or one this cannot say: for
+ * anything but constants, parameters, settings, the role, an uncorrelated sub-select's value once it has run, and
+ * Postgres's own immutable functions and casts of those, as a row-level security policy compares a column with.
+ */
+static bool
+varies(Node *node, void *context)
+{
+	const FilterOf *of = context;
+
+	if (node == NULL)
 		return false;
-	if (terms_out != NULL)
-		terms = palloc0(sizeof(Term) * cap);
-	foreach(lc, quals)
+	switch (nodeTag(node))
 	{
-		Node	   *q = lfirst(lc);
-
-		if (IsA(q, NullTest))
-		{
-			NullTest   *nt = (NullTest *) q;
-			Node	   *arg = (Node *) nt->arg;
-
-			while (arg && IsA(arg, RelabelType))
-				arg = (Node *) ((RelabelType *) arg)->arg;
-			if (!nt->argisrow && arg && IsA(arg, Var))
+		case T_Const:
+		case T_CaseTestExpr:	/* an element under an array's cast */
+			return false;
+		case T_Param:
 			{
-				Var		   *v = (Var *) arg;
+				Param	   *p = (Param *) node;
 
-				if (v->varno == scanrelid && v->varattno > 0 &&
-					v->varattno <= RelationGetDescr(heap)->natts &&
-					!TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->attisdropped)
-				{
-					if (terms != NULL)
-					{
-						terms[n].att = v->varattno;
-						terms[n].coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
-						terms[n].kind = (nt->nulltesttype == IS_NULL) ? 'n' : 'm';
-					}
-					n++;
-				}
+				if (p->paramkind == PARAM_EXTERN)
+					return false;
+				return p->paramkind != PARAM_EXEC || !bms_is_member(p->paramid, of->fixed) ||
+					(!of->shape && of->ps->state->es_param_exec_vals[p->paramid].execPlan != NULL);
 			}
-		}
-		else if (IsA(q, OpExpr))
-		{
-			OpExpr	   *op = (OpExpr *) q;
-			Node	   *a;
-			Node	   *b;
-			Var		   *v = NULL;
-			Node	   *other = NULL;
-			Oid			opno = op->opno;
-
-			if (list_length(op->args) != 2)
-				continue;
-			a = linitial(op->args);
-			b = lsecond(op->args);
-			while (a && IsA(a, RelabelType))
-				a = (Node *) ((RelabelType *) a)->arg;
-			while (b && IsA(b, RelabelType))
-				b = (Node *) ((RelabelType *) b)->arg;
-			if (a && IsA(a, Var) && ((Var *) a)->varno == scanrelid && ((Var *) a)->varattno > 0)
+		case T_SQLValueFunction:
+			switch (((SQLValueFunction *) node)->op)
 			{
-				v = (Var *) a;
-				other = b;
-			}
-			else if (b && IsA(b, Var) && ((Var *) b)->varno == scanrelid && ((Var *) b)->varattno > 0)
-			{
-				opno = get_commutator(op->opno);
-				if (!OidIsValid(opno))
-					continue;
-				v = (Var *) b;
-				other = a;
-			}
-			if (v != NULL && other != NULL && v->varattno <= RelationGetDescr(heap)->natts &&
-				!TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->attisdropped)
-			{
-				Datum		val;
-				bool		isnull;
-				Oid			valtype;
-				Oid			coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
-				Oid			fn = get_opcode(opno);
-				Oid			send;
-
-				if (!op_is_builtin_btree(opno, fn))
-					continue;
-				/* At ExecutorStart time (terms_out == NULL), external probe params may still hold placeholder 0: inspect AST shape only. */
-				if (terms == NULL)
-				{
-					if (!has_qual_rhs_shape(other, &valtype))
-						continue;
-					if (get_typtype(coltype) == TYPTYPE_PSEUDO ||
-						get_typtype(valtype) == TYPTYPE_PSEUDO ||
-						!binary_io(valtype, &send))
-						continue;
-					n++;
-					continue;
-				}
-				if (!eval_qual_rhs(other, &ss->ps, &val, &isnull, &valtype))
-					continue;
-				if (isnull)
-				{
-					/* Strict operator with NULL constant/param yields empty result */
-					if (terms_out)
-						*terms_out = NULL;
-					if (nterms_out)
-						*nterms_out = -1;
+				case SVFOP_CURRENT_ROLE:
+				case SVFOP_CURRENT_USER:
+				case SVFOP_USER:
+				case SVFOP_SESSION_USER:
+					return !session_fixed();
+				default:
 					return true;
-				}
-				if (get_typtype(coltype) == TYPTYPE_PSEUDO ||
-					get_typtype(valtype) == TYPTYPE_PSEUDO ||
-					!binary_io(valtype, &send))
-					continue;
-				terms[n].att = v->varattno;
-				terms[n].coltype = coltype;
-				terms[n].fn = fn;
-				terms[n].coll = op->inputcollid;
-				terms[n].type = valtype;
-				terms[n].kind = 'v';
-				terms[n].value = binary_hex(send, val);
-				n++;
 			}
+		case T_CoerceViaIO:
+			if (!plain_type(((CoerceViaIO *) node)->resulttype) || !plain_type(exprType((Node *) ((CoerceViaIO *) node)->arg)))
+				return true;
+			break;
+		case T_ArrayCoerceExpr:
+			if (!plain_type(((ArrayCoerceExpr *) node)->resulttype))
+				return true;
+			break;
+		case T_FuncExpr:
+			if (!fixed_function(((FuncExpr *) node)->funcid))
+				return true;
+			break;
+		case T_OpExpr:
+		case T_NullIfExpr:
+			if (!fixed_function(get_opcode(((OpExpr *) node)->opno)))
+				return true;
+			break;
+		case T_RelabelType:
+		case T_CoalesceExpr:
+		case T_ArrayExpr:
+		case T_List:
+			break;
+		default:
+			return true;
+	}
+	return expression_tree_walker(node, varies, context);
+}
+
+/*
+ * The value of an expression that has one for the whole run (varies). The executor works it out for each row it weighs,
+ * so it raises nothing new where a row was weighed; where none was, what it raises is no failure of the run, and the
+ * clause says nothing. What runs is Postgres's own code over plain values, which holds nothing an error would leave.
+ */
+static bool
+run_value(Node *node, const FilterOf *of, Datum *val, bool *isnull, Oid *type)
+{
+	MemoryContext old = CurrentMemoryContext;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
+	volatile bool said = false;
+
+	if (of->ps == NULL || varies(node, (void *) of))
+		return false;
+	*type = exprType(node);
+	if (of->shape)
+		return true;
+	PG_TRY();
+	{
+		ExprState  *state = ExecInitExpr((Expr *) node, of->ps);
+
+		*val = ExecEvalExprSwitchContext(state, of->ps->ps_ExprContext, isnull);
+		said = true;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old);
+		if (!kyber_term_fault(geterrcode()))
+			PG_RE_THROW();
+		FlushErrorState();
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
+	}
+	PG_END_TRY();
+	return said;
+}
+
+/* The value a column is compared with: a constant, a parameter, or a list of them, as a plan kept for any parameters leaves `x in ($1, $2)`, or an expression of one value for the run. False for anything else. */
+static bool
+filter_value(Node *rhs, const FilterOf *of, Datum *val, bool *isnull, Oid *type)
+{
+	ArrayExpr  *list = (ArrayExpr *) rhs;
+	Datum	   *items;
+	bool	   *nulls;
+	int			n;
+	int			lower = 1;
+	int			i = 0;
+	ListCell   *lc;
+	int16		len;
+	bool		byval;
+	char		align;
+
+	if (rhs == NULL || !IsA(rhs, ArrayExpr))
+		return (of->shape ? has_qual_rhs_shape(rhs, type) : eval_qual_rhs(rhs, of->ps, val, isnull, type)) ||
+			run_value(rhs, of, val, isnull, type);
+	if (list->multidims || list->elements == NIL)
+		return false;
+	n = list_length(list->elements);
+	items = palloc(sizeof(Datum) * n);
+	nulls = palloc(sizeof(bool) * n);
+	foreach(lc, list->elements)
+	{
+		Oid			item;
+
+		if (of->shape ? !has_qual_rhs_shape(lfirst(lc), &item) : !eval_qual_rhs(lfirst(lc), of->ps, &items[i], &nulls[i], &item))
+			return run_value(rhs, of, val, isnull, type);
+		if (!IsBinaryCoercible(item, list->element_typeid))
+			return false;
+		i++;
+	}
+	*type = list->array_typeid;
+	if (of->shape)
+		return true;
+	get_typlenbyvalalign(list->element_typeid, &len, &byval, &align);
+	*val = PointerGetDatum(construct_md_array(items, nulls, 1, &n, &lower, list->element_typeid, len, byval, align));
+	*isnull = false;
+	return true;
+}
+
+/* `column op value`, or `column op any (list)`. */
+static FilterSays
+filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, const FilterOf *of)
+{
+	Oid			fn = get_opcode(opno);
+	Oid			type;
+	Oid			send;
+	Datum		val = (Datum) 0;
+	bool		isnull = false;
+
+	if (!op_is_builtin_btree(opno, fn) || !filter_value(rhs, of, &val, &isnull, &type))
+		return SAYS_NOTHING;
+	/* The operator is strict: compared with NULL, no row passes. */
+	if (isnull)
+		return SAYS_NEVER;
+	if (!binary_io(type, &send) || (list && !OidIsValid(get_element_type(type))))
+		return SAYS_NOTHING;
+	t->att = v->varattno;
+	t->coltype = TupleDescAttr(RelationGetDescr(of->heap), v->varattno - 1)->atttypid;
+	if (get_typtype(t->coltype) == TYPTYPE_PSEUDO)
+		return SAYS_NOTHING;
+	t->kind = list ? 'a' : 'v';
+	t->fn = fn;
+	t->coll = coll;
+	t->type = type;
+	if (of->shape)
+		return SAYS_TERM;
+	if (get_typlen(type) == -1 && toast_raw_datum_size(val) > of->most)
+		return SAYS_NOTHING;
+	if (list)
+	{
+		ArrayType  *values = DatumGetArrayTypeP(val);
+
+		if (ArrayGetNItems(ARR_NDIM(values), ARR_DIMS(values)) > MAX_FILTER_LIST)
+			return SAYS_NOTHING;
+	}
+	t->value = binary_hex(send, val);
+	return SAYS_TERM;
+}
+
+/* A boolean column by itself, or under NOT, which is what the planner makes of `done = true` and `done = false`. */
+static FilterSays
+filter_flag(Term *t, Node *node, bool value, const FilterOf *of)
+{
+	Var		   *v = filter_column(node, of);
+
+	if (v == NULL || TupleDescAttr(RelationGetDescr(of->heap), v->varattno - 1)->atttypid != BOOLOID)
+		return SAYS_NOTHING;
+	t->att = v->varattno;
+	t->coltype = t->type = BOOLOID;
+	t->kind = 'v';
+	t->fn = F_BOOLEQ;
+	t->value = value ? "01" : "00";
+	return SAYS_TERM;
+}
+
+static FilterSays
+filter_null(Term *t, Node *node, bool null, const FilterOf *of)
+{
+	Var		   *v = filter_column(node, of);
+
+	if (v == NULL)
+		return SAYS_NOTHING;
+	t->att = v->varattno;
+	t->coltype = TupleDescAttr(RelationGetDescr(of->heap), v->varattno - 1)->atttypid;
+	t->kind = null ? 'n' : 'm';
+	return SAYS_TERM;
+}
+
+/* What one clause of a filter says. */
+static FilterSays
+filter_clause(Term *t, Node *node, const FilterOf *of)
+{
+	Var		   *v;
+
+	if (node == NULL)
+		return SAYS_NOTHING;
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			return filter_flag(t, node, true, of);
+		case T_BoolExpr:
+			if (((BoolExpr *) node)->boolop != NOT_EXPR)
+				return SAYS_NOTHING;
+			return filter_flag(t, linitial(((BoolExpr *) node)->args), false, of);
+		case T_BooleanTest:
+			{
+				BooleanTest *b = (BooleanTest *) node;
+
+				switch (b->booltesttype)
+				{
+					case IS_TRUE:
+					case IS_FALSE:
+						return filter_flag(t, (Node *) b->arg, b->booltesttype == IS_TRUE, of);
+					case IS_UNKNOWN:
+					case IS_NOT_UNKNOWN:
+						return filter_null(t, (Node *) b->arg, b->booltesttype == IS_UNKNOWN, of);
+					default:
+						return SAYS_NOTHING;
+				}
+			}
+		case T_NullTest:
+			if (((NullTest *) node)->argisrow)
+				return SAYS_NOTHING;
+			return filter_null(t, (Node *) ((NullTest *) node)->arg, ((NullTest *) node)->nulltesttype == IS_NULL, of);
+		case T_OpExpr:
+			{
+				OpExpr	   *op = (OpExpr *) node;
+				Oid			opno;
+
+				if (list_length(op->args) != 2)
+					return SAYS_NOTHING;
+				if ((v = filter_column(linitial(op->args), of)) != NULL)
+					return filter_comparison(t, v, op->opno, op->inputcollid, lsecond(op->args), false, of);
+				if ((v = filter_column(lsecond(op->args), of)) != NULL && OidIsValid(opno = get_commutator(op->opno)))
+					return filter_comparison(t, v, opno, op->inputcollid, linitial(op->args), false, of);
+				return SAYS_NOTHING;
+			}
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) node;
+
+				if (!op->useOr || (v = filter_column(linitial(op->args), of)) == NULL)
+					return SAYS_NOTHING;
+				return filter_comparison(t, v, op->opno, op->inputcollid, lsecond(op->args), true, of);
+			}
+		case T_RowCompareExpr:
+			{
+				RowCompareExpr *row = (RowCompareExpr *) node;
+				Node	   *value = linitial(row->rargs);
+				Oid			lefttype;
+				Oid			righttype;
+				Oid			opno;
+#if PG_VERSION_NUM >= 180000
+				bool		less = row->cmptype == COMPARE_LT || row->cmptype == COMPARE_LE;
+#else
+				bool		less = row->rctype == ROWCOMPARE_LT || row->rctype == ROWCOMPARE_LE;
+#endif
+
+				op_input_types(linitial_oid(row->opnos), &lefttype, &righttype);
+				v = filter_column(linitial(row->largs), of);
+				if (v == NULL)
+				{
+					Oid			swap = lefttype;
+
+					v = filter_column(linitial(row->rargs), of);
+					value = linitial(row->largs);
+					lefttype = righttype;
+					righttype = swap;
+					less = !less;
+				}
+				if (v == NULL)
+					return SAYS_NOTHING;
+				/* `(at, id) < (x, y)` passes no row whose `at` is above x. */
+				opno = get_opfamily_member(linitial_oid(row->opfamilies), lefttype, righttype, less ? BTLessEqualStrategyNumber : BTGreaterEqualStrategyNumber);
+				if (!OidIsValid(opno))
+					return SAYS_NOTHING;
+				return filter_comparison(t, v, opno, linitial_oid(row->inputcollids), value, false, of);
+			}
+		default:
+			return SAYS_NOTHING;
+	}
+}
+
+/* Adds the terms of clauses a row passes together to `range`. False where no row passes them. */
+static bool
+filter_terms(Range *range, List *clauses, const FilterOf *of)
+{
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		Term		t;
+
+		if (range->nterms == MAX_FILTER_TERMS)
+			break;
+		memset(&t, 0, sizeof(t));
+		t.filter = true;
+		switch (filter_clause(&t, lfirst(lc), of))
+		{
+			case SAYS_NEVER:
+				return false;
+			case SAYS_TERM:
+				range->terms[range->nterms++] = t;
+				break;
+			case SAYS_NOTHING:
+				break;
 		}
 	}
-	if (n == 0)
-		return false;
-	if (terms_out)
-		*terms_out = terms;
-	if (nterms_out)
-		*nterms_out = n;
 	return true;
+}
+
+static Range *
+filter_range(const Range *with)
+{
+	Range	   *range = palloc(sizeof(Range));
+
+	range->terms = palloc(sizeof(Term) * MAX_FILTER_TERMS);
+	range->nterms = with ? with->nterms : 0;
+	if (range->nterms > 0)
+		memcpy(range->terms, with->terms, sizeof(Term) * range->nterms);
+	return range;
+}
+
+/*
+ * The ways a row can pass a filter, each a range: the terms of its clauses together, and where one is an OR whose every
+ * arm says something, that arm's with them. One such OR, the first: two would take a range for each pair of their arms.
+ * NIL where no term says anything, and where no row passes (*never). `also` is clauses every row passes too, whose ORs
+ * are taken elsewhere.
+ */
+static List *
+filter_ways(List *clauses, List *also, const FilterOf *of, bool *never)
+{
+	Range	   *all = filter_range(NULL);
+	ListCell   *lc;
+
+	*never = !filter_terms(all, clauses, of) || !filter_terms(all, also, of);
+	if (*never)
+		return NIL;
+	foreach(lc, clauses)
+	{
+		BoolExpr   *either = lfirst(lc);
+		List	   *ways = NIL;
+		bool		silent = false;
+		ListCell   *ac;
+
+		if (!is_orclause(either) || list_length(either->args) > MAX_FILTER_WAYS)
+			continue;
+		foreach(ac, either->args)
+		{
+			Node	   *arm = lfirst(ac);
+			Range	   *way = filter_range(all);
+
+			if (!filter_terms(way, is_andclause(arm) ? ((BoolExpr *) arm)->args : list_make1(arm), of))
+				continue;
+			if (way->nterms == all->nterms)
+			{
+				silent = true;
+				break;
+			}
+			ways = lappend(ways, way);
+		}
+		if (silent)
+			continue;
+		*never = ways == NIL;
+		return ways;
+	}
+	return all->nterms > 0 ? list_make1(all) : NIL;
+}
+
+/* Whether a scan's filter says anything of the rows that pass it, as the executor starts. */
+static bool
+filter_has_terms(ScanState *ss, Relation heap, const EstateHooks *eh)
+{
+	FilterOf	of = {heap, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, eh->fixed, true, 0};
+	bool		never;
+
+	return filter_ways(ss->ps.plan->qual, NIL, &of, &never) != NIL;
+}
+
+/* Reads a scan's filter, with this run's parameters. Beside an index's keys, its values are kept once for each range, so a long one is left out. */
+static void
+read_filter(CapHookState *st, ScanState *ss, Relation heap, const EstateHooks *eh, bool beside_keys)
+{
+	FilterOf	of = {heap, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, eh->fixed, false, beside_keys ? MAX_FILTER_VALUE : MaxAllocHugeSize};
+
+	List	   *also = NIL;
+
+	/* Where a bitmap is the AND of several indexes' rows, the first one's keys are the range (collect_bitmap_sources), and the rest are in the condition the scan checks again. */
+	if (IsA(ss, BitmapHeapScanState) && IsA(outerPlanState(ss), BitmapAndState))
+		also = ((BitmapHeapScan *) ss->ps.plan)->bitmapqualorig;
+	st->filter_read = true;
+	if (kyber_qual_capture && (ss->ps.plan->qual != NIL || also != NIL))
+		st->filter_ways = filter_ways(ss->ps.plan->qual, also, &of, &st->filter_never);
+}
+
+/* What a partial index's predicate says of every row it holds. The planner leaves a clause the predicate implies out of the scan's filter. */
+static void
+index_predicate(KeySource *src, Relation index, Relation heap)
+{
+	FilterOf	of = {heap, 1, NULL, NULL, false, MAX_FILTER_VALUE};
+	Range	   *range;
+
+	if (heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL))
+		return;
+	range = filter_range(NULL);
+	/* A predicate no row passes is left out whole: its index is empty, and the planner's to use or not. */
+	if (!filter_terms(range, RelationGetIndexPredicate(index), &of))
+		return;
+	src->predicate = range->terms;
+	src->npredicate = range->nterms;
 }
 
 /*
@@ -1606,31 +2102,6 @@ index_only_quals(IndexOnlyScanState *ioss)
 	return quals;
 }
 
-/* Record qpqual terms for a hooked SeqScanState. */
-static void
-record_qual_range(CapRel *rel, ScanState *ss, Relation heap)
-{
-	Term	   *terms = NULL;
-	int			n = 0;
-
-	if (!extract_qual_terms(ss, heap, &terms, &n))
-	{
-		coarsen(rel);
-		return;
-	}
-	if (n < 0)
-		return;					/* strictly empty range */
-	{
-		Range	   *range = palloc(sizeof(Range));
-
-		range->nterms = n;
-		range->terms = terms;
-		rel->ranges = lappend(rel->ranges, range);
-		if (list_length(rel->ranges) > MAX_RANGES_PER_REL)
-			coarsen(rel);
-	}
-}
-
 /* Every hooked scan runs through here: the scan, then what it read. */
 static TupleTableSlot *
 observe(PlanState *node)
@@ -1657,9 +2128,11 @@ observe(PlanState *node)
 		int			i;
 
 		/* On the commit ring a scan is hooked for its Limit's watermark alone: it records no read set. */
-		if (st != NULL && st->use_qual && !st->qual_recorded && !cap_core_mode)
+		if (!st->filter_read && !cap_core_mode)
+			read_filter(st, (ScanState *) node, heap, h->eh, h->nsources > 0);
+		if (st->use_qual && !st->qual_recorded && !cap_core_mode)
 		{
-			record_qual_range(h->rel, (ScanState *) node, heap);
+			keep_range(h->rel, st, NULL, 0, MAX_FILTERED_RANGES);
 			st->qual_recorded = true;
 		}
 		for (i = 0; i < h->nsources && !h->rel->coarse && !cap_core_mode; i++)
@@ -1672,13 +2145,13 @@ observe(PlanState *node)
 			source_keys(&h->sources[i], &keys, &index, &ready);
 			if (ready && keys_changed(&h->sources[i]))
 			{
-				if (h->sources[i].nkeys > 0 || st == NULL || !st->wm_active)
+				if (h->sources[i].nkeys > 0 || !st->wm_active)
 				{
 					int			had = list_length(h->rel->ranges);
 
-					record_range(h->rel, &h->sources[i], heap);
-					if (st != NULL && st->wm_keyed && !h->rel->coarse && list_length(h->rel->ranges) == had + 1)
-						st->wm_ranges = lappend(st->wm_ranges, llast(h->rel->ranges));
+					record_range(h->rel, st, &h->sources[i], heap);
+					for (; st->wm_keyed && had < list_length(h->rel->ranges); had++)
+						st->wm_ranges = lappend(st->wm_ranges, list_nth(h->rel->ranges, had));
 				}
 			}
 		}
@@ -1717,7 +2190,7 @@ observe(PlanState *node)
 /*
  * The index column where a Limit over this ordered scan stops: the first whose rows are not all
  * equal, each column before it pinned by an equality key. -1 where every column is pinned, or a key
- * is one the scan does not read in index order: an array, a row comparison or a test for NULL.
+ * is one the scan does not read in index order: an array.
  * *bounded says a key compares that column, which a btree scan's strict operators keep from NULL.
  */
 static int
@@ -1733,11 +2206,16 @@ watermark_column(IndexScanState *iss, bool *bounded)
 	{
 		ScanKey		sk = &iss->iss_ScanKeys[i];
 
-		if (sk->sk_flags & (SK_ROW_HEADER | SK_SEARCHARRAY | SK_ISNULL | SK_SEARCHNULL | SK_SEARCHNOTNULL))
+		if (sk->sk_flags & SK_SEARCHARRAY)
+			return -1;
+		/* A row comparison bounds its first column, as `IS NOT NULL` does its own, and `IS NULL` pins it. */
+		if (cap_core_mode && (sk->sk_flags & (SK_ROW_HEADER | SK_ISNULL)))
 			return -1;
 		if (sk->sk_attno < 1 || sk->sk_attno > ncols)
 			return -1;
-		if (sk->sk_strategy == BTEqualStrategyNumber)
+		if (sk->sk_flags & SK_ROW_HEADER)
+			continue;
+		if (sk->sk_flags & SK_ISNULL ? (sk->sk_flags & SK_SEARCHNULL) != 0 : sk->sk_strategy == BTEqualStrategyNumber)
 			pinned[sk->sk_attno - 1] = true;
 	}
 	for (k = 0; k < ncols && pinned[k]; k++)
@@ -1903,32 +2381,42 @@ static void
 hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 {
 	NodeHook   *h;
-	bool		found;
+	KeySource  *srcs;
+	CapHookState *state;
+	MemoryContext old;
 	ListCell   *lc;
+	int			n = list_length(sources);
 	int			i = 0;
 
-	h = hash_search(node_hooks, &node, HASH_ENTER, &found);
-	if (found)
+	if (hash_search(node_hooks, &node, HASH_FIND, NULL) != NULL)
 		return;
+
+	/*
+	 * Its executor's end forgets a node by this list (forget_hooks), so the node is on it before it is in node_hooks: an
+	 * error between the two, as its keys and its index's predicate are read, leaves no entry for another executor's node
+	 * at this address to find.
+	 */
+	old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
+	eh->nodes = lappend(eh->nodes, node);
+	MemoryContextSwitchTo(old);
+	srcs = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * (n + 1));
+	foreach(lc, sources)
+		key_source(&srcs[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
+	state = MemoryContextAllocZero(cap_cxt, sizeof(CapHookState));
+	state->rel = rel;
+	cap_sources = lappend(cap_sources, srcs);
+	cap_hooks = lappend(cap_hooks, state);
+	/* Nothing after the entry is made can fail. */
+	h = hash_search(node_hooks, &node, HASH_ENTER, NULL);
 	memset((char *) h + sizeof(PlanState *), 0, sizeof(NodeHook) - sizeof(PlanState *));
 	h->original = node->ExecProcNodeReal;
 	h->generation = generation;
 	h->rel = rel;
-	h->nsources = list_length(sources);
-	h->sources = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * (h->nsources + 1));
-	foreach(lc, sources)
-		key_source(&h->sources[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
-	h->state = MemoryContextAllocZero(cap_cxt, sizeof(CapHookState));
-	h->state->rel = rel;
-	cap_sources = lappend(cap_sources, h->sources);
-	cap_hooks = lappend(cap_hooks, h->state);
+	h->eh = eh;
+	h->nsources = n;
+	h->sources = srcs;
+	h->state = state;
 	ExecSetExecProcNode(node, observe);
-	{
-		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
-
-		eh->nodes = lappend(eh->nodes, node);
-		MemoryContextSwitchTo(old);
-	}
 }
 
 /* Has the scans below a node that read the noted tables show their rows (kyber_capture_note). */
@@ -2023,7 +2511,7 @@ kyber_capture_note(KyberNotes *notes)
  * A scan below a Gather, which a parallel worker may run: nothing it returns there passes through this backend, so its table is read whole, as by every run of the plan. One a serial run would have kept the keys of, by its terms or its index, is counted after the run (wide_rows): with few enough rows, the next run is serial again (kyber_capture_wide_lost). False for a node that is not a table's scan.
  */
 static bool
-read_whole_below_gather(PlanState *ps)
+read_whole_below_gather(PlanState *ps, const EstateHooks *eh)
 {
 	Relation	heap = NULL;
 	CapRel	   *rel;
@@ -2037,7 +2525,7 @@ read_whole_below_gather(PlanState *ps)
 			{
 				MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
 
-				keyable = extract_qual_terms((ScanState *) ps, heap, NULL, NULL);
+				keyable = filter_has_terms((ScanState *) ps, heap, eh);
 				MemoryContextSwitchTo(old);
 			}
 			break;
@@ -2073,10 +2561,26 @@ static bool
 instrument(PlanState *ps, void *context)
 {
 	EstateHooks *eh = context;
+	ListCell   *lc;
 
 	if (ps == NULL)
 		return false;
-	if (cap_gathers > 0 && !cap_core_mode && read_whole_below_gather(ps))
+	/* An InitPlan runs once, at its value's first use, unless it takes another's: before a scan below it reads the value. */
+	foreach(lc, ps->initPlan)
+	{
+		SubPlanState *s = lfirst(lc);
+		ListCell   *pc;
+
+		if (s->subplan->subLinkType != CTE_SUBLINK && bms_is_subset(s->planstate->plan->extParam, eh->fixed))
+			foreach(pc, s->subplan->setParam)
+			{
+				MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
+
+				eh->fixed = bms_add_member(eh->fixed, lfirst_int(pc));
+				MemoryContextSwitchTo(old);
+			}
+	}
+	if (cap_gathers > 0 && !cap_core_mode && read_whole_below_gather(ps, eh))
 		return planstate_tree_walker(ps, instrument, context);
 	switch (nodeTag(ps))
 	{
@@ -2089,7 +2593,7 @@ instrument(PlanState *ps, void *context)
 				if (!cap_core_mode && kyber_qual_capture && ps->plan->qual != NIL)
 				{
 					MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
-					bool		has_q = extract_qual_terms((ScanState *) ps, heap, NULL, NULL);
+					bool		has_q = filter_has_terms((ScanState *) ps, heap, eh);
 
 					MemoryContextSwitchTo(old);
 					if (has_q)
@@ -2844,6 +3348,27 @@ walk_plans(List *plans, PlanCalls *c)
 		walk_plan(lfirst(lc), c);
 }
 
+/*
+ * The types a FROM item's column list names (`as x(k kind)`, XMLTABLE's COLUMNS). The executor makes a row of them, and what fills or reads that row runs their code, a domain's check with it, while no node of the plan makes a value of one: a reference to the row whole has the type record.
+ */
+static void
+note_column_types(List *types, PlanCalls *c)
+{
+	ListCell   *lc;
+
+	foreach(lc, types)
+	{
+		Oid			type = lfirst_oid(lc);
+		Oid			element = get_element_type(type);
+
+		if (type < FirstNormalObjectId)
+			continue;
+		c->types = list_append_unique_oid(c->types, type);
+		if (get_typtype(type) == TYPTYPE_DOMAIN || (OidIsValid(element) && get_typtype(element) == TYPTYPE_DOMAIN))
+			c->domain = true;
+	}
+}
+
 /* The expressions run-time pruning compares partitions' bounds with. */
 static void
 walk_pruning(PartitionPruneInfo *info, PlanCalls *c)
@@ -2956,14 +3481,21 @@ walk_plan(Plan *plan, PlanCalls *c)
 			walk_plan(((SubqueryScan *) plan)->subplan, c);
 			break;
 		case T_FunctionScan:
-			c->function_scan = true;
-			walk_exprs(((FunctionScan *) plan)->functions, c);
-			break;
+			{
+				ListCell   *lc;
+
+				c->function_scan = true;
+				walk_exprs(((FunctionScan *) plan)->functions, c);
+				foreach(lc, ((FunctionScan *) plan)->functions)
+					note_column_types(lfirst_node(RangeTblFunction, lc)->funccoltypes, c);
+				break;
+			}
 		case T_ValuesScan:
 			walk_exprs(((ValuesScan *) plan)->values_lists, c);
 			break;
 		case T_TableFuncScan:
 			walk_exprs(((TableFuncScan *) plan)->tablefunc, c);
+			note_column_types(((TableFuncScan *) plan)->tablefunc->coltypes, c);
 			break;
 		case T_CteScan:
 			c->cte = true;
@@ -3071,6 +3603,18 @@ any_own_function(List *fns)
 
 	foreach(lc, fns)
 		if (lfirst_oid(lc) >= FirstNormalObjectId)
+			return true;
+	return false;
+}
+
+/* Whether any of these functions is not parallel safe. Of Postgres's own, those that run a query are none of them. */
+static bool
+any_unsafe_function(List *fns)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+		if (OidIsValid(lfirst_oid(lc)) && func_parallel(lfirst_oid(lc)) != PROPARALLEL_SAFE)
 			return true;
 	return false;
 }
@@ -3212,7 +3756,10 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
 	{
 		bool		walked = tags[i].flag == 0 ? c->domain : tags[i].flag == 1 ? c->pruning : tags[i].flag == 2 ? c->cte : tags[i].flag == 3 ? c->function_scan : c->custom;
 
-		if ((strstr(text, tags[i].tag) != NULL) != walked)
+		bool		named = strstr(text, tags[i].tag) != NULL;
+
+		/* A domain in a FROM item's column list is checked with no node of the plan to say so (note_column_types). */
+		if (tags[i].flag == 0 ? named && !walked : named != walked)
 			elog(WARNING, "kyber: the plan walk and the text disagree on %s in: %s", tags[i].tag, debug_query_string ? debug_query_string : "");
 	}
 	{
@@ -3229,11 +3776,19 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
 }
 #endif
 
+/* Whether a plan calls a function or makes a value of a type that is not Postgres's own, checks a domain, or holds a node kyber does not know: what can run code of the database's own. */
+static bool
+calls_own(const PlanCalls *c)
+{
+	return c->unknown != T_Invalid || c->domain || c->types != NIL || any_own_function(c->funcs) || any_own_function(c->opfuncs) || any_own_function(c->aggs) || any_own_function(c->wins) ||
+		any_own_function(c->support);
+}
+
 /*
  * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
-plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *calls_bodies, Bitmapset **cast_params, List **types)
+plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *calls_bodies, bool *may_set, Bitmapset **cast_params, List **types)
 {
 	PlanCalls	c;
 	char	   *why;
@@ -3249,6 +3804,8 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *ca
 	*cannot_share = *cannot_probe || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) || c.domain;
 	/* A domain's check is an expression no plan holds, which can call anything. */
 	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain;
+	/* See session_fixed. pg_input_is_valid and its kind are among the unrepeatable. */
+	*may_set = calls_own(&c) || c.custom || any_unrepeatable_function(c.funcs) || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) || any_unsafe_function(c.support);
 	*cast_params = bms_copy(c.cast_params);
 	*types = list_copy(c.types);
 	why = unobserved_call(c.funcs);
@@ -3442,9 +3999,10 @@ plan_verdict(PlannedStmt *stmt)
 		bool		cannot_share;
 		bool		cannot_probe;
 		bool		calls_bodies;
+		bool		may_set;
 		Bitmapset  *cast_params;
 		List	   *types;
-		char	   *why = plan_refusal(stmt, &cannot_share, &cannot_probe, &calls_bodies, &cast_params, &types);
+		char	   *why = plan_refusal(stmt, &cannot_share, &cannot_probe, &calls_bodies, &may_set, &cast_params, &types);
 		MemoryContextCallback *cb;
 		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 		char	   *kept_why = why ? pstrdup(why) : NULL;
@@ -3475,6 +4033,7 @@ plan_verdict(PlannedStmt *stmt)
 		v->cannot_share = cannot_share;
 		v->cannot_probe = cannot_probe;
 		v->calls_bodies = calls_bodies;
+		v->may_set = may_set;
 		v->cast_params = kept_params;
 		v->types = kept_types;
 		v->ntypes = ntypes;
@@ -4250,6 +4809,8 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 			type_relations(v->types[i], &cap_types, &rels, MAX_TYPE_DEPENDENCIES);
 		if (v->calls_bodies)
 			cap_calls_bodies = true;
+		if (v->may_set)
+			cap_may_set = true;
 	}
 	/* The parameters as they were bound. Those a caller fetches one by one (PL/pgSQL's variables) are in the plan that reads them. */
 	if (params != NULL && params->paramFetch == NULL)
@@ -4365,7 +4926,7 @@ kyber_ExecutorEnd(QueryDesc *queryDesc)
 		standard_ExecutorEnd(queryDesc);
 }
 
-/* Whether a plan calls a function or makes a value of a type that is not Postgres's own, checks a domain, or holds a node kyber does not know. */
+/* Whether a plan can run code of the database's own (calls_own). */
 static bool
 plan_calls_own(PlannedStmt *stmt)
 {
@@ -4375,8 +4936,7 @@ plan_calls_own(PlannedStmt *stmt)
 	if (!clock_oids_ready)
 		load_clock_oids();
 	plan_calls(stmt, &c);
-	own = c.unknown != T_Invalid || c.domain || c.types != NIL || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) ||
-		any_own_function(c.support);
+	own = calls_own(&c);
 	free_plan_calls(&c);
 	return own;
 }
@@ -4475,6 +5035,7 @@ kyber_capture_push(void)
 	saved_cap.cap_rels = cap_rels;
 	saved_cap.cap_depends = cap_depends;
 	saved_cap.cap_calls_bodies = cap_calls_bodies;
+	saved_cap.cap_may_set = cap_may_set;
 	saved_cap.cap_types = cap_types;
 	saved_cap.cap_type_relations = cap_type_relations;
 	saved_cap.cap_watches = cap_watches;
@@ -4499,6 +5060,7 @@ kyber_capture_push(void)
 	cap_rels = NIL;
 	cap_depends = NIL;
 	cap_calls_bodies = false;
+	cap_may_set = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
 	cap_watches = NIL;
@@ -4562,6 +5124,7 @@ kyber_capture_pop(void)
 	cap_rels = saved_cap.cap_rels;
 	cap_depends = saved_cap.cap_depends;
 	cap_calls_bodies = saved_cap.cap_calls_bodies;
+	cap_may_set = saved_cap.cap_may_set;
 	cap_types = saved_cap.cap_types;
 	cap_type_relations = saved_cap.cap_type_relations;
 	cap_watches = saved_cap.cap_watches;
@@ -4616,6 +5179,7 @@ kyber_capture_reset(void)
 	cap_rels = NIL;
 	cap_depends = NIL;
 	cap_calls_bodies = false;
+	cap_may_set = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
 	cap_watches = NIL;
@@ -4760,6 +5324,8 @@ kyber_capture_next_run(void)
 		CapRel	   *rel = lfirst(lc);
 
 		rel->ranges = NIL;
+		rel->spare = 0;
+		rel->filter_bytes = 0;
 		memset(&rel->keys, 0, sizeof(KeyPile));	/* with cap_run_cxt */
 		rel->coarse = rel->coarse_by_plan;
 	}
@@ -4775,6 +5341,9 @@ kyber_capture_next_run(void)
 		CapHookState *st = lfirst(lc);
 
 		st->qual_recorded = false;
+		st->filter_read = false;
+		st->filter_never = false;
+		st->filter_ways = NIL;
 		st->wm_limit_seen = false;
 		st->wm_rows_seen = 0;
 		st->wm_position = 0;
@@ -4870,21 +5439,13 @@ kyber_capture_end(StringInfo readset)
 			}
 			if (filled)
 			{
-				Term		wt = watermark_term(st);
-				Range	   *r;
+				Term	   *wt = palloc(sizeof(Term));
 
-				r = palloc(sizeof(Range));
-				r->nterms = 1;
-				r->terms = palloc(sizeof(Term));
-				r->terms[0] = wt;
-				st->rel->ranges = lappend(st->rel->ranges, r);
-				if (list_length(st->rel->ranges) > MAX_RANGES_PER_REL)
-					coarsen(st->rel);
+				*wt = watermark_term(st);
+				keep_range(st->rel, st, wt, 1, MAX_FILTERED_RANGES);
 			}
 			else
-			{
-				coarsen(st->rel);
-			}
+				keep_range(st->rel, st, NULL, 0, MAX_FILTERED_RANGES);
 		}
 		MemoryContextSwitchTo(old);
 	}
@@ -4986,7 +5547,7 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 					Term	   *t = &range->terms[i];
 					char		tag[128];
 
-					snprintf(tag, sizeof(tag), "T %d %u %u %u %u %c", t->att, t->coltype, t->fn, t->coll, t->type, t->kind);
+					snprintf(tag, sizeof(tag), "%c %d %u %u %u %u %c", t->filter ? 'W' : 'T', t->att, t->coltype, t->fn, t->coll, t->type, t->kind);
 					append_bytes(readset, tag, t->value ? t->value : "");
 				}
 			}

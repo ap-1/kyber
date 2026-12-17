@@ -535,7 +535,8 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await there.query("insert into t select generate_series(1, 9000)");
       await there.query("create table small (id int primary key)");
       await there.query("insert into small values (1)");
-      const lives = await Promise.all(Array.from({ length: 60 }, (_, i) => there.watch<{ id: number; n: number }>("select id, n from t where id > $1 order by id", [-1 - i], { key: (r) => r.id })));
+      // 72 results of 9,000 rows hold about 30 MB: 60 held 0.2% more than the 24 MB asked for below, and less on some builds.
+      const lives = await Promise.all(Array.from({ length: 72 }, (_, i) => there.watch<{ id: number; n: number }>("select id, n from t where id > $1 order by id", [-1 - i], { key: (r) => r.id })));
       const growing = await there.watch<{ id: number }>("select id from small order by id", [], { key: (r) => r.id });
       await sleep(1100);
       const full = await state();
@@ -555,7 +556,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
         assert.equal(live.data.find((r) => r.id === 5)!.n, 1);
         assert.equal(live.repairCount, 0);
       }
-      assert.equal((await state()).queries, 60, "every query that did not grow runs on");
+      assert.equal((await state()).queries, lives.length, "every query that did not grow runs on");
       // Closing brings it under the limit, and what is new is taken again.
       await Promise.all(lives.map((l) => l.close()));
       const freed = Date.now() + 10_000;

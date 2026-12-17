@@ -108,7 +108,7 @@ CREATE INDEX
 INSERT 0 1
 ```
 
-The index matters. A live query filtering through an index wakes only when a commit touches rows in its key range. Without an index, it scans the whole table and reruns on every write to `todos`.
+The index keeps each run fast. A live query of one owner's todos wakes only when a commit touches that owner's rows, with or without the index, but without it each run reads the whole table.
 
 ## A live query from Node
 

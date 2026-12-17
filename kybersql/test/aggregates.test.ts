@@ -1297,7 +1297,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       // Two joined tables, the groups a third's: user 8's messages are all in room 8, and room 9's are 125 users'.
       await each(statements[3]!, [
         [`update ${u} set active = false where id = 8`, { ...by, folds: 1 }],
-        [`update ${u} set name = 'eight' where id = 8`, by], // hidden by the WHERE: it is in no join row
+        [`update ${u} set name = 'eight' where id = 8`, { ...by, deltas: 0 }], // hidden by the WHERE as it was and as it is: no scan returned it, so it reaches no query
         [`update ${u} set active = true where id = 8`, { ...by, kept: 1 }],
         [`insert into ${m} values (9003, 9, 8, 5, 'x')`, { ...by, folds: 1 }],
         [`update ${m} set room = 10 where id = 9003`, { ...by, kept: 1, folds: 1 }],

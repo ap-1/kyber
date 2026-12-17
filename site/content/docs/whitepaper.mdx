@@ -65,11 +65,13 @@ As Postgres executes that plan, the observer records a **read set**:
 
 A commit can change a query's result only by making some scan return different rows. Take the first such scan in execution order: every earlier scan returned the same rows, so this scan ran with the same keys recorded on the last run. The commit must therefore insert or update a row into a recorded range, or update or delete a row whose key the scan returned.
 
+Conditions a scan checks beside its index narrow the range as well. With an index on `project` alone, `WHERE project = 5 AND assignee = 7` records both comparisons, so a write to another assignee's row reaches no query of this one's. A row-level security policy's comparison is one of these conditions, recorded with the value the run compared with: `owner = (SELECT auth.uid())` becomes `owner = 'ada'`.
+
 For a top-level `LIMIT` (without `OFFSET`) directly over an ordered B-tree index scan, the recorded range tightens further to a watermark bound at the last returned row (ties included), so appends past the page never wake the query. This read-set argument holds as long as execution is deterministic (enforced by strict refusals), catalog and DDL invalidations are tracked, and scanned tables carry a replica identity key. Tables with `REPLICA IDENTITY NOTHING`, or `REPLICA IDENTITY DEFAULT` with no primary key, log no old key and fall back to whole-table tracking.
 
 <Callout title="When a sequential scan falls back to whole-table tracking" type="info">
 
-Even when Postgres picks a sequential scan over a small table, Kyber extracts built-in immutable B-tree `WHERE` predicates by default (`kyber.qual_capture = on`). Only scans with no extractable predicate fall back to watching the whole table, where every write reruns the query. `coarse_queries` in `kyber.server()` lists these whole-table queries, and `kyber.rerun_max_share` (default 10%) caps how much worker time any one noisy query can take.
+Even when Postgres picks a sequential scan over a small table, Kyber records the `WHERE` conditions it can check itself: comparisons, `IN` lists, boolean columns, `IS NULL`, and an `OR` of those (`kyber.qual_capture = on`, the default). Only scans with no such condition fall back to watching the whole table, where every write reruns the query. `coarse_queries` in `kyber.server()` lists these whole-table queries, and `kyber.rerun_max_share` (default 10%) caps how much worker time any one noisy query can take.
 
 </Callout>
 

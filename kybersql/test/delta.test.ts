@@ -513,8 +513,8 @@ describe("the delta path", { skip }, () => {
     await same(live, text, [], () => sql.query(`update ${t} set n = 2 where id = 69`), rerun, "it leaves the view, and the full window has room only a run can fill");
     await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, title, n) values (3001, 29, 'y', 6000)`), delta, "a new row");
     await same(live, text, [], () => sql.query(`delete from ${t} where id = 3001`), rerun, "it goes, and the window has room again");
-    // On the commit ring the old row comes whole, and the view's WHERE, weighed on both versions before any probe, passes neither.
-    await same(live, text, [], () => sql.query(`update ${t} set n = 50 where id = 29`), ring ? nothing : delta, "a row outside the window stays out");
+    // No scan returned the row as it was, and as it is the view's WHERE refuses it.
+    await same(live, text, [], () => sql.query(`update ${t} set n = 50 where id = 29`), nothing, "a row outside the window stays out");
     await live.close();
     const one = `select id, title from ${t}_v where id = $1`;
     const single = await sql.watch(one, [1989]);
@@ -645,8 +645,8 @@ describe("the delta path", { skip }, () => {
     // The WHERE's other term, on a row that stays in the index's range: the old tuple holds only the key.
     await same(live, text, [7], () => sql.query(`update ${t} set n = -1 where id = ${b}`), delta, "out of the filter");
     assert.ok(!ids().includes(b));
-    // On the commit ring the old row comes whole, and the WHERE, weighed on both versions before any probe, passes neither.
-    await same(live, text, [7], () => sql.query(`update ${t} set title = 'still out' where id = ${b}`), ring ? nothing : delta, "changed, still out");
+    // The row is no key of the result's now, and the WHERE refuses it as it is.
+    await same(live, text, [7], () => sql.query(`update ${t} set title = 'still out' where id = ${b}`), nothing, "changed, still out");
     await same(live, text, [7], () => sql.query(`update ${t} set n = 5 where id = ${b}`), delta, "into the filter, at the front");
     assert.equal(ids()[0], b);
     await same(live, text, [7], () => sql.query(`update ${t} set n = 1 where id = ${ids().at(-1)}`), delta, "from the end to second place");
@@ -3326,7 +3326,9 @@ describe("the delta path", { skip }, () => {
       await same(live, inTags, [], () => sql.query("update delta_sl_tags set active = not active where g = 1"), delta, "a tag turned on");
       await same(live, inTags, [], () => sql.query("delete from delta_sl_tags where g = 1"), delta, "a tag deleted");
       await same(live, inTags, [], () => sql.query("insert into delta_sl_tags values (1, true)"), delta, "a tag back");
-      await same(live, inTags, [], () => sql.query("update delta_sl_tags set g = 13 where g = 3"), delta, "a tag's key changed");
+      await same(live, inTags, [], () => sql.query("update delta_sl_tags set g = 12 where g = 2"), delta, "a tag's key changed");
+      // The commit ring weighs no boolean column by itself.
+      await same(live, inTags, [], () => sql.query("update delta_sl_tags set g = 13 where g = 3"), ring ? delta : nothing, "the key of a tag turned off changed");
       await same(live, inTags, [], () => sql.query("update delta_sl_tags set active = true where g = 5"), delta, "another tag turned on");
     });
 
@@ -3980,9 +3982,9 @@ describe("the delta path", { skip }, () => {
     const params: [string, number, number | null][] = [["a", 1.5, null], ["b", 2, 0], ["c", -1, 1], ["d", 0.25, null], ["e", 3, 2], ["f", 0, 4]];
     const typedLives = await Promise.all(params.map((p) => sql.watch(typed, p)));
     const typedSync = () => Promise.all(typedLives.map((l) => l.sync()));
-    // On the commit ring each query weighs both whole versions of the row against its own WHERE first: a query whose $3 neither passes takes nothing, so 4, 5 and 5 of the six take these.
-    for (const [n, what, weighed] of [[1, "a row of three enters a fourth", 4], [3, "and a fifth", 5], [0, "and leaves two", 5]] as const) {
-      const a = await byPath(() => sql.query(`update ${tab} set n = ${n} where id = 38`), typedSync, ring ? weighed : params.length, what);
+    // A query that held the row takes its change, and one whose WHERE the row passes now: a query whose $3 neither version passes takes nothing, so 4, 5 and 5 of the six take these.
+    for (const [n, what, takes] of [[1, "a row of three enters a fourth", 4], [3, "and a fifth", 5], [0, "and leaves two", 5]] as const) {
+      const a = await byPath(() => sql.query(`update ${tab} set n = ${n} where id = 38`), typedSync, takes, what);
       const b = await server();
       assert.ok(b.family_probes - a.family_probes >= 1, `${what}: in one family probe`);
       for (const [i, l] of typedLives.entries()) await sameAsRun(l.data, sql, typed, params[i] as never, `${what}: ${JSON.stringify(params[i])} is a fresh run's`);

@@ -131,7 +131,7 @@ Key fields to monitor:
 | `worker`, `waiting` | Worker PID (`0` when stopped) and any open transactions blocking slot creation. |
 | `queries`, `subscriptions` | Distinct live queries in the worker and total subscriptions sharing them. |
 | `memory`, `max_memory` | Current worker memory against `kyber.max_worker_memory`, in bytes. |
-| `coarse`, `coarse_queries` | Count and commonest statements scanning whole tables without an index (redacted per `pg_stat_activity` rules). |
+| `coarse`, `coarse_queries` | Count and commonest statements that read a whole table with no condition Kyber can check (redacted per `pg_stat_activity` rules). |
 | `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
 | `delta_mismatches`, `off_path` | Delta results that differed from a full run and statements taken off the delta path; both should stay `0`. |
 | `recycles`, `last_recycle` | Automatic worker restarts triggered to reclaim permanent Postgres cache memory. |

@@ -149,6 +149,7 @@ typedef struct DTerm
 	bool		unusable;		/* a type the plugin cannot read, or a term that raised: it is a match */
 	bool		costly;			/* it was stopped for the time it took (TERM_MS): a match the plugin presumes, as one past TERM_WORK is */
 	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
+	bool		filter;			/* of a scan's filter, where the rest are its index's */
 	Oid			coltype;
 	Oid			fn;
 	Oid			coll;
@@ -224,8 +225,9 @@ typedef struct SubEntry
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
  * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
- * whose ranges all have usable equalities or bounds is indexed by those equalities or intervals,
- * and by each row key its scans returned (the relation's Dictionary, dictionary.h, which holds each
+ * whose ranges all have usable equalities or bounds is indexed by those equalities or intervals (a
+ * range's index's equalities with its filter's, or the interval its index bounds where it has no
+ * equality of its own), and by each row key its scans returned (the relation's Dictionary, dictionary.h, which holds each
  * key once with the read sets that hold it). A change then checks the read sets in its values'
  * buckets, the intervals that hold its values, and its key's read sets, and those on the relation's
  * scan list (every other read set), rather than every read set on the relation. Each candidate is
@@ -245,6 +247,7 @@ typedef struct ValueGroup
 	Oid			coltypes[MAX_GROUP_ATTS];
 	uint32		signature;		/* of the columns and types, in the bucket's key */
 	int			refs;
+	dlist_head	members;		/* the entries hashed on them: all of them are checked for a row the group cannot place */
 } ValueGroup;
 
 typedef struct ValueKey
@@ -284,6 +287,7 @@ typedef struct Entry
 	Watcher    *w;
 	Bucket	   *bucket;
 	ValueGroup *group;			/* the columns it was hashed on, which counts it; NULL until it does */
+	dlist_node	in_group;		/* in its group's members, once it has one */
 	struct Entry *next;			/* its watcher's next */
 } Entry;
 
@@ -759,6 +763,38 @@ same_key_columns(ByRel *br, DRel *rel)
 		memcmp(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts) == 0;
 }
 
+/* A range's usable equalities among the columns it is hashed on, its index's or its filter's: in column order, as a change hashes them. */
+static void
+hash_equalities(DSub *sub, DRange *range, bool filter, ValueGroup *g, uint64 *values)
+{
+	int			j;
+
+	for (j = 0; j < range->nterms && g->natts < MAX_GROUP_ATTS; j++)
+	{
+		DTerm	   *t = &range->terms[j];
+		uint64		hash;
+		int			at = g->natts;
+		int			k;
+		bool		seen = t->filter != filter;
+
+		for (k = 0; k < g->natts; k++)
+			seen = seen || g->atts[k] == t->att;
+		if (seen || !index_term(sub, t, &hash))
+			continue;
+		while (at > 0 && g->atts[at - 1] > t->att)
+		{
+			g->atts[at] = g->atts[at - 1];
+			g->coltypes[at] = g->coltypes[at - 1];
+			values[at] = values[at - 1];
+			at--;
+		}
+		g->atts[at] = t->att;
+		g->coltypes[at] = t->coltype;
+		values[at] = hash;
+		g->natts++;
+	}
+}
+
 /*
  * Puts a read set in the indexes, when every one of its ranges can be; false when not. One keyed by
  * row ('K') is found by a change's new row and its key; one by whole rows ('F'), by its new row and
@@ -790,39 +826,28 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		uint64		values[MAX_GROUP_ATTS];
 		int			j;
 
-		for (j = 0; j < range->nterms && g->natts < MAX_GROUP_ATTS; j++)
+		/*
+		 * Its index's equalities, and its filter's with them. A range its index gives an interval and no equality
+		 * keeps that interval, whatever its filter compares: `published and id < $1 order by id desc limit 20` is a
+		 * page of ids, found by them, where a bucket of every published page would hold them all. A filter's
+		 * equalities and bounds place a range its index places by nothing.
+		 */
+		hash_equalities(w->sub, range, false, g, values);
+		if (g->natts == 0)
+			spans[i] = choose_span(range, w, true);
+		if (spans[i] == NULL)
 		{
-			DTerm	   *t = &range->terms[j];
-			uint64		hash;
-			int			at = g->natts;
-			int			k;
-			bool		seen = false;
-
-			for (k = 0; k < g->natts; k++)
-				seen = seen || g->atts[k] == t->att;
-			if (seen || !index_term(w->sub, t, &hash))
-				continue;
-			/* In column order, as a change hashes them. */
-			while (at > 0 && g->atts[at - 1] > t->att)
-			{
-				g->atts[at] = g->atts[at - 1];
-				g->coltypes[at] = g->coltypes[at - 1];
-				values[at] = values[at - 1];
-				at--;
-			}
-			g->atts[at] = t->att;
-			g->coltypes[at] = t->coltype;
-			values[at] = hash;
-			g->natts++;
+			hash_equalities(w->sub, range, true, g, values);
+			if (g->natts == 0)
+				spans[i] = choose_span(range, w, false);
+		}
+		if (spans[i])
+		{
+			i++;
+			continue;
 		}
 		if (g->natts == 0)
 		{
-			spans[i] = choose_span(range, w);
-			if (spans[i])
-			{
-				i++;
-				continue;
-			}
 			pfree(spans);
 			pfree(chosen);
 			pfree(hashes);
@@ -877,9 +902,11 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 			g = MemoryContextAlloc(st->cxt, sizeof(ValueGroup));
 			*g = chosen[i];
 			g->refs = 0;
+			dlist_init(&g->members);
 			dlist_push_tail(&br->groups, &g->node);
 		}
 		entry->group = g;
+		dlist_push_tail(&g->members, &entry->in_group);
 		g->refs++;
 	}
 	if (!full)
@@ -978,6 +1005,8 @@ unindex_sub(State *st, DSub *sub)
 			dlist_delete(&e->node);
 			if (dlist_is_empty(&b->entries))
 				hash_search(st->by_value, &b->key, HASH_REMOVE, NULL);
+			if (g)
+				dlist_delete(&e->in_group);
 			if (g && --g->refs == 0)
 			{
 				dlist_delete(&g->node);
@@ -1230,7 +1259,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
-		if (line[0] != 'T')
+		if (line[0] != 'T' && line[0] != 'W')
 			flush_terms(range, &terms);
 		switch (line[0])
 		{
@@ -1299,6 +1328,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 				rel->ranges = lappend(rel->ranges, range);
 				break;
 			case 'T':
+			case 'W':
 				{
 					DTerm	   *t = palloc0(sizeof(DTerm));
 					int			att;
@@ -1308,8 +1338,9 @@ parse_readset(DSub *sub, const char *p, const char *end)
 								type;
 					size_t		len;
 
-					if (range == NULL || sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
+					if (range == NULL || sscanf(line + 1, " %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
 						return "a malformed term";
+					t->filter = line[0] == 'W';
 					t->att = att;
 					t->coltype = coltype;
 					t->fn = fn;
@@ -1902,6 +1933,7 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 				keep = range;
 				break;
 			case 'T':
+			case 'W':
 				{
 					int			att;
 					unsigned int coltype,
@@ -1911,7 +1943,7 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 					char		kind;
 					size_t		len;
 
-					if (sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &kind, &len) < 7 || read_value(&p, end, len) == NULL)
+					if (sscanf(line + 1, " %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &kind, &len) < 7 || read_value(&p, end, len) == NULL)
 						bad = true;
 					keep = range;
 					break;
@@ -3605,6 +3637,17 @@ stab(State *st, Branch *b, EndPoint point, ChangeView *v)
 		stab(st, b->child[1], point, v);
 }
 
+/* Every read set of a tree: for a row its column cannot place. */
+static void
+stab_all(State *st, Branch *b, ChangeView *v)
+{
+	if (!b)
+		return;
+	check(st, b->top->watcher, v);
+	stab_all(st, b->child[0], v);
+	stab_all(st, b->child[1], v);
+}
+
 /* The read sets whose spans over the key column hold the change's key, its old row's: those key_covered left out of the index by key. */
 static void
 stab_key(State *st, ByRel *br, ChangeView *v)
@@ -3624,8 +3667,13 @@ stab_key(State *st, ByRel *br, ChangeView *v)
 	}
 }
 
-/* Checks the read sets the index by value holds for a change's new row, or its old one: false when a group cannot place the row. */
-static bool
+/*
+ * Checks the read sets the index by value holds for a change's new row, or its old one. Where a group of columns or an
+ * interval's column cannot place the row, a column retyped since the capture or an unchanged TOASTed value, every read
+ * set of that group is checked, and of no other: one query that compares a long text does not send each change to the
+ * table past every read set on it.
+ */
+static void
 check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 {
 	Datum	   *values;
@@ -3638,15 +3686,15 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 	{
 		SpanGroup  *g = lfirst(lc);
 		int			i = g->att - 1;
-		Form_pg_attribute a;
+		Form_pg_attribute a = i >= 0 && i < v->desc->natts ? TupleDescAttr(v->desc, i) : NULL;
 		unsigned char fixed[16];
 		EndPoint	point = {0};
 
-		if (i < 0 || i >= v->desc->natts)
-			return false;
-		a = TupleDescAttr(v->desc, i);
-		if (a->attisdropped || a->atttypid != g->type)
-			return false;
+		if (a == NULL || a->attisdropped || a->atttypid != g->type)
+		{
+			stab_all(st, g->root, v);
+			continue;
+		}
 		if (nulls[i])
 			continue;
 		if (a->attlen == -1)
@@ -3654,7 +3702,10 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 			struct varlena *val = (struct varlena *) DatumGetPointer(values[i]);
 
 			if (VARATT_IS_EXTERNAL_ONDISK(val))
-				return false;
+			{
+				stab_all(st, g->root, v);
+				continue;
+			}
 			val = pg_detoast_datum_packed(val);
 			point.bytes = (unsigned char *) VARDATA_ANY(val);
 			point.len = VARSIZE_ANY_EXHDR(val);
@@ -3677,12 +3728,16 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 		vk.relid = br->relid;
 		vk.signature = g->signature;
 		if (!group_hash(g, v->desc, values, nulls, &vk.hash, &none))
-			return false;
+		{
+			dlist_iter	member;
+
+			dlist_foreach(member, &g->members)
+				check(st, dlist_container(Entry, in_group, member.cur)->w, v);
+		}
 		/* A NULL satisfies no equality, so no range of this group holds. */
-		if (!none)
+		else if (!none)
 			check_bucket(st, &vk, v);
 	}
-	return true;
 }
 
 /* A change to a row, decoded or captured (kyber_message), against the read sets on its table. */
@@ -3716,14 +3771,14 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 		bool		every = view.newt == NULL && view.oldt == NULL;
 
 		if (!every && view.newt)
-			every = !check_by_value(st, br, &view, false);
+			check_by_value(st, br, &view, false);
 		/* A read set by whole rows is found by the old row as well, when the change holds it whole; otherwise nothing says where the row was. */
 		if (!every && br->nfull > 0 && !view.insert)
 		{
 			if (view.oldt == NULL || (!view.whole_old && relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL))
 				every = true;
 			else
-				every = !check_by_value(st, br, &view, true);
+				check_by_value(st, br, &view, true);
 		}
 		if (!every && br->nkeyed > 0)
 		{

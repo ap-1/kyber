@@ -10,7 +10,7 @@ The `kyber` extension keeps all tracking and rerun logic inside Postgres with no
 
 Each active database runs a single loop with three parts:
 
-1. **Observer.** During each run, the extension walks the executed plan (including views, SQL/PLpgSQL functions, and RLS policies). Index and bitmap heap scans record their scan key ranges and returned replica-identity keys; sequential scans capture simple `WHERE` predicates and `ORDER BY … LIMIT` watermarks where possible, falling back to whole-table tracking otherwise.
+1. **Observer.** During each run, the extension walks the executed plan (including views, SQL/PLpgSQL functions, and RLS policies). Index, bitmap heap, and sequential scans record their index key ranges, the rest of their `WHERE` (comparisons, `IN` lists, boolean columns, `IS NULL`, and the user a policy names), `ORDER BY … LIMIT` watermarks, and the replica-identity keys of the rows they returned. A scan of another kind, or one with no condition Kyber can check, falls back to whole-table tracking.
 2. **WAL worker.** One background worker per active database holds a temporary logical replication slot, decodes committed WAL records in-process, and matches each change against indexed read sets. Commits outside a query's read set trigger zero reruns.
 3. **Reruns and delta path.** Matched queries rerun inside Postgres as the subscriber's role and settings. Only changed rows are queued in shared memory for `kyber.next()` to stream over an ordinary connection.
 

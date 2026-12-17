@@ -280,9 +280,12 @@ bound_kind(DTerm *t)
 }
 
 /* Prefer a two-sided window to a single bound. Intersect repeated bounds.
- * Other columns remain part of the candidate's full check. */
+ * Other columns remain part of the candidate's full check. `by_index` takes
+ * the column from the index's terms alone: a page read in its key's order is
+ * an interval over that key, which holds every key it read (key_covered),
+ * where a window of its filter's on another column would hold none. */
 static Span *
-choose_span(DRange *range, Watcher *w)
+choose_span(DRange *range, Watcher *w, bool by_index)
 {
 	int			i;
 	int			maxatt = 0;
@@ -299,7 +302,7 @@ choose_span(DRange *range, Watcher *w)
 		DTerm	   *t = &range->terms[i];
 		int			k = bound_kind(t);
 
-		if (!k || t->att < 1 || strlen(t->hex) > 16384 ||
+		if (!k || t->att < 1 || (by_index && t->filter) || strlen(t->hex) > 16384 ||
 			!get_func_leakproof(t->fn) || func_volatile(t->fn) != PROVOLATILE_IMMUTABLE)
 			continue;
 		sides[t->att] |= k > 0 ? 1 : 2;
