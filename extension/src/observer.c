@@ -1372,18 +1372,12 @@ filter_value(Node *rhs, const FilterOf *of, Datum *val, bool *isnull, Oid *type)
 	return true;
 }
 
-/* `column op value`, or `column op any (list)`. */
+/* `column op value`, or `column op any (list)`, of a value in hand. */
 static FilterSays
-filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, const FilterOf *of)
+filter_compared(Term *t, Var *v, Oid opno, Oid coll, Datum val, bool isnull, Oid type, bool list, const FilterOf *of)
 {
-	Oid			fn = get_opcode(opno);
-	Oid			type;
 	Oid			send;
-	Datum		val = (Datum) 0;
-	bool		isnull = false;
 
-	if (!op_is_builtin_btree(opno, fn) || !filter_value(rhs, of, &val, &isnull, &type))
-		return SAYS_NOTHING;
 	/* The operator is strict: compared with NULL, no row passes. */
 	if (isnull)
 		return SAYS_NEVER;
@@ -1394,7 +1388,7 @@ filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, con
 	if (get_typtype(t->coltype) == TYPTYPE_PSEUDO)
 		return SAYS_NOTHING;
 	t->kind = list ? 'a' : 'v';
-	t->fn = fn;
+	t->fn = get_opcode(opno);
 	t->coll = coll;
 	t->type = type;
 	if (of->shape)
@@ -1410,6 +1404,90 @@ filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, con
 	}
 	t->value = binary_hex(send, val);
 	return SAYS_TERM;
+}
+
+/* `column op value`, or `column op any (list)`. */
+static FilterSays
+filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, const FilterOf *of)
+{
+	Oid			type;
+	Datum		val = (Datum) 0;
+	bool		isnull = false;
+
+	if (!op_is_builtin_btree(opno, get_opcode(opno)) || !filter_value(rhs, of, &val, &isnull, &type))
+		return SAYS_NOTHING;
+	return filter_compared(t, v, opno, coll, val, isnull, type, list, of);
+}
+
+/*
+ * `column in (select …)` where the executor hashed what the sub-select returned, as it does for a row-level security
+ * policy on a table of members: the rows the scan returns have one of those values in the column. A change to what the
+ * sub-select read reaches the query by what that read. A run that follows records the values it has then. On the delta
+ * path nothing records them until a run: the probe for the changed member's value (kyber_sec_probe_stmt) adds a range of
+ * that value with no list, beside the ranges that keep the last run's. The values are a list like any other a filter has,
+ * and past as many, the range is the wider one without.
+ */
+static FilterSays
+filter_members(Term *t, SubPlan *sub, const FilterOf *of)
+{
+	OpExpr	   *op = (OpExpr *) sub->testexpr;
+	SubPlanState *state = NULL;
+	Node	   *member;
+	Var		   *v;
+	Oid			type;
+	Oid			list;
+	TupleHashIterator iter;
+	TupleHashEntry entry;
+	TupleTableSlot *slot;
+	ArrayBuildState *values;
+	ListCell   *lc;
+
+	if (sub->subLinkType != ANY_SUBLINK || !sub->useHashTable || sub->parParam != NIL || op == NULL || !IsA(op, OpExpr) || list_length(op->args) != 2)
+		return SAYS_NOTHING;
+	v = filter_column(linitial(op->args), of);
+	member = lsecond(op->args);
+	while (member && IsA(member, RelabelType))
+		member = (Node *) ((RelabelType *) member)->arg;
+	if (v == NULL || member == NULL || !IsA(member, Param) || !op_is_builtin_btree(op->opno, get_opcode(op->opno)))
+		return SAYS_NOTHING;
+	type = ((Param *) member)->paramtype;
+	type = type == VARCHAROID ? TEXTOID : type;
+	list = get_array_type(type);
+	if (!OidIsValid(list) || of->ps == NULL)
+		return SAYS_NOTHING;
+	if (of->shape)
+		return filter_compared(t, v, op->opno, op->inputcollid, (Datum) 0, false, list, true, of);
+	foreach(lc, of->ps->subPlan)
+		if (((SubPlanState *) lfirst(lc))->subplan == sub)
+			state = lfirst(lc);
+	/* Not made yet, where no row came as far as this clause, or another run's, which this one has not made again. The mark is on the plan state every copy of the sub-select shares, and the first copy to make its table again clears it for the rest: a table another query's turn left in a second copy would pass here, and a plan with two copies takes no such turn (kyber_plan_shares_a_run). */
+	if (state == NULL || state->hashtable == NULL || state->planstate->chgParam != NULL || !bms_is_subset(state->planstate->plan->extParam, of->fixed))
+		return SAYS_NOTHING;
+	if (state->hashtable->hashtab->members > MAX_FILTER_LIST)
+		return SAYS_NOTHING;
+	/* Its slot is the table's own, which the executor fills for each row it looks up. */
+	slot = MakeSingleTupleTableSlot(state->hashtable->tableslot->tts_tupleDescriptor, &TTSOpsMinimalTuple);
+	values = initArrayResult(type, CurrentMemoryContext, false);
+	InitTupleHashIterator(state->hashtable, &iter);
+	while ((entry = ScanTupleHashTable(state->hashtable, &iter)) != NULL)
+	{
+		Datum		val;
+		bool		isnull;
+
+#if PG_VERSION_NUM >= 180000
+		ExecStoreMinimalTuple(TupleHashEntryGetTuple(entry), slot, false);
+#else
+		ExecStoreMinimalTuple(entry->firstTuple, slot, false);
+#endif
+		val = slot_getattr(slot, 1, &isnull);
+		if (!isnull)
+			values = accumArrayResult(values, val, false, type, CurrentMemoryContext);
+	}
+	TermTupleHashIterator(&iter);
+	ExecDropSingleTupleTableSlot(slot);
+	if (values->nelems == 0)
+		return SAYS_NEVER;
+	return filter_compared(t, v, op->opno, op->inputcollid, makeArrayResult(values, CurrentMemoryContext), false, list, true, of);
 }
 
 /* A boolean column by itself, or under NOT, which is what the planner makes of `done = true` and `done = false`. */
@@ -1477,6 +1555,8 @@ filter_clause(Term *t, Node *node, const FilterOf *of)
 			if (((NullTest *) node)->argisrow)
 				return SAYS_NOTHING;
 			return filter_null(t, (Node *) ((NullTest *) node)->arg, ((NullTest *) node)->nulltesttype == IS_NULL, of);
+		case T_SubPlan:
+			return filter_members(t, (SubPlan *) node, of);
 		case T_OpExpr:
 			{
 				OpExpr	   *op = (OpExpr *) node;

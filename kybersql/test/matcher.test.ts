@@ -499,6 +499,7 @@ describe("the index by value", { skip }, () => {
     await sql.query("insert into m_crew select u, u % 5 from generate_series(0, 19) u");
     await sql.query("create function m_uid() returns int language plpgsql stable as $$ begin return current_setting('app.uid')::int; end $$");
     await sql.query("create function m_claim() returns int language sql stable as $$ select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::int $$");
+    await sql.query("create function m_teams() returns setof int language sql stable security definer as $$ select team from public.m_crew where uid = current_setting('app.uid')::int $$");
     const policies = [
       "owner = current_setting('app.uid')::int",
       "owner = (select current_setting('app.uid')::int)",
@@ -511,7 +512,13 @@ describe("the index by value", { skip }, () => {
       "team = any(array(select team from m_crew where uid = (select current_setting('app.uid')::int)))",
       "team in (select team from m_crew where uid = current_setting('app.uid')::int)",
       "exists (select from m_crew c where c.uid = current_setting('app.uid')::int and c.team = m_note.team)",
+      "owner = current_setting('app.uid')::int or team in (select team from m_crew where uid = current_setting('app.uid')::int)",
+      "team in (select m_teams())",
     ];
+    // The policies whose sub-select Postgres hashes before any row passes: its values are the teams a user is in. Under an OR, a row the other side lets through first leaves the sub-select unasked, and the range without it.
+    const byTeam = [9, 12];
+    // The same reader by EXISTS, which Postgres hashes where it expects to ask it for many rows: its joins and leaves are held to the same checks, hashed or not.
+    const byMembers = [...byTeam, 10];
     const rand = randomFrom(Number(process.env.KYBER_ORACLE_SEED ?? 23));
     for (const [i, policy] of policies.entries()) {
       const table = `m_note_${i}`;
@@ -562,12 +569,171 @@ describe("the index by value", { skip }, () => {
         const mine = watched.filter((w) => w.room === 0 && w.uid === 2).length;
         assert.ok(now.checks - before.checks <= mine * 2, `${policy}: ${now.checks - before.checks} read sets checked for a row of one identity, with ${mine} queries`);
       }
+      // Where a table of members says who reads, a new row of one team wakes only the queries of the users in it.
+      if (byTeam.includes(i) && !(await onRing(sql))) {
+        await compare("before a row for team 2");
+        const crew = new Set((await sql.query<{ uid: number }>("select uid from m_crew where team = 2")).map((r) => r.uid));
+        const before = await server();
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a row for team 2");
+        const now = await server();
+        const theirs = watched.filter((w) => w.room === 0 && crew.has(w.uid)).length;
+        const woken = now.reruns + now.deltas - before.reruns - before.deltas;
+        assert.ok(woken <= theirs, `${policy}: ${woken} queries answered a new row of a team that ${theirs} of them can read`);
+      }
+      // A user who joins a team reads its next row, and one who leaves it reads no more of them: the teams a run recorded are that run's.
+      if (byMembers.includes(i)) {
+        const crew = new Set((await sql.query<{ uid: number }>("select uid from m_crew where team = 2")).map((r) => r.uid));
+        const joins = watched.find((w) => w.room === 0 && !crew.has(w.uid))!.uid;
+        await sql.query("insert into m_crew values ($1, 2)", [joins]);
+        await compare("a user joined team 2");
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a row for team 2, after a user joined it");
+        await sql.query("delete from m_crew where uid = $1 and team = 2", [joins]);
+        await compare("the user left team 2");
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a row for team 2, after the user left it");
+        // The join and the row with nothing read between them, in two commits and then in one.
+        await sql.query("insert into m_crew values ($1, 2)", [joins]);
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a user joined team 2 and a row came for it at once");
+        await sql.query("delete from m_crew where uid = $1 and team = 2", [joins]);
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("the user left team 2 and a row came for it at once");
+        await sql.query(`do $$ begin insert into m_crew values (${joins}, 2); insert into ${table} (id, room, owner, team, n) values (${++next}, 0, null, 2, 1); end $$`);
+        await compare("a user joined team 2 and a row came for it in one commit");
+        await sql.query(`do $$ begin delete from m_crew where uid = ${joins} and team = 2; insert into ${table} (id, room, owner, team, n) values (${++next}, 0, null, 2, 1); end $$`);
+        await compare("the user left team 2 and a row came for it in one commit");
+      }
       await Promise.all(lives.map((l) => l.close()));
       await sql.query(`drop table ${table}`);
     }
     await sql.query("drop table m_crew");
-    await sql.query("drop function m_uid(), m_claim()");
+    await sql.query("drop function m_uid(), m_claim(), m_teams()");
     await sql.query("drop role m_member");
+  });
+
+  // What the sub-select's values are compared as: another integer type than the column's, and a varchar, which is compared as text.
+  for (const [what, noteType, crewType] of [["an int8 against an int4 column", "int", "bigint"], ["a varchar", "varchar(8)", "varchar(8)"]] as const) {
+    test(`a policy's hashed sub-select that returns a NULL, or more values than a list holds, ${what}: each identity reads by its own`, async () => {
+      const lit = (n: number) => (noteType === "int" ? String(n) : `'t${n}'`);
+      const of = (g: string) => (noteType === "int" ? g : `'t' || (${g})`);
+      await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'm_listed') then create role m_listed nologin; end if; end $$");
+      await sql.query(`create table m_lcrew (uid int not null, team ${crewType})`);
+      await sql.query("create index on m_lcrew (uid)");
+      // User 1's sub-select returns a NULL alone, user 2's a NULL and a team, and user 3's more teams than a list holds.
+      await sql.query(`insert into m_lcrew values (1, null), (2, null), (2, ${lit(2)})`);
+      await sql.query(`insert into m_lcrew select 3, ${of("g")} from generate_series(1, 70) g`);
+      await sql.query(`create table m_lnote (id int primary key, room int not null, team ${noteType}, n int not null default 0)`);
+      await sql.query(`insert into m_lnote (id, room, team) select g, g % 2, case when g % 35 = 0 then null else ${of("1 + g % 70")} end from generate_series(1, 420) g`);
+      await sql.query("create index on m_lnote (room)");
+      await sql.query("alter table m_lnote enable row level security");
+      await sql.query("create policy member on m_lnote using (team in (select team from m_lcrew where uid = current_setting('app.uid')::int))");
+      await sql.query("grant select on m_lnote, m_lcrew to m_listed");
+      await sql.query("analyze m_lnote, m_lcrew");
+      try {
+        const as = (uid: number) => sql.as({ role: "m_listed", settings: { "app.uid": String(uid) } });
+        const text = "select id, n from m_lnote where room = $1 order by id";
+        const watched = [1, 2, 3].flatMap((uid) => [0, 1].map((room) => ({ uid, room })));
+        const lives = await Promise.all(watched.map((w) => as(w.uid).watch<{ id: number; n: number }>(text, [w.room])));
+        const compare = async (step: string) => {
+          for (const [j, live] of lives.entries()) {
+            await live.sync();
+            assert.deepEqual(live.data, [...(await as(watched[j]!.uid).query(text, [watched[j]!.room]))], `${step}: as ${watched[j]!.uid} in room ${watched[j]!.room}`);
+          }
+        };
+        let next = 1000;
+        const row = (room: number, team: number | null) => sql.query(`insert into m_lnote (id, room, team) values (${++next}, ${room}, ${team === null ? "null" : lit(team)})`);
+        await compare("first runs");
+        assert.deepEqual(lives[0]!.data, []);
+        // Team 2's rows are in room 1: user 2 reads those, and user 3 the rows of 70 teams.
+        assert.ok(lives[3]!.data.length > 0 && lives[5]!.data.length > lives[3]!.data.length);
+        // A row of team 2 is read by users 2 and 3. User 1's sub-select returned a NULL alone, which no row equals: the write asks nothing of its queries.
+        const before = await server();
+        await row(0, 2);
+        await compare("a row for team 2");
+        const now = await server();
+        if (!(await onRing(sql))) assert.ok(now.reruns + now.deltas - before.reruns - before.deltas <= 2, `${now.reruns + now.deltas - before.reruns - before.deltas} queries answered a row two of them can read`);
+        await row(0, null);
+        await compare("a row of no team");
+        await sql.query(`insert into m_lcrew values (1, ${lit(2)})`);
+        await compare("user 1 joined team 2");
+        await row(0, 2);
+        await compare("a row for team 2, after user 1 joined it");
+        // Past the list's length nothing is recorded of the teams, and every row of the room reaches user 3's queries.
+        await row(1, 65);
+        await compare("a row for one of user 3's 70 teams");
+        await sql.query(`delete from m_lcrew where uid = 3 and team = ${lit(65)}`);
+        await compare("user 3 left team 65");
+        await row(1, 65);
+        await compare("a row for team 65, after user 3 left it");
+        // Seven more leave, and its teams fit a list.
+        await sql.query(`delete from m_lcrew where uid = 3 and team in (${[58, 59, 60, 61, 62, 63, 64].map(lit).join(", ")})`);
+        await compare("user 3 left seven more teams");
+        await row(1, 64);
+        await row(1, 66);
+        await compare("rows for a team user 3 left and one it is in");
+        await sql.query(`update m_lnote set team = null where id = ${next - 1}`);
+        await sql.query(`update m_lnote set team = ${lit(66)} where id = (select min(id) from m_lnote where team is null and room = 1)`);
+        await compare("a row left its team and another joined one");
+        await sql.query(`delete from m_lcrew where uid = 2 and team = ${lit(2)}`);
+        await compare("user 2 left its one team");
+        await row(0, 2);
+        await compare("a row for team 2, after user 2 left it");
+        for (const live of lives) assert.equal(live.repairCount, 0);
+        await Promise.all(lives.map((l) => l.close()));
+      } finally {
+        await sql.query("drop table m_lnote, m_lcrew");
+        await sql.query("drop role m_listed");
+      }
+    });
+  }
+
+  test("a policy's hashed sub-select on a partitioned table: each identity reads by its own teams in a run they share", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'm_parted') then create role m_parted nologin; end if; end $$");
+    await sql.query("create table m_pcrew (uid int, team int, primary key (uid, team))");
+    await sql.query("insert into m_pcrew values (1, 1), (2, 2), (3, 1), (3, 2)");
+    await sql.query("create table m_part (id int primary key, room int not null, team int, n int not null default 0) partition by range (id)");
+    await sql.query("create table m_part_a partition of m_part for values from (0) to (1000)");
+    await sql.query("create table m_part_b partition of m_part for values from (1000) to (2000)");
+    await sql.query("create table m_part_c partition of m_part for values from (2000) to (3000)");
+    await sql.query("create index on m_part (room)");
+    await sql.query("alter table m_part enable row level security");
+    // Each partition's scan holds a copy of the sub-select of its own, with a hash table of its own.
+    await sql.query("create policy member on m_part using (team in (select team from m_pcrew where uid = current_setting('app.uid')::int))");
+    await sql.query("grant select on m_part, m_pcrew to m_parted");
+    await sql.query("insert into m_part (id, room, team) select p * 1000 + g, g % 2, 1 + g % 2 from generate_series(0, 2) p, generate_series(1, 8) g");
+    await sql.query("analyze m_part, m_pcrew");
+    try {
+      const as = (uid: number) => sql.as({ role: "m_parted", settings: { "app.uid": String(uid) } });
+      const watched = [1, 2, 3, 1, 2, 3, 1, 2].flatMap((uid, w) => ["select id, n from m_part where room = $1 order by id", "select id, n from m_part where room = $1 order by id offset 0"].map((text) => ({ uid, text, room: w % 2 })));
+      const lives = await Promise.all(watched.map((w) => as(w.uid).watch<{ id: number; n: number }>(w.text, [w.room])));
+      const compare = async (what: string) => {
+        for (const [j, live] of lives.entries()) {
+          await live.sync();
+          assert.deepEqual(live.data, [...(await as(watched[j]!.uid).query(watched[j]!.text, [watched[j]!.room]))], `${what}: ${watched[j]!.text} as ${watched[j]!.uid} in room ${watched[j]!.room}`);
+        }
+      };
+      await compare("first runs");
+      let next = 100;
+      for (let round = 0; round < 12; round++) {
+        // A write every query of a room answers, so that they run one after another.
+        if (round % 3 === 0) await sql.query("update m_part set n = n + 1 where room = $1", [round % 2]);
+        else if (round % 3 === 1) await sql.query("insert into m_part (id, room, team) values ($1, $2, $3)", [(round % 3) * 1000 + ++next, round % 2, 1 + (round % 2)]);
+        else await sql.query("update m_part set team = 3 - team where id = $1", [1000 * (round % 3) + 1 + (round % 8)]);
+        await compare(`round ${round}`);
+      }
+      // A row for one team in a partition that held none for its reader's room.
+      await sql.query("delete from m_part where id >= 2000 and room = 0");
+      await compare("a partition emptied of a room");
+      await sql.query("insert into m_part (id, room, team) values (2500, 0, 2)");
+      await compare("a row in the emptied partition");
+      for (const live of lives) assert.equal(live.repairCount, 0);
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await sql.query("drop table m_part, m_pcrew");
+      await sql.query("drop role m_parted");
+    }
   });
 
   // What can set a setting between two rows of a scan, with nothing in the WHERE to say so.
